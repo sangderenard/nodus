@@ -807,7 +807,10 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     roster.available[orders]=true;roster.run(*map,&object);
     const auto chosen=roster.take<InventoryOrder>(orders);assert(chosen.actor==1&&chosen.action==inventory_choose&&chosen.target==2);
     assert(walker_told().control[6]==double(signals::player_crouch)&&roster.outputs[orders].empty()&&roster.outputs[edits].empty());
-    for(const auto refused:{double(signals::player_finder),double(11<<signals::player_slot_shift)}) {
+    choose.control[6]=double((signals::player_first_item+388)<<signals::player_slot_shift);  // and a carried item, by its number
+    roster.send(events,map_control_event(choose,session_a));roster.run(*map,&object);
+    const auto held=roster.take<InventoryOrder>(orders);assert(held.actor==1&&held.action==inventory_hold&&held.target==388&&walker_told().control[6]==0.);
+    for(const auto refused:{double(signals::player_finder),double(11<<signals::player_slot_shift),double(15<<signals::player_slot_shift)}) {
         choose.control[6]=refused;roster.send(events,map_control_event(choose,session_a));roster.run(*map,&object);assert(roster.outputs[orders].empty()&&roster.outputs[edits].empty());
     }
     state.i64["occupant_flags"][1]=0;

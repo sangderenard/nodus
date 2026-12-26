@@ -147,7 +147,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 19; }
+    int32_t row_port_count() const override { return 20; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -169,6 +169,7 @@ public:
         case 16: return {ToolPortKind::Return,1.f,.97f,"unclaimed fire",sizeof(AdmittedFire)};
         case 17: return {ToolPortKind::Argument,0.f,.99f,"slots watched",sizeof(std::int64_t)};
         case 18: return {ToolPortKind::Return,1.f,.99f,"slots",sizeof(HotbarSlots)};
+        case 19: return {ToolPortKind::Return,1.f,.995f,"belongings",sizeof(std::uint64_t)};
         default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
     }
@@ -186,6 +187,7 @@ public:
         InventoryOrder order{};
         while (ports.can_publish(ports.host,1,1) && ports.consume(ports.host,0,&order,sizeof(order),&size)) {
             if (size != sizeof(order)) { context.succeeded = false; return; }
+            if (order.action == inventory_tell) { belongings_sent_.clear(); belongings_dirty_ = true; continue; }
             std::int64_t result = 0;
             resolve(result,order.actor,order.action,order.target);
             const InventoryReceipt receipt{order.ticket,result};
@@ -239,6 +241,11 @@ public:
                 watched_ = watched > 0 && std::uint64_t(watched) <= c_.actors ? watched : 0;
                 slots_sent_.reset();
             }
+        if (belongings_dirty_ && ports.connected && ports.connected(ports.host,19) && ports.can_publish(ports.host,19,1)) {
+            auto now = belongings();
+            if (now == belongings_sent_) belongings_dirty_ = false;
+            else if (publish_tensor(ports,19,now)) { belongings_sent_ = std::move(now); belongings_dirty_ = false; }
+        }
         if (watched_) {
             const auto now = slots_of(watched_);
             if (slots_sent_ != now && ports.can_publish(ports.host,18,1) &&
@@ -246,6 +253,18 @@ public:
         }
     }
 private:
+    std::vector<std::int64_t> belongings() {
+        std::vector<std::int64_t> v{std::int64_t(c_.actors),std::int64_t(c_.width),0};
+        const auto selected=field(Field::selected),slots=field(Field::slots),owners=field(Field::held_by);
+        v.insert(v.end(),selected.begin(),selected.end());
+        v.insert(v.end(),slots.begin(),slots.end());
+        for (std::size_t i=0;i<items();++i)
+            if (owners[i]>0 && std::size_t(owners[i])<=c_.actors) {
+                v.insert(v.end(),{owners[i],std::int64_t(i+1),std::int64_t(profile_of(i)+1)});
+                ++v[2];
+            }
+        return v;
+    }
     HotbarSlots slots_of(std::int64_t actor) {
         HotbarSlots s{actor,field(Field::selected)[std::size_t(actor-1)],{}};
         const auto slots=field(Field::slots).subspan(std::size_t(actor-1)*c_.width,c_.width);
@@ -339,7 +358,7 @@ private:
         hands_sent_.clear();
         mark_changed();
     }
-    void mark_changed() { state_dirty_ = poses_dirty_ = sockets_dirty_ = true; }
+    void mark_changed() { state_dirty_ = poses_dirty_ = sockets_dirty_ = belongings_dirty_ = true; }
     static std::size_t size_of(const InventoryConfig& c, Field f, std::size_t items) {
         switch (f) {
         case Field::selected: return c.actors;
@@ -467,6 +486,9 @@ private:
                     v[at+2*authored]=std::int64_t(profile+1);
             }
         }
+        return publish_tensor(ports,pin,v);
+    }
+    static bool publish_tensor(const ToolRowPortAccess& ports, int pin, const std::vector<std::int64_t>& v) {
         const std::uint64_t shape = v.size();
         const auto signal = nodus_tensor_create(NODUS_DTYPE_I64,1,&shape);
         const auto bytes = std::int64_t(v.size()*sizeof(std::int64_t));
@@ -795,7 +817,8 @@ private:
     std::vector<std::int64_t> hands_sent_;   // by actor, the item its hand was last said to have; -1 none yet
     std::int64_t watched_{};
     std::optional<HotbarSlots> slots_sent_;
-    bool state_dirty_{true}, poses_dirty_{true}, sockets_dirty_{true};
+    std::vector<std::int64_t> belongings_sent_;
+    bool state_dirty_{true}, poses_dirty_{true}, sockets_dirty_{true}, belongings_dirty_{true};
 };
 } // namespace
 

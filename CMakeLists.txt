@@ -1148,6 +1148,15 @@ target_compile_features(hotbar_test PUBLIC cxx_std_20)
 target_compile_definitions(hotbar_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME hotbar_test COMMAND hotbar_test)
 
+# The head's page of what the player carries, between a shell and a house that this test plays.
+add_executable(carried_view_test tests/carried_view_test.cpp)
+target_include_directories(carried_view_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(carried_view_test PRIVATE nodus_tensor_core)
+target_compile_features(carried_view_test PUBLIC cxx_std_20)
+target_compile_definitions(carried_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME carried_view_test COMMAND carried_view_test)
+
 add_executable(graph_view_row_test tests/graph_view_row_test.cpp)
 target_include_directories(graph_view_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)

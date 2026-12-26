@@ -90,7 +90,7 @@ std::unique_ptr<ITool> two_tools(std::size_t actors) {
 HotbarSlots slots() {
     const auto row = two_tools(3);
     Ports p;
-    for (const int pin : {1, 15, 18}) p.available[pin] = true;
+    for (const int pin : {1, 15, 18, 19}) p.available[pin] = true;
     const auto hand = [&](std::uint64_t actor, std::int64_t item) {
         const auto h = p.take<ActorHand>(15);
         return h.actor == actor && h.item == item && h.here == (actor == 1);
@@ -130,6 +130,35 @@ HotbarSlots slots() {
     p.send(17, std::int64_t(1));
     p.run(*row);
     assert((p.take<HotbarSlots>(18) == HotbarSlots{1, 1, {}}));         // and they come back as they first came
+    // What everybody carries, in one record: told when it changes, and again to who asks.
+    const auto belongings = [&] {
+        std::vector<std::int64_t> v;
+        while (!p.outputs[19].empty()) {
+            const auto t = p.take<std::uint64_t>(19);
+            NodusTensorDesc d{};
+            assert(nodus_tensor_describe(t, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_I64 && d.rank == 1);
+            v.resize(d.shape[0]);
+            assert(nodus_tensor_read(t, 0, v.data(), v.size() * 8) == std::int64_t(v.size() * 8));
+            nodus_tensor_destroy(t);
+        }
+        return v;
+    };
+    const auto told = belongings();
+    assert(told.size() == 3 + 3 * 11 + 3 * 3 && told[0] == 3 && told[1] == 10 && told[2] == 3);
+    assert(told[3] == 1 && told[4] == 1 && told[5] == 1);               // the chosen slots
+    assert(told[6 + 10] == 3 && told[6 + 11] == 1 && told[6 + 20] == 2);
+    assert((std::vector(told.end() - 9, told.end()) == std::vector<std::int64_t>{2, 1, 1, 3, 2, 2, 2, 3, 3}));
+    p.run(*row);
+    assert(p.outputs[19].empty());
+    p.send(0, InventoryOrder{0, 0, inventory_tell, 0});
+    p.run(*row);
+    assert(belongings() == told && p.outputs[18].empty());              // and nobody's watching is changed by it
+    p.send(0, InventoryOrder{9, 1, inventory_hold, 0});                 // an item asked for by its number is in the hand
+    p.run(*row);
+    assert(hand(1, 1) && belongings()[4] == 2);
+    p.send(0, InventoryOrder{10, 1, inventory_hold, 1});                // but not another's
+    p.run(*row);
+    assert(p.outputs[15].empty() && belongings().empty());
     return now;
 }
 
