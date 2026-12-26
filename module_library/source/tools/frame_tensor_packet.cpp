@@ -4,6 +4,8 @@
 // (src/frame_tensor_packet_tool.cpp). Its settings are its saved state (serialize/deserialize); a row made with none
 // has a zero packet limit and refuses every tensor.
 #include "frame_tensor_packet_tool.h"
+#include "house/video_profile.h"
+#include "nodus_video_frame_key.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "value_types.h"
 #include <array>
@@ -95,6 +97,10 @@ std::uint64_t FrameTensorPacketTool::encode(std::uint64_t source) const {
        static_cast<std::int64_t>(total)) {
         nodus_tensor_destroy(packed);return 0;
     }
+    if (mode_ == Mode::encode && color_encoding_ == 2 && desc.dtype == NODUS_DTYPE_U8 &&
+        desc.rank == 3 && desc.shape[2] == 4 && video_profile::enabled())
+        video_profile::mark("head_packet",source,
+            video_profile::frame_key({p,std::size_t(desc.total_bytes)},int(desc.shape[1]),int(desc.shape[0])));
     return packed;
 }
 void FrameTensorPacketTool::execute_stack(ToolStackContext& context) {

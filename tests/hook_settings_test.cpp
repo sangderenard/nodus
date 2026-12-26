@@ -205,6 +205,40 @@ void graph_policy(NodusHeadlessGraph* g, int target, int edge) {
     table(g, "later");
     CHECK(is(call(g, p).receipt) == stale);
 }
+void run_profiles(NodusHeadlessGraph* g, int target) {
+    const auto action = [&](NodusHeadlessGraph* at, gp::ProfileAction op, const char* name, int32_t trial = 0) {
+        ask(at, nodus::canvas_hook::Op::RunProfile, -1, int32_t(op), trial, nullptr, 0, name);
+    };
+    const auto mode = [&](NodusHeadlessGraph* at) {
+        int32_t value = -10;
+        CHECK(nodus_headless_get_module_exec_mode(at, target, &value));
+        return value;
+    };
+    const auto before = mode(g);
+    action(g, gp::ProfileAction::capture, "Original");
+    CHECK(nodus_headless_set_module_exec_mode(g, target, before == 1 ? 0 : 1));
+    const auto other = mode(g);
+    action(g, gp::ProfileAction::capture, "Another workload");
+    const char* file = "hook_settings_profiles.canvas";
+    CHECK(nodus_headless_save_file(g, file));
+    auto* loaded = nodus_headless_create();
+    CHECK(nodus_headless_load_file(loaded, file) && mode(loaded) == other);
+    action(loaded, gp::ProfileAction::activate, "Original", 12);
+    CHECK(mode(loaded) == before);
+    for (int k = 0; k < 12; ++k) nodus_headless_step(loaded, 1.0 / 60.);
+    CHECK(mode(loaded) == other);
+    action(loaded, gp::ProfileAction::activate, "Original");
+    CHECK(mode(loaded) == before);
+    action(loaded, gp::ProfileAction::activate, "Another workload");
+    CHECK(mode(loaded) == other);
+    CHECK(table(loaded, "new topology") >= 0);
+    action(loaded, gp::ProfileAction::activate, "Original");
+    CHECK(mode(loaded) == other);
+    nodus_headless_destroy(loaded);
+    std::remove(file);
+    action(g, gp::ProfileAction::activate, "Original");
+    CHECK(mode(g) == before);
+}
 }  // namespace
 
 int main() {
@@ -275,6 +309,7 @@ int main() {
     CHECK(nodus_headless_get_module_exec_mode(g, target, &mode) && mode == 3);
 
     graph_policy(g, target, c);
+    run_profiles(g, target);
     nodus_headless_destroy(g);
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;

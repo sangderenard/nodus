@@ -48,9 +48,10 @@ namespace studio::graph_solver {
 namespace {
 namespace hook = nodus::canvas_hook;
 namespace policy = nodus::graph_policy;
+namespace tuning = nodus::graph_tuning;
 using Clock = std::chrono::steady_clock;
 
-std::string quoted(const std::string& s) {
+std::string json_quote(const std::string& s) {
     std::string out = "\"";
     for (const char c : s) {
         if (c == '"' || c == '\\') out += '\\';
@@ -78,8 +79,8 @@ public:
     }
     bool serialize(OutputArchive& out) const override {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("GSLV"), 5) && w(seconds_)(window_)(settle_)(seed_)(std::uint8_t(keep_))(start_)(from_)(to_)(std::uint8_t(players_))(std::uint8_t(rest_))(yielding_)
-                   (std::uint8_t(copying_))(folder_)(program_)(page_)(label_)(rate_)(std::uint8_t(holding_)).ok;
+        return house::open_settings(w, house::magic("GSLV"), 9) && w(seconds_)(window_)(settle_)(seed_)(std::uint8_t(keep_))(start_)(from_)(to_)(std::uint8_t(players_))(std::uint8_t(rest_))(yielding_)
+                   (std::uint8_t(copying_))(folder_)(program_)(page_)(label_)(rate_)(std::uint8_t(holding_))(std::uint8_t(report_only_))(std::uint8_t(detached_))(control_)(video_)(suppression_)(supply_).ok;
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -93,10 +94,20 @@ public:
         std::uint8_t copying;
         std::string folder, program, page, label;
         double rate;
-        std::uint8_t holding;
-        if (!house::open_settings(r, house::magic("GSLV"), 5) || !r(seconds)(window)(settle)(seed)(keep)(start)(from)(to)(players)(rest)(yielding)
+        std::uint8_t holding, report_only = 0, detached = 0;
+        std::uint32_t magic = 0, version = 0;
+        if (!r(magic)(version).ok || magic != house::magic("GSLV") || (version < 5 || version > 9) || !r(seconds)(window)(settle)(seed)(keep)(start)(from)(to)(players)(rest)(yielding)
                 (copying)(folder)(program)(page)(label)(rate)(holding).ok || !(rate >= 1 && rate <= 1000) || (copying && (folder.empty() || program.empty() || players)) ||
-            !(seconds > 0) || !(window >= .1 && window <= 10) || !(settle >= 0 && settle <= 5)) return false;
+            !std::isfinite(seconds) || seconds < 0 || !(window >= .1 && window <= 10) || !(settle >= 0 && settle <= 5)) return false;
+        if (version >= 6 && !r(report_only).ok) return false;
+        if (version >= 7 && !r(detached).ok) return false;
+        control_.clear(); video_.clear(); suppression_.clear(); supply_.clear();
+        if (version >= 8 && !r(control_)(video_)(suppression_).ok) return false;
+        if (version >= 9 && !r(supply_).ok) return false;
+        if ((!video_.empty() || !control_.empty() || !suppression_.empty() || !supply_.empty()) &&
+            (!detached || control_.empty() || video_.empty())) return false;
+        report_only_ = report_only != 0;
+        detached_ = detached != 0;
         seconds_ = seconds; window_ = window; settle_ = settle; seed_ = seed; keep_ = keep != 0; start_ = std::move(start);
         from_ = std::move(from); to_ = std::move(to); players_ = players != 0; rest_ = rest != 0; yielding_ = std::move(yielding);
         copying_ = copying != 0; folder_ = std::move(folder); program_ = std::move(program); page_ = std::move(page); label_ = std::move(label); rate_ = rate; holding_ = holding != 0;
@@ -202,7 +213,7 @@ private:
 
     // ---- one thing after another -------------------------------------------------------------------------------------
     enum class Phase { settings, baseline, search, keep, over, busy, watch, look, copy, turns };   // the last three only with a copy
-    enum class Kind { meter, settings, undo, apply, confirm, first, last, kit, pieces, part, taken, hold, findings };
+    enum class Kind { meter, settings, undo, apply, confirm, first, last, kit, pieces, part, taken, hold, findings, original, release_original, live_settings };
     static constexpr int longest_trial = 480, untouched = 10, remembered = 30;   // ticks (at most 8 s); windows of the graph as it was
     Phase phase_ = Phase::settings;
     std::optional<Kind> out_;
@@ -213,14 +224,17 @@ private:
     std::optional<State> wanted_;           // what the open window measures
     std::optional<Reading> first_;
     policy::Policy present_;
+    std::vector<Setting> coverage_baseline_;
+    std::set<State> measured_configurations_;
     std::deque<Reading> before_;            // windows of the untouched graph, the newest few
     Usual usual_;                           // those taken together
     int mending_{};                         // looks at a graph that still refuses what it did not before
     Usual first_usual_;                     // before any trial
     int fresh_{};                           // taken since the baseline began
-    std::vector<Reading> seen_;             // the newest looks at the graph, before it was copied,
-    int looks_{};                           // and how many it took
-    int settling_ = settles;                // ticks a burst of the copy runs before it is read
+    int offer_round_ = 0;
+    std::string control_, video_;
+    std::vector<std::string> suppression_, supply_;
+    int child_windows_ = 0;
     int same_{};                            // trials in a row that failed over the same thing,
     std::string failed_;                    // and what it was
     std::vector<graph_view::Table> tables_; // the graph's, from its first reading
@@ -238,18 +252,24 @@ private:
     }
     void order(Kind kind, policy::Policy change = {}) {
         auto& h = change.head;
-        h.command = std::uint32_t(kind == Kind::settings ? policy::Command::current : kind == Kind::apply ? policy::Command::apply :
+        const bool reading = kind == Kind::settings || kind == Kind::live_settings;
+        h.command = std::uint32_t(reading ? policy::Command::current : kind == Kind::apply ? policy::Command::apply :
                                   kind == Kind::confirm ? policy::Command::confirm : policy::Command::revert);
-        h.topology = kind == Kind::settings ? 0 : topology_;
+        h.topology = reading ? 0 : topology_;
         h.trial_ticks = kind == Kind::apply ? longest_trial : 0;
         send(kind, policy::request(tag_, change));
     }
     // ---- the child ---------------------------------------------------------------------------------------------------
-    static constexpr int settles = 8, settles_most = 512, looks_least = 3, looks_most = 24, burst_ticks = 36, copies_usual = 5, pairs = 4, spoilt = 3;
+    static constexpr int settles = 8, burst_ticks = 36, copies_usual = 5, pairs = 4, spoilt = 3;
     static constexpr double worth = .05, rests_for = 2;     // the least gain that is put on the running graph; a burst's rest, in its own lengths,
     static constexpr double matters = .01;                  // and the least part of the time a tick has: a graph with next to nothing to do is left alone
     static constexpr double held_rests_for = .1;            // and while the graph stands still
     static constexpr int lease = 12;                        // seconds a hold is asked for at a time
+    bool original_ready_ = false, original_leased_ = false;
+    Clock::time_point renew_original_{};
+    bool report_only_ = false;
+    bool detached_ = false, kit_hold_asked_ = false, need_live_settings_ = false;
+    std::map<std::pair<int, int>, std::pair<int, int>> live_paths_;
     bool copying_ = false, holding_ = false;                // `holding_`: the graph is asked to stand still while the child works
     std::string folder_, program_, page_, label_;           // where the kit goes, what the child is (graph_solve --child)
     double rate_ = 60;                                      // the graph's ticks a second
@@ -306,6 +326,7 @@ private:
         const std::filesystem::path at(folder);
         std::filesystem::remove(at / "copy.canvas", e);
         std::filesystem::remove(at / "start.args", e);
+        std::filesystem::remove(at / "copy-graph.key", e);
         std::filesystem::remove(at / "rows.list", e);
         std::filesystem::remove_all(at / "copy.canvas.modules", e);
     }
@@ -334,7 +355,7 @@ private:
         case Step::list: return kit(1, Kind::pieces);
         case Step::take: return kit(2, Kind::part, int(piece_), part_);
         case Step::thank: return kit(3, Kind::taken);
-        case Step::lay: phase_ = Phase::baseline; fresh_ = 0; settling_ = settles; before_.clear(); hold_next_ = {}; return;
+        case Step::lay: phase_ = Phase::baseline; fresh_ = 0; before_.clear(); hold_next_ = {}; return;
         }
     }
     void assembled(Kind kind, const hook::Result& result, const std::vector<std::uint8_t>& b) {
@@ -402,7 +423,7 @@ private:
     void hold(int seconds) { hold_next_ = in(4); send(Kind::hold, hook::request(hook::Op::Hold, tag_, -1, -1, seconds, -1, "", nullptr, 0)); }
     void holds(const hook::Result& result, const std::string& text) {
         const bool stands = result.status == 1 && result.value > 0;
-        if (stands != held_) say(std::string("{\"kind\":\"hold\",\"held\":") + (stands ? "true" : "false") + ",\"why\":" + quoted(text) + "}");
+        if (stands != held_) say(std::string("{\"kind\":\"hold\",\"held\":") + (stands ? "true" : "false") + ",\"why\":" + json_quote(text) + "}");
         if (held_ && !stands && !on_copy()) not_before_ = in(2);     // it finds its pace again first
         held_ = stands;
         if (!stands) hold_next_ = in(30);
@@ -414,25 +435,50 @@ private:
             child_.take(said_);
             const double took = std::chrono::duration<double>(Clock::now() - burst_).count();
             const auto whole = whole_answer(said_);
-            if (!whole && !child_.finished() && took < 900) return;
-            if (!whole) shut_child();
+            if (!whole && !child_.finished()) return;
             bursting_ = false;
-            not_before_ = in((held_ ? held_rests_for : rests_for) * took);
+            not_before_ = detached_ ? Clock::now() : in((held_ ? held_rests_for : rests_for) * took);
             std::string got;
             got.swap(said_);
-            hook::TimingSnapshot a, b;
-            if (!whole || !handed_back(got, a, b)) {
-                if (++lost_ >= 3) { end("the copy does not run"); return; }
-                if (phase_ == Phase::baseline) wanted_.reset(); else fail("its burst came to nothing");
+            if (!whole || got == "NGSX") {
+                end(whole ? "the copy reported a runtime failure" : "the copy exited while measuring");
                 return;
             }
-            lost_ = 0;
-            burst_taken(graph_view::between(graph_view::read(a), graph_view::read(b)));
+            if (detached_ && whole && (got == "NGSR" || got == "NGSM")) {
+                if (phase_ == Phase::baseline) {
+                    wanted_.reset();
+                } else if (search_->on_reference()) {
+                    Measure m;
+                    m.sound = false;
+                    m.why = "the copy's reference could not be measured";
+                    note(m, nullptr);
+                    wanted_.reset();
+                    search_->repeat_reference();
+                    if (got == "NGSR") end("the copy refused its reference settings");
+                } else {
+                    const bool refused = got == "NGSR";
+                    fail(refused ? "the copy rejected these settings" : "the copy's trial could not be measured", refused);
+                }
+                return;
+            }
+            hook::TimingSnapshot a, b;
+            double scheduled_tick_ms = 0;
+            if (!handed_back(got, a, b, scheduled_tick_ms)) {
+                if (phase_ == Phase::baseline || search_->on_reference()) {
+                    wanted_.reset();
+                    if (search_) search_->repeat_reference();
+                } else fail("the copy did not return a usable trial measurement");
+                return;
+            }
+            if (!detached_ && seconds_ == 0 && ++child_windows_ >= 8) shut_child();
+            auto reading = graph_view::between(graph_view::read(a), graph_view::read(b));
+            reading.scheduled_tick_ms = scheduled_tick_ms;
+            burst_taken(std::move(reading));
             return;
         }
         if (!wanted_) {
             if (phase_ == Phase::search) {
-                if (std::chrono::duration<double>(Clock::now() - began_).count() > seconds_) search_->finish();
+                if (seconds_ > 0 && std::chrono::duration<double>(Clock::now() - began_).count() > seconds_) search_->finish();
                 if (search_->done()) { conclude(); return; }
                 wanted_ = search_->next();
             } else wanted_ = State{};
@@ -441,7 +487,10 @@ private:
             nodus::exec::Program p;
             p.path = program_;
             p.working_dir = folder_;
-            p.arguments = {"--child=" + folder_ + "/copy.canvas", "--rows=" + folder_ + "/rows.list", "--settling=" + std::to_string(settling_), "--ticks=" + std::to_string(burst_ticks), "--rate=" + std::to_string(rate_)};
+            const int measured_ticks = control_.empty() ? burst_ticks : int(std::clamp(window_ * rate_, double(burst_ticks), 600.));
+            p.arguments = {"--child=" + folder_ + "/copy.canvas", "--rows=" + folder_ + "/rows.list", "--settling=" + std::to_string(settles), "--ticks=" + std::to_string(measured_ticks), "--rate=" + std::to_string(rate_)};
+            if (detached_) p.arguments.push_back("--reuse-copy");
+            if (!control_.empty()) p.arguments.push_back("--timed-child");
             if (!page_.empty()) { p.arguments.push_back("--page=" + page_); p.arguments.push_back("--label=" + label_); }
             std::string why;
             if (!child_.start(p, why)) { end("no child: " + why); return; }
@@ -450,16 +499,20 @@ private:
         const auto bytes = wanted_->empty() ? std::vector<std::uint8_t>{} : policy::encode(as_policy(*wanted_));
         const std::uint64_t n = bytes.size();
         std::string order(reinterpret_cast<const char*>(&n), sizeof n);
+        if (detached_) {
+            const std::uint32_t warmup = std::uint32_t(settles);
+            order.append(reinterpret_cast<const char*>(&warmup), sizeof warmup);
+        }
         order.append(bytes.begin(), bytes.end());
         child_.send(std::move(order));
         bursting_ = true;
         burst_ = Clock::now();
     }
-    void shut_child() { child_.stop(); up_ = false; }       // it starts again with the next burst
-    // "NGSB", then the two readings, each after its length in 8 bytes; "NGSX" and nothing more for a burst that failed.
+    void shut_child() { child_.stop(); up_ = false; child_windows_ = 0; }       // it starts again with the next burst
+    // NGSB carries two length-prefixed readings. The other replies carry only the outcome.
     static bool whole_answer(const std::string& all) {
         std::size_t at = 4;
-        if (all.compare(0, 4, "NGSX") == 0) return true;
+        if (all == "NGSX" || all == "NGSR" || all == "NGSM") return true;
         for (int k = 0; k < 2; ++k) {
             std::uint64_t n = 0;
             if (all.size() < at + sizeof n) return false;
@@ -468,11 +521,12 @@ private:
             if (n > all.size() - at) return false;
             at += std::size_t(n);
         }
-        return true;
+        return all.size() == at + (all.compare(0, 4, "NGSC") == 0 ? sizeof(double) : 0);
     }
-    static bool handed_back(const std::string& all, hook::TimingSnapshot& a, hook::TimingSnapshot& b) {
+    static bool handed_back(const std::string& all, hook::TimingSnapshot& a, hook::TimingSnapshot& b, double& tick_ms) {
         std::size_t at = 4;
-        if (all.compare(0, 4, "NGSB")) return false;
+        const bool timed = all.compare(0, 4, "NGSC") == 0;
+        if (!timed && all.compare(0, 4, "NGSB")) return false;
         for (auto* s : {&a, &b}) {
             std::uint64_t n = 0;
             std::memcpy(&n, all.data() + at, sizeof n);
@@ -482,41 +536,125 @@ private:
                 s->edge_readings.size() != s->edges.size()) return false;
             at += std::size_t(n);
         }
+        if (timed) {
+            std::memcpy(&tick_ms, all.data() + at, sizeof tick_ms);
+            if (!std::isfinite(tick_ms) || tick_ms <= 0) return false;
+        }
         return true;
     }
-    void burst_taken(const Reading& r) {
+    void apply_contract(Reading& reading) const {
+        if (control_.empty()) return;
+        for (auto& table : reading.tables) {
+            table.supply = !table.inst && table.name != control_ && table.name != video_ &&
+                           std::ranges::find(supply_, table.name) != supply_.end();
+            const auto under = [&](const std::string& root) {
+                return table.name == root || (table.name.starts_with(root) && table.name[root.size()] == '/');
+            };
+            table.suppression_allowed = !table.inst && table.name != control_ && table.name != video_ &&
+                                        std::any_of(suppression_.begin(), suppression_.end(), under);
+        }
+        for (auto& p : reading.paths) {
+            const auto& a = reading.tables[std::size_t(p.a)];
+            const auto& b = reading.tables[std::size_t(p.b)];
+            p.supply = !p.inst && (a.supply || b.supply);
+            p.pace_optional = p.r.keep > 0 && a.name != control_ && b.name != video_ &&
+                              (a.suppression_allowed || b.suppression_allowed);
+        }
+    }
+    std::optional<double> video_rate(const Reading& r) const {
+        if (r.run <= 0) return std::nullopt;
+        std::uint64_t delivered = 0;
+        bool metered = false;
+        for (const auto& p : r.paths) if (!p.inst && p.r.metered && r.tables[std::size_t(p.b)].name == video_) {
+            metered = true;
+            delivered += p.r.reads;
+        }
+        return metered ? std::optional<double>(double(delivered) / r.run) : std::nullopt;
+    }
+    Measure assess(const Reading& r, const Usual& before, const State& state) const {
+        auto m = judge(r, before, state);
+        if (control_.empty()) return m;
+        if (r.scheduled_tick_ms > 0) {
+            m.scheduled_tick_ms = r.scheduled_tick_ms;
+            m.cost = r.scheduled_tick_ms;
+        }
+        m.output_fps = video_rate(r);
+        const auto reference = video_rate(before.all);
+        if (reference && *reference > 0 && m.output_fps) {
+            if (*m.output_fps > 0) m.cost += 1000. / *m.output_fps;
+            else m.cost += 1000. * r.run;
+        }
+        return m;
+    }
+    void burst_taken(Reading r) {
+        if (detached_) disregard_copy_view_packets(r);
+        apply_contract(r);
         if (phase_ == Phase::baseline) {
-            note(judge(r, usual(std::array{r}), {}), &r);
+            note(assess(r, usual(std::array{r}), {}), &r);
             wanted_.reset();
+            if (r.ticks <= 0) return;
+            if (const auto why = copy_shape_difference(here_, r); !why.empty()) {
+                end("the copy is not faithful to the kit's graph: " + why);
+                return;
+            }
             before_.push_back(r);
             ++fresh_;
             usual_ = usual(before_);
-            if (const auto why = unlike(seen_, usual_.all); !why.empty()) {
-                // Every burst begins with what its rows tell each other once at a start, such as a whole ground. So the copy
-                // is given longer before it is read, from now on in every burst.
-                if (settling_ >= settles_most) { end("the copy is not like the graph: " + why); return; }
-                settling_ *= 4;
-                say("{\"kind\":\"settling\",\"ticks\":" + std::to_string(settling_) + ",\"why\":\"" + why + "\"}");
-                shut_child();
-                before_.clear();
-                fresh_ = 0;
+            if (fresh_ < copies_usual) return;
+            if (missing_feedback(here_, usual_.all)) {
+                end("the copy is not like the graph: a lossless feedback loop never started");
                 return;
             }
-            if (fresh_ < copies_usual) return;
             const auto may = candidates(usual_.all);
             auto from = starts();
             for (auto& s : first_to_try(usual_.all, may)) from.push_back(std::move(s));
-            search_ = std::make_unique<Search>(may, seed_, std::move(from), true);
+            search_ = std::make_unique<Search>(may, seed_, std::move(from), true, seconds_ == 0, coverage_baseline_);
+            ++offer_round_;
             began_ = Clock::now();
             phase_ = Phase::search;
             return;
         }
-        const auto m = judge(r, usual_, *wanted_);
+        const bool reference = search_->on_reference();
+        if (detached_ && reference && r.ticks > 0 && !r.same_graph(usual_.all) &&
+            copy_shape_difference(usual_.all, r).empty()) {
+            // Native unfuse can recreate a cable in a different meter slot.
+            // Tables and endpoints are the same, but old per-slot readings
+            // and candidates whose clocks follow a slot need a fresh baseline.
+            say("{\"kind\":\"rebaseline\",\"why\":\"the copy's cable numbering changed\"}");
+            before_.clear();
+            before_.push_back(r);
+            usual_ = usual(before_);
+            fresh_ = 1;
+            wanted_.reset();
+            phase_ = Phase::baseline;
+            return;
+        }
+        auto m = assess(r, usual_, *wanted_);
+        if (reference && r.ticks > 0 && r.same_graph(usual_.all)) {
+            if (!m.sound) {
+                say("{\"kind\":\"rebaseline\",\"why\":" + json_quote(m.why) + "}");
+                search_->repeat_reference();
+                before_.clear();
+            }
+            before_.push_back(r);
+            if (int(before_.size()) > copies_usual) before_.pop_front();
+            usual_ = usual(before_);
+            m = assess(r, usual_, *wanted_);
+        }
         note(m, &r);
         wanted_.reset();
-        const int kept = search_->kept();
-        search_->measured(m);
+        if (reference && !m.sound) {
+            search_->repeat_reference();
+            return;
+        }
+        const int kept = search_->kept(), tried = search_->tried();
+        measure_offer(m);
         if (search_->kept() != kept) { best("best", search_->best()); if (rest_) found(); }
+        if (seconds_ == 0 && search_->tried() != tried && search_->tried() % 8 == 0)
+            say("{\"kind\":\"coverage\",\"pass\":" + std::to_string(search_->sweep_passes()) +
+                ",\"remaining\":" + std::to_string(search_->sweep_remaining()) +
+                ",\"unmeasured\":" + std::to_string(search_->unmeasured_in_sweep()) +
+                ",\"measured_configurations\":" + std::to_string(measured_configurations_.size()) + "}");
     }
     // On the running graph: a window of its own settings, then one of the state on trial, `pairs` times. What it delivers is
     // judged against its own windows, so a pair spoilt by a lull is taken again, a few times.
@@ -559,7 +697,7 @@ private:
         const double doubt = gains_.size() > 1 ? std::sqrt(wide / double(gains_.size() - 1) / double(gains_.size())) : 0;
         char b[160];
         std::snprintf(b, sizeof b, "{\"kind\":\"turns\",\"proved\":%s,\"gain\":%.4f,\"doubt\":%.4f,\"better\":%d,\"pairs\":%d,\"why\":", yes ? "true" : "false", mean, doubt, better_, int(gains_.size()));
-        say(b + quoted(why) + "}");
+        say(b + json_quote(why) + offer_key(search_->offer()) + "}");
         if (yes && keep_) { phase_ = Phase::keep; return; }
         verdict_ = yes ? "better" : "not better on the running graph" + (why.empty() ? "" : ": " + why);
         if (leaving_ || calm_.empty()) { end(""); return; }
@@ -569,12 +707,12 @@ private:
     static constexpr int drains = 6;
     bool backed_up(const Reading& r) const {
         for (std::size_t i = 0; i < r.paths.size() && i < calm_.size(); ++i)
-            if (double(r.paths[i].r.reads) >= enough && waited(r.paths[i].r) > calm_[i] + .5) return true;
+            if (!r.paths[i].supply && double(r.paths[i].r.reads) >= enough && waited(r.paths[i].r) > calm_[i] + .5) return true;
         return false;
     }
     State all_at_once() const {           // every table takes what waits for it, for one window
         State s;
-        for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].canvas != 0 && !tables_[t].inst && tables_[t].kids.empty()) s[int(t)].batch = nodus::kBatchAll;
+        for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].canvas != 0 && !tables_[t].inst && !tables_[t].supply && tables_[t].kids.empty()) s[int(t)].batch = nodus::kBatchAll;
         return s;
     }
     // ---- standing by -------------------------------------------------------------------------------------------------
@@ -633,13 +771,17 @@ private:
         plain_.clear(); gains_.clear(); saves_.clear();
         better_ = spoiled_ = lost_ = 0;
         fresh_turns();
-        say("{\"kind\":\"again\",\"why\":" + quoted(why) + "}");
+        say("{\"kind\":\"again\",\"why\":" + json_quote(why) + "}");
         search_.reset(); tables_.clear(); before_.clear(); way_.clear(); usual_paces_.clear();
+        coverage_baseline_.clear(); measured_configurations_.clear();
         first_.reset(); wanted_.reset();
         usual_ = first_usual_ = {};
         fresh_ = same_ = odd_ = mending_ = silent_ = moved_ = 0;
         level_ = 0;
         ++seed_;
+        original_ready_ = false;
+        kit_hold_asked_ = need_live_settings_ = false;
+        live_paths_.clear();
         phase_ = Phase::settings;
     }
     void ask() {
@@ -650,6 +792,7 @@ private:
             out_.reset();
             if (lost == Kind::meter) metered_ = {};
             if (lost == Kind::findings) { told(); return; }
+            if (lost == Kind::original || lost == Kind::release_original) return;
             if (lost == Kind::hold) { held_ = false; return; }      // it ends by itself
             if (lost == Kind::kit || lost == Kind::part || lost == Kind::pieces || lost == Kind::taken) { if (++refused_ > 20) end("no kit: the graph does not answer"); return; }
             // A state the graph is too slow to answer in is no state to keep. The trial ends by itself.
@@ -661,14 +804,29 @@ private:
         }
         if (!past(not_before_)) return;
         ++tag_;
-        if (held_ && !on_copy()) { hold(0); return; }
-        if (on_copy()) {                            // nothing else is asked of the running graph, and its timing goes home by itself
-            if (holding_ && past(hold_next_)) hold(lease); else burst();
+        const bool detached_search = detached_ && on_copy();
+        const bool taking_kit = detached_ && phase_ == Phase::copy && step_ == Step::ask;
+        if (held_ && (detached_search || (!on_copy() && !taking_kit))) { hold(0); return; }
+        if (original_leased_ && (detached_search || phase_ == Phase::over || phase_ == Phase::watch) && !trial_) {
+            original_leased_ = false;
+            original_ready_ = false;
+            send(Kind::release_original, hook::request(hook::Op::FuseGroup, tag_, -1, -1, 0, tuning::kOriginalTables, "", nullptr, 0));
             return;
         }
+        if (copying_ && !report_only_ && !detached_search && phase_ != Phase::over && phase_ != Phase::watch &&
+            (!original_ready_ || (original_leased_ && past(renew_original_)))) {
+            send(Kind::original, hook::request(hook::Op::FuseGroup, tag_, -1, -1, tuning::kLongestLease, tuning::kOriginalTables, "", nullptr, 0));
+            return;
+        }
+        if (on_copy()) {                            // nothing else is asked of the running graph, and its timing goes home by itself
+            if (!detached_ && holding_ && past(hold_next_)) hold(lease); else burst();
+            return;
+        }
+        if (taking_kit && holding_ && !kit_hold_asked_) { kit_hold_asked_ = true; hold(lease); return; }
         if (!findings_.empty()) { send(Kind::findings, hook::request(hook::Op::Findings, tag_, -1, -1, -1, -1, findings_, nullptr, 0)); return; }
         if (phase_ == Phase::over) return;
         if (phase_ == Phase::copy) { assemble(); return; }
+        if (phase_ == Phase::turns && need_live_settings_) { order(Kind::live_settings); return; }
         if (past(metered_)) {
             metered_ = in(5);
             send(Kind::meter, hook::request(hook::Op::MeterEdges, tag_, -1, -1, copying_ ? 600 : 1800, -1, "live page", nullptr, 0));   // the pages' lease and this are one
@@ -682,7 +840,7 @@ private:
         }
         if (!wanted_) {
             if (phase_ == Phase::search) {
-                if (std::chrono::duration<double>(Clock::now() - began_).count() > seconds_) search_->finish();
+                if (seconds_ > 0 && std::chrono::duration<double>(Clock::now() - began_).count() > seconds_) search_->finish();
                 if (search_->done()) { conclude(); return; }
                 wanted_ = search_->next();
             } else if (phase_ == Phase::turns && drain_) { drain_ = false; draining_ = true; wanted_ = all_at_once(); }
@@ -698,6 +856,62 @@ private:
         on_ = to;
         order(Kind::apply, as_policy(to));
     }
+    using PathEnds = std::array<int, 6>;
+    static PathEnds ends_of(const Reading& reading, const graph_view::Path& path) {
+        const auto& from = reading.tables[std::size_t(path.a)];
+        const auto& to = reading.tables[std::size_t(path.b)];
+        return {from.canvas, from.module, path.from, to.canvas, to.module, path.to};
+    }
+    // The fuser can leave a dormant wrapper and renumber cables. Check the actual ends and restore the snapshot's
+    // original order before comparing readings. The next policy still uses this live graph's numbering.
+    bool align_live(Reading& live) {
+        std::map<std::pair<int, int>, int> originals;
+        for (std::size_t i = 0; i < here_.tables.size(); ++i) {
+            const auto& t = here_.tables[i];
+            originals[{t.canvas, t.module}] = int(i);
+        }
+        std::vector<graph_view::Table> ordered(here_.tables.size());
+        std::vector<int> indices(live.tables.size(), -1);
+        std::size_t found = 0;
+        for (std::size_t i = 0; i < live.tables.size(); ++i) {
+            const auto& t = live.tables[i];
+            const auto at = originals.find({t.canvas, t.module});
+            if (at == originals.end()) {
+                if (!t.paused || !t.rows.starts_with("nodus.fused.")) return false;
+                continue;
+            }
+            const auto& was = here_.tables[std::size_t(at->second)];
+            if (t.name != was.name || t.rows != was.rows || t.kids != was.kids) return false;
+            ordered[std::size_t(at->second)] = t;
+            indices[i] = at->second;
+            ++found;
+        }
+        if (found != ordered.size() || live.paths.size() != here_.paths.size()) return false;
+        std::map<PathEnds, std::vector<graph_view::Path>> cables;
+        for (auto p : live.paths) {
+            const auto ends = ends_of(live, p);
+            p.a = indices[std::size_t(p.a)]; p.b = indices[std::size_t(p.b)];
+            if (p.a < 0 || p.b < 0) return false;
+            cables[ends].push_back(p);
+        }
+        live_paths_.clear();
+        for (const auto& path : usual_.all.paths) {
+            if (const auto at = cables.find(ends_of(usual_.all, path)); at != cables.end() && at->second.size() == 1)
+                live_paths_[{path.canvas, path.index}] = {at->second.front().canvas, at->second.front().index};
+        }
+        for (const auto& [table, setting] : search_->best())
+            if (policy::follows_path(setting.clock) && !live_paths_.count({policy::followed_canvas(setting.clock), policy::followed_index(setting.clock)})) return false;
+        std::vector<graph_view::Path> paths;
+        for (const auto& was : here_.paths) {
+            auto& options = cables[ends_of(here_, was)];
+            const auto at = std::find_if(options.begin(), options.end(), [&](const auto& p) { return p.plugged == was.plugged; });
+            if (at == options.end()) return false;
+            paths.push_back(*at);
+            options.erase(at);
+        }
+        live.tables = std::move(ordered); live.paths = std::move(paths); live.canvases = here_.canvases;
+        return true;
+    }
     policy::Policy as_policy(const State& to) const {
         policy::Policy p;
         for (const auto& [t, s] : to) {
@@ -705,14 +919,17 @@ private:
             policy::Table r;
             r.canvas = tables_[std::size_t(t)].canvas; r.module = tables_[std::size_t(t)].module;
             r.mode = s.mode; r.skip = s.skip; r.clock = s.clock; r.batch = s.batch; r.workers = s.workers;
+            if (detached_ && (phase_ == Phase::turns || phase_ == Phase::keep) && policy::follows_path(r.clock))
+                if (const auto at = live_paths_.find({policy::followed_canvas(r.clock), policy::followed_index(r.clock)}); at != live_paths_.end())
+                    r.clock = policy::follow_path(at->second.first, at->second.second);
             p.tables.push_back(r);
         }
         return p;
     }
-    void fail(const std::string& why) {
+    void fail(const std::string& why, bool refused = false) {
         Measure m;
-        m.sound = false; m.why = why;
-        if (phase_ == Phase::search) { note(m, nullptr); if (!search_->on_reference() || search_->finishing()) search_->measured(m); }
+        m.sound = false; m.why = why; m.refused = refused;
+        if (phase_ == Phase::search) { note(m, nullptr); if (!search_->on_reference() || search_->finishing()) measure_offer(m); }
         wanted_.reset();
         draining_ = false;
         if (phase_ == Phase::turns && ++spoiled_ > spoilt) { if (leaving_) end(""); else { spoiled_ = 0; proved(false, why); } }
@@ -725,6 +942,18 @@ private:
         if (result.magic != hook::kResultMagic || !out_ || result.tag != tag_) return;
         const Kind kind = *out_;
         out_.reset();
+        if (kind == Kind::release_original) return;
+        if (kind == Kind::original) {
+            if (result.status != 1 || (original_leased_ && result.value == 0)) {
+                const std::string why(b.begin() + sizeof(result), b.end());
+                end(why.empty() ? "the graph did not offer its original tables" : why);
+                return;
+            }
+            original_ready_ = true;
+            original_leased_ = result.value > 0;
+            if (original_leased_) renew_original_ = in(result.value / 3.);
+            return;
+        }
         if (kind == Kind::findings) { told(); return; }
         if (kind == Kind::hold) { holds(result, std::string(b.begin() + sizeof(result), b.end())); return; }
         if (kind == Kind::meter || phase_ == Phase::over) return;
@@ -734,6 +963,9 @@ private:
             if (!hook::decode_timing_snapshot(b.data(), b.size(), result, s) || s.edge_readings.size() != s.edges.size()) { not_before_ = in(.5); return; }
             fusing_ = !s.fusing.now.empty();   // the graph is busy compiling itself, and times what it made
             auto now = graph_view::read(s);
+            if (detached_) disregard_copy_view_packets(now);
+            apply_contract(now);
+            if (detached_ && phase_ == Phase::turns && !align_live(now)) { end("the original graph changed during the copy search"); return; }
             // The graph may have changed between two windows as well: the search is of the tables it began with.
             if (!tables_.empty() && !std::equal(tables_.begin(), tables_.end(), now.tables.begin(), now.tables.end(),
                                                 [](const auto& a, const auto& b) { return a.name == b.name; })) { end("the graph changed"); return; }
@@ -752,7 +984,24 @@ private:
         const bool read = policy::decode_answer(b.data(), b.size(), result, receipt, &got);
         const auto status = read ? policy::Status(receipt.status) : policy::Status::failed;
         const bool done = status == policy::Status::done;
-        if (kind == Kind::settings) {
+        if (kind == Kind::live_settings) {
+            if (!done) { end("the original graph's current settings could not be read"); return; }
+            // Do not overwrite a change somebody made while the original was free to run.
+            for (const auto& change : as_policy(search_->best()).tables) {
+                const auto same_table = [&](const auto& at) { return at.canvas == change.canvas && at.module == change.module; };
+                const auto old = std::find_if(present_.tables.begin(), present_.tables.end(), same_table);
+                const auto now = std::find_if(got.tables.begin(), got.tables.end(), same_table);
+                if (old == present_.tables.end() || now == got.tables.end() ||
+                    (change.mode != leave && old->mode != now->mode) || (change.clock != leave && old->clock != now->clock) ||
+                    (change.skip != leave && old->skip != now->skip) || (change.batch != leave && old->batch != now->batch) ||
+                    (change.workers != leave && old->workers != now->workers)) {
+                    end("the original settings changed during the copy search");
+                    return;
+                }
+            }
+            topology_ = receipt.topology;
+            need_live_settings_ = false;
+        } else if (kind == Kind::settings) {
             if (!done) { not_before_ = in(1); return; }
             present_ = std::move(got); topology_ = receipt.topology;
             phase_ = copying_ ? Phase::look : Phase::baseline;
@@ -768,7 +1017,8 @@ private:
             else fail("refused");
         } else if (kind == Kind::confirm) {
             trial_ = !done;                // what is not kept is still on trial: it is taken back now, and not when its time is up
-            const auto line = std::string("{\"kind\":\"kept\",\"done\":") + (done ? "true}" : "false}");
+            const auto line = std::string("{\"kind\":\"kept\",\"done\":") + (done ? "true" : "false") +
+                              offer_key(search_->offer()) + "}";
             if (!copying_) { say(line); if (trial_) { ++tag_; order(Kind::undo); trial_ = false; } rests(); return; }
             verdict_ = done ? "kept" : read ? "better, and could not be kept" : "better, and this graph keeps nothing it is shown";
             if (!done) { leaving_ = true; phase_ = Phase::turns; wanted_.reset(); first_.reset(); return; }
@@ -816,13 +1066,32 @@ private:
         if (phase_ == Phase::look) {
             note(judge(r, usual(std::array{r}), {}), &r);
             wanted_.reset();
-            // A graph called upon as it starts is still telling its own tables where they are, and its paths swing by themselves:
-            // it is looked at until a look shows nothing the few before it did not, or often enough.
-            const bool steady = seen_.size() >= looks_least && unlike(seen_, r).empty();
-            if (seen_.size() >= looks_least) seen_.erase(seen_.begin());
-            seen_.push_back(r);
-            if (!steady && ++looks_ < looks_most) { not_before_ = in(2); return; }
-            looks_ = 0;
+            if (r.ticks <= 0) return;
+            if (!control_.empty()) {
+                const auto has = [&](const std::string& name) {
+                    return std::count_if(r.tables.begin(), r.tables.end(), [&](const auto& t) { return !t.inst && t.name == name; }) == 1;
+                };
+                if (!has(control_) || !has(video_)) { end("the contract's control or video boundary is missing or ambiguous"); return; }
+                std::string report = "{\"kind\":\"contract\",\"control\":" + json_quote(control_) + ",\"video\":" + json_quote(video_) + ",\"suppression\":[";
+                bool first = true;
+                for (const auto& name : suppression_) {
+                    if (!has(name)) { end("unknown or ambiguous suppression subgraph: " + name); return; }
+                    if (!first) report += ',';
+                    first = false;
+                    report += json_quote(name);
+                }
+                report += "],\"supply\":[";
+                first = true;
+                for (const auto& name : supply_) {
+                    if (!has(name) || name == control_ || name == video_ || std::ranges::find(suppression_, name) != suppression_.end()) {
+                        end("invalid or ambiguous supply table: " + name); return;
+                    }
+                    if (!first) report += ',';
+                    first = false;
+                    report += json_quote(name);
+                }
+                say(report + "]}");
+            }
             here_ = r; step_ = Step::ask; refused_ = 0; phase_ = Phase::copy;
             return;
         }
@@ -850,7 +1119,8 @@ private:
                     for (const int t : way_) line += (line.back() == '[' ? "" : ",") + std::to_string(t);
                     say(line + "]}");
                 }
-                search_ = std::make_unique<Search>(candidates(usual_.all, way_), seed_, starts());
+                search_ = std::make_unique<Search>(candidates(usual_.all, way_), seed_, starts(), false, seconds_ == 0, coverage_baseline_);
+                ++offer_round_;
                 began_ = Clock::now();
             }
             phase_ = Phase::search;
@@ -882,7 +1152,7 @@ private:
             if (same_ >= 4 && !search_->finishing()) { same_ = 0; fresh_ = untouched / 2; phase_ = Phase::baseline; }
         }
         const int kept = search_->kept();
-        search_->measured(m);
+        measure_offer(m);
         if (search_->kept() != kept) { best("best", search_->best()); if (rest_) found(); }
     }
     void remember(const Reading& r) { before_.push_back(r); if (int(before_.size()) > remembered) before_.pop_front(); }
@@ -902,12 +1172,15 @@ private:
     void describe(const Reading& r) {
         std::map<std::pair<int, int>, const policy::Table*> set;
         for (const auto& t : present_.tables) set[{t.canvas, t.module}] = &t;
+        coverage_baseline_.clear();
+        coverage_baseline_.reserve(r.tables.size());
         std::string out = "{\"kind\":\"graph\",\"tables\":[";
         for (std::size_t t = 0; t < r.tables.size(); ++t) {
             const auto& at = r.tables[t];
             const auto p = set.find({at.canvas, at.module});
             const policy::Table now = p == set.end() ? policy::Table{} : *p->second;
-            out += (t ? ",[" : "[") + std::to_string(at.canvas) + "," + std::to_string(at.module) + "," + quoted(at.name) + "," + quoted(at.rows);
+            coverage_baseline_.push_back({now.mode, now.skip, now.clock, now.batch, now.workers});
+            out += (t ? ",[" : "[") + std::to_string(at.canvas) + "," + std::to_string(at.module) + "," + json_quote(at.name) + "," + json_quote(at.rows);
             for (const int v : {now.mode, now.skip, now.clock}) out += "," + std::to_string(v);
             out += "]";
         }
@@ -918,43 +1191,111 @@ private:
         }
         say(out + "]}");
     }
+    std::string offer_key(int offer) const {
+        return ",\"round\":" + std::to_string(offer_round_) + ",\"offer\":" + std::to_string(offer);
+    }
+    void measure_offer(const Measure& m) {
+        search_->measured(m);
+        const auto& d = search_->decision();
+        if (!d) return;
+        auto out = std::string("{\"kind\":\"offer\"") + offer_key(d->offer) +
+                   ",\"stage\":" + json_quote(d->stage) + ",\"retained\":" + (d->retained ? "true" : "false") +
+                   ",\"why\":" + json_quote(d->why) + ",\"state\":" + settings_of(d->state) +
+                   ",\"reference\":" + settings_of(d->reference) + ",\"paired_gains\":[";
+        for (std::size_t i = 0; i < d->differences.size(); ++i)
+            out += (i ? "," : "") + std::to_string(-d->differences[i]);
+        say(out + "]}");
+    }
     void note(const Measure& m, const Reading* r) {
         char b[256];
         std::snprintf(b, sizeof b, "{\"kind\":\"window\",\"phase\":\"%s\",\"cost\":%.4f,\"tick\":%.4f,\"sound\":%s,",
                       phase_ == Phase::baseline ? "baseline" : phase_ == Phase::watch ? "watch" : phase_ == Phase::look ? "look" : phase_ == Phase::turns ? "turn" : search_->finishing() ? "finish" : search_->on_reference() ? "reference" : "trial",
                       m.cost, m.tick, m.sound ? "true" : "false");
         std::string out = b;
-        out += "\"why\":" + quoted(m.why) + ",\"state\":" + settings_of(wanted_ ? *wanted_ : State{});
+        const auto state = settings_of(wanted_ ? *wanted_ : State{});
+        out += "\"why\":" + json_quote(m.why) + ",\"state\":" + state;
+        if (r && !control_.empty()) {
+            out += ",\"scheduled_tick_wall_ms\":" + (m.scheduled_tick_ms ? std::to_string(*m.scheduled_tick_ms) : "null");
+            out += ",\"video_output_fps\":" + (m.output_fps ? std::to_string(*m.output_fps) : "null");
+            out += ",\"control_to_video_ms\":null";
+        }
+        if (search_ && (phase_ == Phase::search || phase_ == Phase::turns)) {
+            const char* role = phase_ == Phase::turns ? (draining_ ? "live_drain" :
+                (wanted_ && !wanted_->empty() ? "live_trial" : "live_reference")) :
+                (search_->on_reference() ? "reference" : "trial");
+            const auto key = offer_key(search_->offer());
+            out += key;
+            auto evidence = std::string("{\"kind\":\"offer_window\"") + key + ",\"role\":" + json_quote(role) +
+                            ",\"sound\":" + (m.sound ? "true" : "false") + ",\"why\":" + json_quote(m.why) +
+                            ",\"state\":" + state;
+            if (r) {
+                std::snprintf(b, sizeof b, ",\"score\":%.6g,\"table_tick_ms\":%.6g,\"table_work_ms\":%.6g,\"freshness\":%.6g,\"ticks\":%.0f,\"seconds\":%.6g",
+                              m.cost, m.tick, m.work, m.fresh, r->ticks, r->run);
+                evidence += b;
+                if (!control_.empty()) {
+                    evidence += ",\"scheduled_tick_wall_ms\":";
+                    evidence += m.scheduled_tick_ms ? std::to_string(*m.scheduled_tick_ms) : "null";
+                    evidence += ",\"video_output_fps\":";
+                    evidence += m.output_fps ? std::to_string(*m.output_fps) : "null";
+                    evidence += ",\"control_to_video_ms\":null";
+                }
+                if (players_ && !waits_.empty()) {
+                    std::snprintf(b, sizeof b, ",\"camera_response_ms\":%.6g,\"route_frame_ms\":%.6g,\"camera_samples\":%zu",
+                                  m.response, m.frame, waits_.size());
+                    evidence += b;
+                }
+            }
+            if (r && m.failed_path && *m.failed_path < r->paths.size()) {
+                const auto& path = r->paths[*m.failed_path];
+                evidence += ",\"delivery\":{\"from\":" + json_quote(r->tables[std::size_t(path.a)].name) +
+                            ",\"to\":" + json_quote(r->tables[std::size_t(path.b)].name) +
+                            ",\"writes\":" + std::to_string(path.r.writes) + ",\"reads\":" + std::to_string(path.r.reads) +
+                            ",\"refused\":" + std::to_string(path.r.refused) + ",\"overwritten\":" + std::to_string(path.r.dropped);
+                if (m.minimum_reads) evidence += ",\"minimum_reads\":" + std::to_string(*m.minimum_reads);
+                evidence += "}";
+            }
+            say(evidence + "}");
+        }
+        if (phase_ == Phase::search && !search_->on_reference() && wanted_ && r && r->ticks > 0 && r->same_graph(usual_.all)) {
+            const State configuration = changes_from(*wanted_, coverage_baseline_);
+            if (!configuration.empty() && measured_configurations_.insert(configuration).second)
+                out += ",\"first_measurement_of\":" + settings_of(configuration);
+        }
         if (r) {
             std::snprintf(b, sizeof b, ",\"response\":%.2f,\"frame\":%.2f,\"pace\":%.3f,\"heard\":%d,\"run\":%.3f,\"ticks\":%.0f,\"us\":[", m.response, m.frame, m.pace, int(waits_.size()), r->run, r->ticks);
             out += b;
             for (std::size_t t = 0; t < r->tables.size(); ++t) {
-                std::snprintf(b, sizeof b, "%s%.3g", t ? "," : "", r->ticks > 0 ? 1e6 * r->tables[t].seconds / r->ticks : 0.);
+                std::snprintf(b, sizeof b, "%s%.3g", t ? "," : "", !r->tables[t].supply && r->ticks > 0 ? 1e6 * r->tables[t].seconds / r->ticks : 0.);
                 out += b;
             }
             out += "],\"runs\":[";
-            for (std::size_t t = 0; t < r->tables.size(); ++t) out += (t ? "," : "") + std::to_string(r->tables[t].runs);
+            for (std::size_t t = 0; t < r->tables.size(); ++t) out += (t ? "," : "") + std::to_string(r->tables[t].supply ? 0 : r->tables[t].runs);
             out += "],\"reads\":[";
-            for (std::size_t i = 0; i < r->paths.size(); ++i) out += (i ? "," : "") + std::to_string(r->paths[i].r.reads);
+            for (std::size_t i = 0; i < r->paths.size(); ++i) out += (i ? "," : "") + std::to_string(r->paths[i].supply ? 0 : r->paths[i].r.reads);
             out += "],\"refused\":[";
-            for (std::size_t i = 0; i < r->paths.size(); ++i) out += (i ? "," : "") + std::to_string(r->paths[i].r.refused);
+            for (std::size_t i = 0; i < r->paths.size(); ++i) out += (i ? "," : "") + std::to_string(r->paths[i].supply ? 0 : r->paths[i].r.refused);
             out += "],\"waits\":[";
-            for (std::size_t i = 0; i < r->paths.size(); ++i) { std::snprintf(b, sizeof b, "%s%.3g", i ? "," : "", waited(r->paths[i].r)); out += b; }
+            for (std::size_t i = 0; i < r->paths.size(); ++i) { std::snprintf(b, sizeof b, "%s%.3g", i ? "," : "", r->paths[i].supply ? 0. : waited(r->paths[i].r)); out += b; }
             out += "]";
         }
         say(out + "}");
     }
     void best(const char* kind, const State& s, const std::string& more = {}) {
         std::string out = std::string("{\"kind\":\"") + kind + "\",\"tried\":" + std::to_string(search_->tried()) + ",\"windows\":" + std::to_string(search_->windows()) +
-                          ",\"restarts\":" + std::to_string(search_->restarts()) + more + ",\"set\":[";
+                          ",\"restarts\":" + std::to_string(search_->restarts()) +
+                          ",\"measured_configurations\":" + std::to_string(measured_configurations_.size()) +
+                          ",\"unmeasured\":" + std::to_string(search_->unmeasured_in_sweep()) +
+                          ",\"coverage_passes\":" + std::to_string(search_->sweep_passes()) + more + ",\"set\":[";
         bool any = false;
         for (const auto& [t, x] : s) {
             const auto& at = tables_[std::size_t(t)];
             out += (any ? ",[" : "[") + std::to_string(at.canvas) + "," + std::to_string(at.module) + "," + std::to_string(x.mode) + "," + std::to_string(x.skip) + "," +
-                   std::to_string(x.clock) + "," + (copying_ ? std::to_string(x.batch) + "," + std::to_string(x.workers) + "," : "") + quoted(at.name) + "]";
+                   std::to_string(x.clock) + "," + (copying_ ? std::to_string(x.batch) + "," + std::to_string(x.workers) + "," : "") + json_quote(at.name) + "]";
             any = true;
         }
-        say(out + "]}");
+        const auto& decision = search_->decision();
+        const int offer = std::strcmp(kind, "best") == 0 && decision ? decision->offer : search_->offer();
+        say(out + "]" + offer_key(offer) + "}");
     }
     void conclude() {
         char b[128];
@@ -962,11 +1303,18 @@ private:
         best("result", search_->best(), b);
         if (copying_) {
             shut();
+            if (!control_.empty()) {
+                verdict_ = "contract offers retained; correlated control-to-video measurements are required before keeping";
+                end("");
+                return;
+            }
             if (search_->best().empty() || search_->gain() < worth || search_->gain() < 3 * search_->doubt()) { end(""); return; }
+            if (report_only_) { verdict_ = "better on the copy"; end(""); return; }
             plain_.clear(); gains_.clear(); saves_.clear();
             better_ = spoiled_ = 0;
             fresh_turns();
             wanted_.reset(); first_.reset();
+            if (detached_) { original_ready_ = false; need_live_settings_ = true; }
             phase_ = Phase::turns;
             return;
         }
@@ -980,7 +1328,7 @@ private:
         char b[256];
         double mean = 0;
         for (const double g : gains_) mean += g / double(gains_.size());
-        findings_ = "{\"answer\":" + quoted(verdict_.empty() ? "nothing better was found" : verdict_);
+        findings_ = "{\"answer\":" + json_quote(verdict_.empty() ? "nothing better was found" : verdict_);
         if (search_) {
             std::snprintf(b, sizeof b, ",\"gain\":%.4f,\"better\":%d,\"pairs\":%d,\"copy_gain\":%.4f,\"copy_doubt\":%.4f,\"tried\":%d", mean, better_, int(gains_.size()), search_->gain(), search_->doubt(), search_->tried());
             findings_ += b;
@@ -989,7 +1337,7 @@ private:
             for (const auto& [t, x] : search_->best()) {
                 const auto& at = tables_[std::size_t(t)];
                 std::snprintf(b, sizeof b, "%s[%d,%d,%d,%d,%d,%d,%d,", any ? "," : "", at.canvas, at.module, x.mode, x.skip, x.clock, x.batch, x.workers);
-                findings_ += b + quoted(at.name) + "]";
+                findings_ += b + json_quote(at.name) + "]";
                 any = true;
             }
             findings_ += "]";
@@ -999,7 +1347,9 @@ private:
     }
     void told() { findings_.clear(); if (!closing_.empty()) say(closing_); closing_.clear(); }
     void end(const std::string& why) {
-        const auto line = "{\"kind\":\"end\",\"why\":" + quoted(why) + "}";
+        const auto line = "{\"kind\":\"end\",\"why\":" + json_quote(why) +
+                          (verdict_.empty() ? "" : ",\"verdict\":" + json_quote(verdict_)) +
+                          (search_ ? offer_key(search_->offer()) : "") + "}";
         if (copying_) { if (!why.empty()) verdict_ = why; finish(line); } else say(line);
         if (rest_) {
             // A graph that changed is another graph: it is learned from the beginning, once it has been left alone a while.

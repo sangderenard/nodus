@@ -218,6 +218,8 @@ struct NodusHeadlessGraph {
     std::vector<std::pair<NodusHeadlessGraph*, int32_t>> linked_clocks;    // the tables that have one now
     uint64_t linked_epoch = ~0ull;
     std::map<BuiltPlace, int32_t> policy_built;
+    // Named policies are retained independently of the active tables and the as-built policy.
+    std::map<std::string, nodus::graph_policy::Policy> run_profiles;
     std::chrono::steady_clock::time_point policy_until{};   // and the time it ends, should the ticks themselves slow down
     uint64_t policy_deadline = 0, policy_generation = 0, policy_expired = 0;
     struct { uint32_t stage = 0; std::string now; std::vector<std::pair<NodusHeadlessGraph*, int32_t>> places; std::chrono::steady_clock::time_point since{}; } fusing;   // what the keeper is at, for a reading (see_units)
@@ -228,6 +230,8 @@ struct NodusHeadlessGraph {
     std::vector<Still> held_still;       // tables standing still while the keeper times (FuseGroup b = 7): let go before a save
     std::vector<Still> held_for_tuning;  // tables standing still while another instance tunes a copy of this graph (nodus_headless_tuning.inl)
     std::chrono::steady_clock::time_point tuning_hold_until{};
+    std::chrono::steady_clock::time_point tuning_original_until{};
+    std::string tuning_original_link;
     std::shared_ptr<InstanceKit> instance_kit;      // the full kit another instance asked for, while it takes it
     uint64_t fuse_epoch = 0;             // how often its tables, rows or cables were changed, by whoever asked (FuseGroup b = 4)
     bool policy_trial = false;
@@ -1350,41 +1354,63 @@ static void return_spare_slot(NodusHeadlessGraph* top, int32_t slot) {
 }
 // Cables from (module, contact) are plugged into (to, to_contact) instead, contract and all, with the queue itself: what waits
 // in it is still there. What a port does when nothing waits is that port's own setting, and stays it.
-static bool move_cables(NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t to, int32_t to_contact, bool outward) {
-    struct Laid { GP_CanvasEdgeDesc desc; int32_t type; NodusCableContract contract; bool has_contract; int32_t queue; };
+static bool move_cables(NodusHeadlessGraph* g, int32_t module, int32_t contact, int32_t to, int32_t to_contact, bool outward,
+                        bool reuse_empty = false) {
+    struct Laid { GP_CanvasEdgeDesc desc; int32_t index; bool fresh; };
     std::vector<Laid> laid;
-    NodusHeadlessGraph* top = g;
-    while (top->parent) top = top->parent;
+    const auto refuse = [&](const char* why) {
+        for (auto it = laid.rbegin(); it != laid.rend(); ++it) {
+            if (!it->fresh) continue;
+            const int32_t edge = gp_canvas_find_edge(g->ctx, &it->desc);
+            if (edge >= 0) nodus_headless_remove_edge(g, edge);
+        }
+        std::fprintf(stderr, "[cable move] %d:%d to %d:%d: %s\n", module, contact, to, to_contact, why);
+        return false;
+    };
     int32_t empty = 0;
     if (!outward) nodus_headless_get_port_empty(g, to, to_contact, &empty, nullptr);
-    for (int32_t e = nodus_headless_get_edge_count(g); e-- > 0;) {
-        Laid l{};
-        if (!nodus_headless_get_edge(g, e, &l.desc, &l.type)) continue;
-        auto& end = outward ? l.desc.a_module : l.desc.b_module;
-        auto& at = outward ? l.desc.a_contact_idx : l.desc.b_contact_idx;
+    for (int32_t e = 0, count = nodus_headless_get_edge_count(g); e < count; ++e) {
+        GP_CanvasEdgeDesc desc{};
+        int32_t type = 0;
+        if (!nodus_headless_get_edge(g, e, &desc, &type)) continue;
+        auto& end = outward ? desc.a_module : desc.b_module;
+        auto& at = outward ? desc.a_contact_idx : desc.b_contact_idx;
         if (end != module || at != contact) continue;
-        l.has_contract = nodus_headless_get_edge_contract(g, e, &l.contract) != 0;
-        if (!outward) l.contract.empty = empty;
+        NodusCableContract contract{};
+        if (!nodus_headless_get_edge_contract(g, e, &contract)) return refuse("could not read the source contract");
+        if (!outward) contract.empty = empty;
         end = to; at = to_contact;
-        // The wire table keeps the queue while the cable is out: a queue is shared by whoever holds it.
-        l.queue = spare_slot(top);
-        if (l.queue < 0 || !gp_table_edge_share(top->tree_wires, l.queue, g->table, g->edges[size_t(e)].table_edge_idx)) return false;
-        if (!nodus_headless_remove_edge(g, e)) return false;
-        laid.push_back(std::move(l));
+        int32_t added = gp_canvas_find_edge(g->ctx, &desc);
+        const bool fresh = added < 0;
+        if (!fresh) {
+            GP_CanvasEdgeDesc duplicate{};
+            int32_t duplicate_type = 0;
+            if (!reuse_empty || !nodus_headless_get_edge(g, added, &duplicate, &duplicate_type) || duplicate_type != type ||
+                gp_table_edge_waiting(g->table, g->edges[size_t(added)].table_edge_idx) != 0)
+                return refuse("the destination already has a cable that cannot be reused");
+        } else added = nodus_headless_add_edge(g, &desc, type);
+        if (gp_canvas_find_edge(g->ctx, &desc) >= 0) laid.push_back({desc, e, fresh});
+        if (added < 0 || !nodus_headless_set_edge_contract(g, added, &contract)) return refuse("could not lay the destination cable");
     }
-    bool good = true;
-    for (auto l = laid.rbegin(); l != laid.rend(); ++l) {
-        const int32_t e = nodus_headless_add_edge(g, &l->desc, l->type);
-        good = e >= 0 && (!l->has_contract || nodus_headless_set_edge_contract(g, e, &l->contract)) && good;
-        if (!good) continue;
-        const int32_t now = g->edges[size_t(e)].table_edge_idx;
-        if (!gp_table_edge_share(g->table, now, top->tree_wires, l->queue)) { good = false; continue; }
-        return_spare_slot(top, l->queue);
-        const auto reader = scalar_reader_key(l->desc.b_module, l->desc.b_contact_idx);
+    // Keep the originals in place until the destination cables have all been validated and share the original queues.
+    for (const auto& l : laid) {
+        const int32_t added = gp_canvas_find_edge(g->ctx, &l.desc);
+        const int32_t from = g->edges[size_t(l.index)].table_edge_idx;
+        if (added < 0 || !gp_table_edge_share(g->table, g->edges[size_t(added)].table_edge_idx, g->table, from))
+            return refuse("could not give the destination its queue");
+    }
+    bool good = !laid.empty();
+    for (auto it = laid.rbegin(); it != laid.rend(); ++it) {
+        if (!nodus_headless_remove_edge(g, it->index)) good = false;
+        const int32_t added = gp_canvas_find_edge(g->ctx, &it->desc);
+        if (added < 0) { good = false; continue; }
+        const int32_t now = g->edges[size_t(added)].table_edge_idx;
+        const auto reader = scalar_reader_key(it->desc.b_module, it->desc.b_contact_idx);
         if (outward) gp_table_edge_release_writer(g->table, now);
-        else if (!gp_table_edge_pass_reader(g->table, now, scalar_reader_key(module, contact), g->table, now, reader)) good = gp_table_edge_subscribe_ex(g->table, now, reader, 1) && good;
+        else if (!gp_table_edge_pass_reader(g->table, now, scalar_reader_key(module, contact), g->table, now, reader))
+            good = gp_table_edge_subscribe_ex(g->table, now, reader, 1) && good;
     }
-    return good && !laid.empty();
+    return good;
 }
 
 extern "C" int32_t nodus_headless_shift_table(NodusHeadlessGraph* g, int32_t module, const char* link_id, const char* repo,
@@ -1459,6 +1485,7 @@ static NodusHeadlessGraph* held_canvas(NodusHeadlessGraph* g, int32_t module);
 bool gp_canvas_set_clock_source(GP_CanvasContext* ctx, int module_idx, const nodus::ClockSource* source);
 std::shared_ptr<nodus::TickPulse> gp_canvas_ticks(GP_CanvasContext* ctx);
 static std::shared_ptr<void> hold_tree(NodusHeadlessGraph* top, std::vector<NodusHeadlessGraph*>& canvases);
+#include "graph_tuning.h"
 #include "nodus_headless_fuse.inl"
 
 extern "C" int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char* link_id) {
@@ -1917,6 +1944,23 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     return 0;
                 }
                 if (!base) g->policy_built[{kind, from, from_contact, to, to_contact}] = value;
+            } else if (tag == "RUN_PROFILE") {
+                std::string name, hex;
+                if (!(ss >> std::quoted(name) >> hex) || !nodus::graph_policy::valid_profile_name(name) || hex.size() % 2 ||
+                    hex.find_first_not_of("0123456789abcdef") != std::string::npos) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed run profile\n");
+                    return 0;
+                }
+                std::vector<uint8_t> bytes(hex.size() / 2);
+                const auto digit = [](char c) { return c <= '9' ? c - '0' : c - 'a' + 10; };
+                for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(16 * digit(hex[2 * i]) + digit(hex[2 * i + 1]));
+                nodus::graph_policy::Policy saved;
+                if (!nodus::graph_policy::decode(bytes.data(), bytes.size(), saved) || !saved.head.topology ||
+                    saved.head.command != uint32_t(nodus::graph_policy::Command::current)) {
+                    std::fprintf(stderr, "nodus_headless_load_file: invalid policy in run profile '%s'\n", name.c_str());
+                    return 0;
+                }
+                if (!base) g->run_profiles.insert_or_assign(std::move(name), std::move(saved));
             } else if (tag == "TREE_WIRE") {
                 TreeWire w{};
                 if (!(ss >> std::quoted(w.from) >> w.from_contact >> std::quoted(w.to) >> w.to_contact) ||
@@ -2334,6 +2378,16 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         for (const auto& [at, value] : g->policy_built)
             trailer << "BUILT_SETTING " << std::get<0>(at) << " " << std::quoted(std::get<1>(at)) << " " << std::get<2>(at) << " "
                     << std::quoted(std::get<3>(at)) << " " << std::get<4>(at) << " " << value << "\n";
+        for (const auto& [name, profile] : g->run_profiles) {
+            const auto bytes = nodus::graph_policy::encode(profile);
+            static constexpr char digits[] = "0123456789abcdef";
+            std::string hex(bytes.size() * 2, '0');
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                hex[2 * i] = digits[bytes[i] >> 4];
+                hex[2 * i + 1] = digits[bytes[i] & 15];
+            }
+            trailer << "RUN_PROFILE " << std::quoted(name) << " " << hex << "\n";
+        }
     }
     for (const auto& p : ports) {
         if (p.name->find_first_of("\r\n") != std::string::npos) {
@@ -5531,6 +5585,82 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     return finish(Status::done);
 }
 
+// Discrimination observes the current topology without applying a profile. An automatic selection rule can
+// be added here when workloads have a way to identify the conditions a profile was measured under.
+int32_t run_profile_request(NodusHeadlessGraph* top, const nodus::canvas_hook::RequestHead& h,
+                            const std::string& name, const uint8_t* data, std::vector<uint8_t>& reply) {
+    using namespace nodus::graph_policy;
+    const auto refuse = [&](const char* why) {
+        reply.assign(why, why + std::strlen(why));
+        return -1;
+    };
+    if (top->parent) return refuse("ask the top canvas");
+    const auto action = ProfileAction(h.a);
+    if (action == ProfileAction::store) {
+        Policy saved;
+        if (!valid_profile_name(name) || !decode(data, h.data_bytes, saved) || !saved.head.topology ||
+            saved.head.command != uint32_t(Command::current) || saved.head.trial_ticks ||
+            !std::all_of(saved.tables.begin(), saved.tables.end(), [](const Table& t) { return valid(t); }) ||
+            !std::all_of(saved.paths.begin(), saved.paths.end(), [](const Path& p) { return valid(p); }))
+            return refuse("a named profile needs a complete graph policy");
+        top->run_profiles.insert_or_assign(name, std::move(saved));
+        return 1;
+    }
+    if (h.data_bytes) return refuse("no policy payload is used for this operation");
+    const auto catalog = [&](uint64_t topology) {
+        std::ostringstream out;
+        int32_t matches = 0;
+        for (const auto& [label, p] : top->run_profiles) if (!topology || topology == p.head.topology) {
+            out << std::quoted(label) << ' ' << p.head.topology << '\n';
+            ++matches;
+        }
+        const auto bytes = out.str();
+        reply.assign(bytes.begin(), bytes.end());
+        return matches;
+    };
+    if (action == ProfileAction::list && name.empty()) return catalog(0);
+    if (action == ProfileAction::read) {
+        const auto found = top->run_profiles.find(name);
+        if (found == top->run_profiles.end()) return refuse("no such run profile");
+        reply = encode(found->second);
+        return 1;
+    }
+    if (action != ProfileAction::capture && action != ProfileAction::activate && action != ProfileAction::discriminate)
+        return refuse("unknown run profile operation");
+    if (action == ProfileAction::discriminate && (!name.empty() || h.b != kProfileAutomatic))
+        return refuse("no such profile discriminator");
+    if (action != ProfileAction::discriminate && !valid_profile_name(name)) return refuse("a run profile needs a name");
+    if (action != ProfileAction::discriminate && top->policy_trial) return refuse("a graph policy is on trial");
+
+    Policy current;
+    const auto request = encode({});
+    const auto observed = run_graph_policy(top, request.data(), request.size(), &current);
+    if (Status(observed.status) != Status::done) return refuse("the current graph policy could not be read");
+    if (action == ProfileAction::discriminate) return catalog(observed.topology);
+    if (action == ProfileAction::capture) {
+        top->run_profiles.insert_or_assign(name, std::move(current));
+        return 1;
+    }
+
+    const auto found = top->run_profiles.find(name);
+    if (found == top->run_profiles.end()) return refuse("no such run profile");
+    const auto& target = found->second;
+    if (target.head.topology != observed.topology) return refuse("restore the profile's graph topology before applying it");
+    if (!std::equal(current.tables.begin(), current.tables.end(), target.tables.begin(), target.tables.end(),
+                    [](const Table& a, const Table& b) { return a.canvas == b.canvas && a.module == b.module; }) ||
+        !std::equal(current.paths.begin(), current.paths.end(), target.paths.begin(), target.paths.end(),
+                    [](const Path& a, const Path& b) { return a.canvas == b.canvas && a.index == b.index; }))
+        return refuse("the policy does not cover this graph");
+    auto change = differing(current, target);
+    change.head.command = uint32_t(Command::apply);
+    change.head.topology = observed.topology;
+    change.head.trial_ticks = uint32_t(std::max(0, h.b));
+    const auto bytes = encode(std::move(change));
+    const auto applied = run_graph_policy(top, bytes.data(), bytes.size(), nullptr);
+    if (Status(applied.status) != Status::done) return refuse("the profile settings could not be applied");
+    return 1;
+}
+
 // The boundary after a tick: a trial nobody confirmed ends.
 void expire_policy_trial(NodusHeadlessGraph* g) {
     if (!g->policy_trial || (g->tick_id < g->policy_deadline && std::chrono::steady_clock::now() < g->policy_until)) return;
@@ -5879,7 +6009,8 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::SetPathPolicy:
         return -1;   // handled before the single-table operations
     case Op::SetGraphPolicy:
-        return -1;   // answered with a Receipt by answer_hook_request
+    case Op::RunProfile:
+        return -1;   // answered by answer_hook_request
     case Op::ReplaceRows:
     case Op::RowVersion:
         return -1;   // the tree's own, answered by answer_hook_request
@@ -6072,6 +6203,13 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 std::memcpy(payload.data() + sizeof(result), &receipt, sizeof(receipt));
                 if (!settings.empty()) std::memcpy(payload.data() + sizeof(result) + sizeof(receipt), settings.data(), settings.size());
             }
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::RunProfile)) {
+            std::vector<uint8_t> profile;
+            result.value = run_profile_request(g, h, text, data, profile);
+            result.status = result.value >= 0 ? 1 : 0;
+            payload.resize(sizeof(result) + profile.size());
+            std::memcpy(payload.data(), &result, sizeof(result));
+            if (!profile.empty()) std::memcpy(payload.data() + sizeof(result), profile.data(), profile.size());
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows)) {
             result.value = h.data_bytes ? -1 : begin_replacement(g, text, h.a, h.b);
             result.status = result.value >= 0 ? 1 : 0;

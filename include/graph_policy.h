@@ -24,6 +24,8 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace nodus::graph_policy {
@@ -34,6 +36,20 @@ inline constexpr uint32_t kVersion = 6;
 inline constexpr int32_t kLeave = -2;                    // this setting stays as it is
 
 enum class Command : uint32_t { current = 0, apply = 1, confirm = 2, revert = 3, built = 4 };
+
+// RunProfile: list returns quoted names and topologies; capture stores the current policy under text;
+// read returns its encoded policy; activate tries the named profile on the matching topology (b = trial
+// ticks); discriminate returns compatible names for the current topology without selecting one;
+// store retains an existing encoded policy without applying it.
+enum class ProfileAction : int32_t { list, capture, read, activate, discriminate, store };
+inline constexpr int32_t kProfileAutomatic = 0;
+
+inline bool valid_profile_name(std::string_view name) {
+    if (name.empty()) return false;
+    for (const unsigned char c : name)
+        if (c < 32 || c == 127) return false;
+    return true;
+}
 
 struct Head {
     uint32_t magic = kMagic, version = kVersion, command = 0, trial_ticks = 0;

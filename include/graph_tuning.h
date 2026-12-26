@@ -12,6 +12,7 @@
 //   MeterEdges, TimingSnapshot   the graph's readings
 //   SetGraphPolicy               its settings; a change only on trial, of run modes, delays, batches and threads of tables. It
 //                                may be confirmed only where the owner said a finding may be kept
+//   FuseGroup (original tables)  request that the graph run its original tables before timing or copying
 //   InstanceKit                  the full kit
 //   Hold                         standing still for a while, so that the child has the machine to itself. The graph decides: never,
 //                                whenever it is asked, or when the program in it says so on the canvas port "<link>.may_hold"
@@ -31,6 +32,7 @@ namespace nodus::graph_tuning {
 inline constexpr uint32_t kKitMagic = 0x314B544Eu;               // "NTK1": the state as it travels
 inline constexpr uint64_t kPartBytes = uint64_t(1) << 20;        // of a kit, in one answer
 inline constexpr int32_t kLongestLease = 30;                     // seconds a hold lasts after it was last asked for
+inline constexpr int32_t kOriginalTables = 9;                    // FuseGroup: inspect (-1), release (0), or lease (seconds)
 inline constexpr int32_t kLongestTrial = 1200;                   // ticks
 inline constexpr const char* kStateName = "state";               // the kit's first piece; the others are row libraries
 

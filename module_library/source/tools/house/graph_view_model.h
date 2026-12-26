@@ -32,6 +32,9 @@ struct Table {
     std::uint64_t runs{};
     double seconds{};                // its own work, the measuring taken out
     int inst{};                      // which of the reading's instances it runs in; 0 the one looked at
+    bool paused{};
+    bool suppression_allowed{};
+    bool supply{};
 };
 struct Path {
     int a{}, b{};                    // tables
@@ -41,6 +44,8 @@ struct Path {
     nodus::canvas_hook::PathReading r;
     int inst{};                      // a linked instance's path (canvas -2 for its wires), or one of the link to it
     bool link{};
+    bool pace_optional{};
+    bool supply{};
 };
 // A linked instance (graph_peer.h): its tables count over its own seconds and ticks.
 struct Instance { std::string name; double run{}, ticks{}; int canvas{}; std::string link; };   // `link`: the link it is seen over, as this instance names it
@@ -51,7 +56,7 @@ struct Reading {
     std::vector<int> canvases;       // each canvas's first table
     std::vector<Table> tables;
     std::vector<Path> paths;
-    double looking{}, observe{}, ticks{};
+    double looking{}, observe{}, ticks{}, scheduled_tick_ms{};
     std::uint64_t loan{};            // which of the edge meter's loans counted this, where it was asked for
     std::vector<Instance> joined;    // instance 1 and on
     // Tables that would do well as one, or that a unit stands for already (graph_cluster.h), by this reading's numbers.
@@ -202,6 +207,7 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
         if (std::size_t(t.head.canvas) == out.canvases.size()) out.canvases.push_back(int(out.tables.size()));
         Table made;
         made.canvas = t.head.canvas; made.module = t.head.module; made.mode = t.head.mode; made.runs = t.head.runs;
+        made.paused = (t.head.flags & timing_table_paused) != 0;
         made.name = t.name.empty() ? "#" + std::to_string(t.head.module) : t.name;
         made.seconds = std::max(0., t.head.wall_seconds - measuring[out.tables.size()] * 1e-9);
         for (std::uint32_t k = 0; k < t.head.row_count; ++k) {

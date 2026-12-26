@@ -18,6 +18,7 @@
 #include "graph_dump.h"
 #include "nodus_shell_contract.h"
 #include "port_empty.h"
+#include "tcp_byte_stream_tool.h"
 #include "house/hdr_board.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "../house_build/policy_port.h"
@@ -33,6 +34,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <thread>
@@ -56,6 +58,69 @@ Graph load_graph(const std::string& path) {
     Graph graph(nodus_headless_create(),nodus_headless_destroy);
     if(!graph||!nodus_headless_load_file(graph.get(),path.c_str()))throw std::runtime_error("Cannot load "+path);
     return graph;
+}
+
+int restore_crossing_inputs(NodusHeadlessGraph* top, const std::string& map) {
+    NodusHeadlessGraph* parent = nullptr;
+    const int holder = nodus_headless_find_place(top, ("@" + map).c_str(), &parent);
+    auto* graph = holder < 0 ? nullptr : nodus_headless_row_canvas(parent, holder, 0);
+    if (!graph) throw std::runtime_error("Cannot find the traversal canvas " + map);
+    const std::string prefix = map + "/place/";
+    std::set<int> places;
+    for (int module = 0; module < nodus_headless_get_module_count(graph); ++module) {
+        char name[1024]{};
+        if (nodus_headless_module_identity(graph, module, name, sizeof(name)) > 0 && std::string_view(name).starts_with(prefix))
+            places.insert(module);
+    }
+    int restored = 0;
+    for (int i = 0; i < nodus_headless_get_edge_count(graph); ++i) {
+        GP_CanvasEdgeDesc edge{};
+        int type = 0;
+        if (!nodus_headless_get_edge(graph, i, &edge, &type)) throw std::runtime_error("Cannot read a crossing of " + map);
+        if (!places.contains(edge.a_module) || !places.contains(edge.b_module)) continue;
+        int empty = 0;
+        if (!nodus_headless_get_port_empty(graph, edge.b_module, edge.b_contact_idx, &empty, nullptr))
+            throw std::runtime_error("Cannot read a crossing input of " + map);
+        if (empty != nodus::kPortEmptyTable) continue;
+        // The house lay uses this same policy: entering a room carries a visit, not its clock.
+        if (!nodus_headless_set_port_empty(graph, edge.b_module, edge.b_contact_idx, nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot restore a crossing input of " + map);
+        ++restored;
+    }
+    return restored;
+}
+
+int retarget_device_peer(NodusHeadlessGraph* graph, const int shift) {
+    int retargeted = 0;
+    for (int module = 0; module < nodus_headless_get_module_count(graph); ++module) {
+        for (int row = 0; row < nodus_headless_get_module_row_count(graph, module); ++row) {
+            GP_CanvasModuleRowInfo info{};
+            char id[512]{};
+            if (!nodus_headless_get_module_row(graph, module, row, &info, id, sizeof(id))) continue;
+            const std::string_view tool(id);
+            if (tool != "tcp_byte_stream" && !tool.starts_with("tcp_byte_stream_ver_")) continue;
+            size_t size = 0;
+            nodus_headless_get_row_state(graph, module, row, nullptr, 0, &size);
+            if (!size) throw std::runtime_error("Cannot read a device stream's settings");
+            std::vector<std::uint8_t> data(size);
+            if (!nodus_headless_get_row_state(graph, module, row, data.data(), data.size(), &size))
+                throw std::runtime_error("Cannot read a device stream's settings");
+            nodus::net::TcpByteStreamTool saved;
+            MemoryInputArchive input(data);
+            if (!saved.deserialize(input)) throw std::runtime_error("Invalid device stream settings");
+            auto config = saved.config();
+            if (!config.dial) continue;
+            const int port = config.port + shift;
+            if (port < 1 || port > 65535) throw std::runtime_error("Device peer port is out of range");
+            config.port = static_cast<std::uint16_t>(port);
+            MemoryOutputArchive output;
+            if (!config.serialize(output) || !nodus_headless_set_row_state(graph, module, row, output.bytes.data(), output.bytes.size()))
+                throw std::runtime_error("Cannot retarget a device stream");
+            ++retargeted;
+        }
+    }
+    if (!retargeted) throw std::runtime_error("No native device dialers were found");
+    return retargeted;
 }
 
 std::pair<NodusHeadlessGraph*,int> exact_table(NodusHeadlessGraph* graph,const std::string& identity) {
@@ -487,6 +552,8 @@ int main(int argc, char** argv) {
     std::string nodus_root,module_library_root;
     bool policy_port=false,graph_view=false,shell_link=false;std::vector<std::pair<std::string,std::string>> cables;int policy_first=0;
     double run_seconds = 0.0;
+    std::string crossing_map;
+    int device_shift = 0;
     for (int k = 2; k < argc; ++k) {
         const std::string a = argv[k];
         if (a.rfind("--save=", 0) == 0) save_to = a.substr(7);
@@ -502,6 +569,13 @@ int main(int argc, char** argv) {
             const auto spec=a.substr(9);const auto separator=spec.find(':');
             if(separator==std::string::npos||separator==0||separator+1==spec.size())argc=0;
             else if(!retention[spec.substr(0,separator)].insert(spec.substr(separator+1)).second)argc=0;
+        }
+        else if(a.rfind("--restore-crossings=",0)==0 && crossing_map.empty() && a.size()>20) crossing_map=a.substr(20);
+        else if(a.rfind("--device-port-shift=",0)==0 && device_shift==0) {
+            char* end = nullptr;
+            const long value = std::strtol(a.c_str()+20, &end, 10);
+            if (*end || !value || value < -65534 || value > 65534) argc=0;
+            else device_shift=static_cast<int>(value);
         }
         else if(a.rfind("--plugin-source=",0)==0)plugin_sources.push_back(a.substr(16));
         else if(a=="--policy-port")policy_port=true;
@@ -528,8 +602,26 @@ int main(int argc, char** argv) {
                              "       --graph-view (likewise, for a device peer canvas): put the graph view between it and its shell\n"
                              "       --shell-link (likewise): tell the shell whether the house is connected\n"
                              "       --cable=<@place.row:port > @place.row:port|contract> (likewise, repeatable): lay one cable\n"
-                             "       --retain-from=<previous.canvas> --retain=<table-identity>:<field> [--retain=...] --save=<copy.canvas>\n");
+                             "       --retain-from=<previous.canvas> --retain=<table-identity>:<field> [--retain=...] --save=<copy.canvas>\n"
+                             "       --restore-crossings=<map identity> --save=<copy.canvas>\n"
+                             "       --device-port-shift=<copy port shift> --save=<device peer.canvas>\n");
         return 2;
+    }
+    if (!crossing_map.empty() || device_shift) {
+        if (save_to.empty() || run_seconds != 0. || !retain_from.empty() || !retain_export.empty() || !retention.empty() ||
+            !plugin_sources.empty() || policy_port || graph_view || shell_link || !cables.empty() || !nodus_root.empty() ||
+            !module_library_root.empty() || (!crossing_map.empty() && device_shift) ||
+            std::filesystem::weakly_canonical(argv[1]) == std::filesystem::weakly_canonical(save_to)) return 2;
+        try {
+            const auto graph = load_graph(argv[1]);
+            const int count = device_shift ? retarget_device_peer(graph.get(), device_shift) : restore_crossing_inputs(graph.get(), crossing_map);
+            if (!nodus_headless_save_file(graph.get(), save_to.c_str())) throw std::runtime_error("Cannot save " + save_to);
+            std::printf("house load: %s %d in %s\n", device_shift ? "retargeted device dialers" : "restored crossing inputs", count, save_to.c_str());
+            return 0;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "house load: %s\n", error.what());
+            return 1;
+        }
     }
     if(!retain_export.empty()) {
         if(!retain_from.empty()||!save_to.empty()||!plugin_sources.empty()||policy_port||graph_view||shell_link||!cables.empty()||!nodus_root.empty()||!module_library_root.empty()||run_seconds!=0.)return 2;
