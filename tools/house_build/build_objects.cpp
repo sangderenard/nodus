@@ -1771,13 +1771,17 @@ void lay_control_desk(HouseBuild& h) {
         if (!line || face.pose<0 || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
         desk.faces.push_back(std::move(face));
     }
-    if (!desk.faces.empty() && desk.boards+8+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
-        throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     const int table = h.table(h.house, "Control desk");
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
     h.power_board(h.house, table, always_on(), {});
     const int row = h.row(h.house, table, "control_desk",
                           saved(desk));
+    if (!desk.faces.empty()) {
+        const int contacts = desk.boards + 8 + int(native_targets.size());
+        const int rows = nodus_headless_get_module_row_count(h.house, table);
+        if (gp_canvas_row_port_span(row, rows, contacts) != contacts)
+            throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
+    }
     port_in(h.house, "board_controls", table, row, 0,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControlOrder)), 256));
     const auto controls = packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControl)), 32);
