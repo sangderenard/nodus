@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
                     bool sound = true;
                     const double start = made.exact({}, sound), found = made.exact(search.best(), sound);
                     CHECK(search.done() && sound);
+                    CHECK(found <= searched);
                     const double available = start - made.best();
                     shares[i] = (start - found) / available;
                     before_finish += (start - searched) / available;
@@ -110,6 +111,27 @@ int main(int argc, char** argv) {
                             *low, *high, offers / shares.size(), before_finish / shares.size());
             }
         return failures ? 1 : 0;
+    }
+    // The whole result is confirmed even when omitting one setting has the same measured cost.
+    {
+        const Setting pooled{1, 0, leave};
+        const State full{{0, pooled}, {1, pooled}};
+        const std::vector<Candidate> tables{{1, false, {}, {}}, {.5, false, {}, {}}};
+        Search search(tables, 1, {full});
+        const auto measure = [&] {
+            const auto& state = search.next();
+            Measure reading;
+            reading.cost = state.contains(0) ? 5. : 10.;
+            search.measured(reading);
+        };
+        for (int w = 0; w < 20 && search.best().empty(); ++w) measure();
+        CHECK(search.best() == full);
+        search.finish();
+        for (int w = 0; w < 40 && !search.done(); ++w) {
+            CHECK(search.on_reference() ? search.next().empty() : search.next() == full);
+            measure();
+        }
+        CHECK(search.done() && search.best() == full && search.gain() >= .49);
     }
     {
         Reading start;
