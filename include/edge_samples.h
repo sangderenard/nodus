@@ -57,8 +57,8 @@ inline bool take_tensor(uint64_t tensor, uint32_t columns, Taken& out) {
     if (!tensor || nodus_tensor_describe(tensor, &d) != NODUS_OK || !d.element_count || d.rank > NODUS_TENSOR_MAX_RANK) return false;
     const uint64_t each = size_of(d.dtype);
     if (!each || d.element_bytes != each) return false;
-    uint64_t expect = 1;                                // only what lies in one piece, row after row
-    for (uint32_t i = d.rank; i-- > 0;) { if (d.shape[i] > 1 && d.strides[i] != expect) return false; expect *= d.shape[i]; }
+    uint64_t expect = 1;                                // only what lies in one piece, row after row; no strides given says that too
+    for (uint32_t i = d.rank; i-- > 0;) { if (d.shape[i] > 1 && d.strides[i] && d.strides[i] != expect) return false; expect *= d.shape[i]; }
     const uint64_t channels = d.rank >= 3 && d.shape[d.rank - 1] <= 4 ? std::max<uint64_t>(1, d.shape[d.rank - 1]) : 1;
     const uint64_t cols = channels > 1 ? d.shape[d.rank - 2] : d.rank ? d.shape[d.rank - 1] : 1;
     if (!cols) return false;
