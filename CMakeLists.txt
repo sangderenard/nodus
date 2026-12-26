@@ -1157,6 +1157,15 @@ target_compile_features(carried_view_test PUBLIC cxx_std_20)
 target_compile_definitions(carried_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME carried_view_test COMMAND carried_view_test)
 
+# A screen and a card's asker while their machine is off at its rear rocker.
+add_executable(rear_rocker_rows_test tests/rear_rocker_rows_test.cpp)
+target_include_directories(rear_rocker_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(rear_rocker_rows_test PRIVATE nodus_tensor_core)
+target_compile_features(rear_rocker_rows_test PUBLIC cxx_std_20)
+target_compile_definitions(rear_rocker_rows_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME rear_rocker_rows_test COMMAND rear_rocker_rows_test)
+
 add_executable(graph_view_row_test tests/graph_view_row_test.cpp)
 target_include_directories(graph_view_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)

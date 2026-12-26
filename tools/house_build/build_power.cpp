@@ -610,27 +610,32 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
 
     // The sheet machines and panel-order server have mains-fed power boards. Their old power
     // connection used their exact rack outlet when present, else the receptacle branch in their room.
+    // So has every machine whose rear rocker feeds tables that other stages lay (rocker_circuits).
     std::vector<HousePowerDelivery> board_deliveries;
+    const auto deliver = [&](const std::string& board, const std::string& owner) {
+        HousePowerDelivery delivery;
+        delivery.board=board;
+        for (const auto& rack : whole.racks)
+            if (std::ranges::find(rack.outlets,owner,&Model::Rack::Outlet::owner)!=rack.outlets.end()) {
+                delivery.branch=rack.branch;
+                delivery.rack_owner=owner;
+                break;
+            }
+        if (delivery.branch.empty()) {
+            const auto room=owner.substr(0,owner.find('/'));
+            const auto branch=std::ranges::find(whole.branches,room,&Model::Breaker::room);
+            if (branch==whole.branches.end()) throw std::runtime_error("No power receptacle for "+delivery.board);
+            delivery.branch=branch->id;
+        }
+        board_deliveries.push_back(std::move(delivery));
+    };
     for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board","map_hal_panel","map_resident_rack","map_avatar_learning"})
         for (auto& line : h.lines_of(key)) {
-            HousePowerDelivery delivery;
             if (std::string_view(key)=="map_avatar_learning") quoted_word(line);   // the player's name, then its carrier
-            delivery.board=quoted_word(line);
-            const auto owner=delivery.board.substr(0,delivery.board.rfind('/'));
-            for (const auto& rack : whole.racks)
-                if (std::ranges::find(rack.outlets,owner,&Model::Rack::Outlet::owner)!=rack.outlets.end()) {
-                    delivery.branch=rack.branch;
-                    delivery.rack_owner=owner;
-                    break;
-                }
-            if (delivery.branch.empty()) {
-                const auto room=owner.substr(0,owner.find('/'));
-                const auto branch=std::ranges::find(whole.branches,room,&Model::Breaker::room);
-                if (branch==whole.branches.end()) throw std::runtime_error("No power receptacle for "+delivery.board);
-                delivery.branch=branch->id;
-            }
-            board_deliveries.push_back(std::move(delivery));
+            const auto board=quoted_word(line);
+            deliver(board,board.substr(0,board.rfind('/')));
         }
+    for (const auto& c : rocker_circuits(h)) deliver(c.board,c.owner);
     for (auto& line : h.lines_of("map_sodium_luminaire")) {
         HousePowerDelivery delivery;
         std::string profile;
