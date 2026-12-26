@@ -449,7 +449,7 @@ private:
     struct Setting { std::string name; Options options; int now{}, chosen{}, part{}, field{}; };
     std::vector<Setting> draft_;
     std::vector<int> ends_;
-    static constexpr std::int32_t policy::Table::* table_fields[8]{&policy::Table::mode, &policy::Table::skip, &policy::Table::paused, &policy::Table::clock, &policy::Table::guard, &policy::Table::batch, &policy::Table::level, &policy::Table::budget};
+    static constexpr std::int32_t policy::Table::* table_fields[9]{&policy::Table::mode, &policy::Table::skip, &policy::Table::paused, &policy::Table::clock, &policy::Table::guard, &policy::Table::batch, &policy::Table::level, &policy::Table::budget, &policy::Table::workers};
     static constexpr std::int32_t policy::Path::* path_fields[5]{&policy::Path::keep, &policy::Path::on_change, &policy::Path::empty, &policy::Path::plugged, &policy::Path::length};
     static Options lengths() { Options o; for (int n : {1, 2, 4, 8, 16, 32, 64, 128, 256, 1024}) o.emplace_back(std::to_string(n), n); return o; }
     void offer(std::string name, Options options, int now, int part, int field) {
@@ -504,6 +504,8 @@ private:
                 each("Jobs stripped for speed", {{"not", 0}, {"one level", 1}, {"two levels", 2}, {"three levels", 3}}, t->level, 6);
                 each("A job back within", {{"any time", 0}, {"2 ms", 2000}, {"4 ms", 4000}, {"8 ms", 8000}, {"16 ms", 16000}, {"33 ms", 33000}}, t->budget, 7);
             }
+            if (!inside_ && !main()->tables[std::size_t(table_)].kids.empty())
+                each("Threads that share its tick", {{"every processor", 0}, {"1", 1}, {"2", 2}, {"3", 3}, {"4", 4}, {"6", 6}, {"8", 8}, {"12", 12}, {"16", 16}}, t->workers, 8);
             each("If a row fails", {{"as it is", 0}, {"pause the table", 1}}, t->guard, 4);
             offer("Paths", {{"inputs", 0}, {"outputs", 1}, {"inputs and outputs", 2}}, side_, -1, 1);
             auto longer = lengths();

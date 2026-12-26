@@ -30,7 +30,7 @@ namespace nodus::graph_policy {
 
 inline constexpr uint32_t kMagic = 0x3150474Eu;          // "NGP1"
 inline constexpr uint32_t kReceiptMagic = 0x3152474Eu;   // "NGR1"
-inline constexpr uint32_t kVersion = 5;
+inline constexpr uint32_t kVersion = 6;
 inline constexpr int32_t kLeave = -2;                    // this setting stays as it is
 
 enum class Command : uint32_t { current = 0, apply = 1, confirm = 2, revert = 3, built = 4 };
@@ -52,8 +52,9 @@ struct Table {
     int32_t batch = kLeave;       // the most of what waits it takes in one run, 0 as its rows are built (row_batch.h)
     int32_t level = kLeave;       // how far the jobs it hands out are stripped for speed, 0 whole (ToolRowPortAccess::stress)
     int32_t budget = kLeave;      // the time one should be back in, in us, 0 none: one that takes longer is stripped further
+    int32_t workers = kLeave;     // of a table that holds a canvas: how many threads share a tick of that canvas, 0 as many as there are processors
 };
-static_assert(sizeof(Table) == 40);
+static_assert(sizeof(Table) == 44);
 
 struct Path {
     int32_t canvas = -1;          // the canvas an edge is on; -1 a tree wire
@@ -67,7 +68,7 @@ struct Path {
 static_assert(sizeof(Path) == 28);
 inline constexpr int32_t kLongest = 65536;               // the most a queue is lengthened to, and the bytes its ring may take
 inline constexpr int64_t kLargestRing = int64_t(256) << 20;
-inline constexpr int32_t kDeepest = 64, kLongestBudget = 2000000000;
+inline constexpr int32_t kDeepest = 64, kLongestBudget = 2000000000, kMostWorkers = 1024;
 
 struct Policy {
     Head head;
@@ -105,7 +106,7 @@ inline constexpr int32_t followed_index(int32_t clock) { return (kFollowPath - c
 inline constexpr bool in(int32_t v, int32_t lo, int32_t hi) { return v == kLeave || (v >= lo && v <= hi); }
 inline bool valid(const Table& t) {
     return in(t.mode, -1, 3) && in(t.skip, 0, 1000000) && in(t.paused, 0, 1) &&
-           in(t.guard, 0, 1 << 20) && in(t.batch, 0, 1 << 20) && in(t.level, 0, kDeepest) && in(t.budget, 0, kLongestBudget) && (in(t.clock, 0, 1) || (t.clock >= 100 && t.clock <= 10000000) || t.clock <= kFollowTick);
+           in(t.guard, 0, 1 << 20) && in(t.batch, 0, 1 << 20) && in(t.level, 0, kDeepest) && in(t.budget, 0, kLongestBudget) && in(t.workers, 0, kMostWorkers) && (in(t.clock, 0, 1) || (t.clock >= 100 && t.clock <= 10000000) || t.clock <= kFollowTick);
 }
 inline bool valid(const Path& p) {
     return in(p.keep, 0, INT32_MAX) && in(p.on_change, 0, 1) && in(p.empty, 0, 5) && in(p.plugged, 0, 1) &&
@@ -124,7 +125,7 @@ inline Policy differing(const Policy& from, const Policy& to) {
             if (any && a[i].canvas == b[i].canvas && a[i].*at == b[i].*at) records.push_back(r);
         }
     };
-    pick(from.tables, to.tables, out.tables, &Table::module, &Table::mode, &Table::skip, &Table::paused, &Table::clock, &Table::guard, &Table::batch, &Table::level, &Table::budget);
+    pick(from.tables, to.tables, out.tables, &Table::module, &Table::mode, &Table::skip, &Table::paused, &Table::clock, &Table::guard, &Table::batch, &Table::level, &Table::budget, &Table::workers);
     pick(from.paths, to.paths, out.paths, &Path::index, &Path::keep, &Path::on_change, &Path::empty, &Path::plugged, &Path::length);
     return out;
 }

@@ -1163,8 +1163,8 @@ static void arena_free_locked_for(Arena* arena, uint64_t offset, uint64_t size) 
         a.nodes[node].next = a.free_node_head;
         a.free_node_head = node;
     }
-
-    a.cleaner_cv.notify_one();
+    // The cleaner is not woken for it: it zeroes under this same lock, and woken by every free it held up whoever made
+    // or freed the next tensor. It comes round by itself within 10 ms and then clears all there is.
 }
 
 static void arena_free_for(Arena* arena, uint64_t offset, uint64_t size) {

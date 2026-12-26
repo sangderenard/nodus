@@ -104,6 +104,7 @@ public:
     std::vector<std::shared_ptr<nodus::RowGuard>> module_guard;   // null = none (row_guard.h)
     std::vector<std::pair<int32_t, int32_t>> module_stress;        // level and budget of the jobs it hands out (graph_policy.h Table), 0 and 0 without one
     std::vector<std::shared_ptr<nodus::RowBatch>> module_batch;   // null = as its rows are built (row_batch.h)
+    std::vector<int32_t> module_drag;                             // microseconds more in every run, for measuring; not saved
     std::vector<std::shared_ptr<nodus::PortEmptyState>> module_port_empty;   // per port empty settings (port_empty.h)
     // A table's empty-input policy in a scheduled tick (owner, 2026-12-11): 0 = an Input row whose edge holds no
     // packet reads zero and the table runs (the default), 1 = the table waits: it does not run this tick until every

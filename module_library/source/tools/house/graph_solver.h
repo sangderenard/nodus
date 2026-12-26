@@ -6,6 +6,7 @@
 // Nothing here talks to a graph. `next` names a state to measure, `measured` takes what it gave; the caller applies it.
 #include "graph_policy.h"
 #include "graph_view_model.h"
+#include "row_batch.h"
 
 #include <algorithm>
 #include <cmath>
@@ -24,6 +25,8 @@ constexpr int leave = nodus::graph_policy::kLeave;
 // One table's settings; `leave` keeps what the graph had.
 struct Setting {
     std::int32_t mode = leave, skip = leave, clock = leave;
+    std::int32_t batch = leave;   // the most of what waits it takes in one run (row_batch.h)
+    std::int32_t workers = leave; // of one that holds a canvas: how many threads share that canvas's tick
     auto operator<=>(const Setting&) const = default;
     // It may run less often than the frame. A Free clock is microseconds, but 0 is as its ports allow and 1 once a frame.
     bool slower() const { return skip > 0 || clock > frame; }
@@ -36,6 +39,7 @@ struct Candidate {
     double weight = 0;      // its share of the work, how often it is tried
     bool may_slow = false;
     std::vector<int> group; // what it holds, when it holds canvases
+    bool holds = false;     // a canvas whose tick has tables enough to share among threads
     int feed = 0;           // the clock that follows its busiest path in: a run for each packet, and none without; 0 none
     std::vector<int> near;  // the tables a path joins it to: where settings are likeliest to act on one another
 };
@@ -43,7 +47,10 @@ struct Candidate {
 struct Measure {
     double cost = 0;        // milliseconds a tick, with the charge for work off the tick
     double tick = 0;        // milliseconds a tick
-    double fresh = 1;       // the share of freshness the ends still have (freshness below): the cost is for fresh results
+    double work = 0;        // milliseconds of table work a tick, on the tick or off it
+    double fresh = 1;       // the share of freshness the ends still have (freshness below), by the worse of its two contracts
+    double fresh_ticks = 1; // by the contract in ticks: how many ticks later a result is taken
+    double fresh_time = 1;  // by the contract in time: how many milliseconds, with what the graph has fallen behind its clock
     double response = 0;    // milliseconds from a player's input to the camera that shows it, when players are on
     double frame = 0;       // milliseconds between the frames they are given
     double pace = 0;        // metres a second they got, walking
@@ -66,6 +73,7 @@ struct Usual {
     Reading all;                                            // the windows taken together
     std::vector<double> reads, refused, dropped, waits, runs;   // a tick: the least reads and runs, the most of the rest
     std::map<int, double> due;                              // ticks an end's results may be later, where one is given
+    std::map<int, double> due_ms;                           // and milliseconds: another contract, kept or broken by itself
 };
 // Ticks a packet lay there, whether it was taken or overwritten: both leave the queue.
 inline double waited(const nodus::canvas_hook::PathReading& r) { return r.reads + r.dropped ? double(r.occupancy_sum) / double(r.reads + r.dropped) : 0; }
@@ -121,7 +129,12 @@ inline std::vector<double> lateness(const Reading& r, const std::vector<double>&
 // lateness past that. An end is a table nothing leaves from. Its due date is the one given for it, else the time between
 // two of its packets: what is less late than that is still the newest there is when it is used. Ends count alike, so a
 // branch nobody waits for says so by a longer due date and not by being left out.
-inline double freshness(const Reading& r, const std::vector<double>& waits, const std::map<int, double>& due = {}) {
+//
+// Ticks are ticks and time is time, and each is a contract of its own (the owner, 2026-12-25). In ticks `late_tick`,
+// `due_tick` and `behind` stay as they are. In time a tick of lateness is as long as a tick now is, one that is due as
+// long as it was, and `behind` is what the whole graph has fallen behind its clock: a graph whose every tick is too long
+// is as fresh as ever in ticks, and stale in time.
+inline double freshness(const Reading& r, const std::vector<double>& waits, const std::map<int, double>& due = {}, double late_tick = 1, double due_tick = 1, double behind = 0) {
     const auto late = lateness(r, waits);
     std::vector<char> leaves(r.tables.size());
     std::vector<double> most(r.tables.size());
@@ -134,8 +147,9 @@ inline double freshness(const Reading& r, const std::vector<double>& waits, cons
     for (std::size_t t = 0; t < r.tables.size(); ++t) {
         if (leaves[t] || most[t] <= 0) continue;
         const auto given = due.find(int(t));
-        const double within = given != due.end() ? given->second : std::max(1., r.ticks / most[t]);
-        sum += late[t] <= within ? 1 : within / late[t];
+        const double within = given != due.end() ? given->second : due_tick * std::max(1., r.ticks / most[t]);
+        const double is = late_tick * late[t] + behind;
+        sum += is <= within ? 1 : within / is;
         ++ends;
     }
     return ends ? sum / ends : 1;
@@ -146,7 +160,8 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
     double work = 0;
     for (const auto& t : now.tables) if (t.kids.empty()) work += t.seconds;
     m.tick = tick_ms(now);
-    m.cost = m.tick + cpu_charge * 1e3 * work / now.ticks;
+    m.work = 1e3 * work / now.ticks;
+    m.cost = m.tick + cpu_charge * m.work;
     // Some of what a graph does goes by its ticks and some by the time: a state that ticks faster owes no more a second.
     const double owed = std::min(now.ticks, now.run * before.all.ticks / before.all.run);
     double few = 0, few_due = 0;
@@ -168,7 +183,13 @@ inline Measure judge(const Reading& now, const Usual& before, const State& state
         const auto worse = [&](double a, double most) { return most < .5 && a > enough / 4 && a > 1.5 * most * now.ticks + 4; };
         if (worse(double(p.refused), before.refused[i]) || (!p.keep && worse(double(p.dropped), before.dropped[i]))) miss("packets refused on " + name());
     }
-    m.fresh = freshness(now, later, before.due);
+    // A graph that had time to spare kept a clock, and falls behind it when its ticks no longer fit: by the window's middle,
+    // half of what the window took too long. One that ran as fast as it could has no clock to be behind.
+    const double each = 1e3 * now.run / now.ticks, was = 1e3 * before.all.run / before.all.ticks;
+    const double behind = tick_ms(before.all) < .95 * was ? std::max(0., each - was) * now.ticks / 2 : 0;
+    m.fresh_ticks = freshness(now, later, before.due);
+    m.fresh_time = freshness(now, later, before.due_ms, each, was, behind);
+    m.fresh = std::min(m.fresh_ticks, m.fresh_time);
     m.cost /= m.fresh;
     if (few_due >= enough && few < .3 * few_due) miss("fewer of the rare packets");
     // A table whose paths were judged may run less often and still deliver. (Owner, 2026-12-23: "it doesn't necessarily matter
@@ -276,8 +297,11 @@ inline std::vector<Candidate> candidates(const Reading& r, const std::vector<int
     for (const auto& t : r.tables) if (t.kids.empty()) all += t.seconds;
     for (std::size_t t = r.tables.size(); t-- > 0;) {
         const auto& of = r.tables[t];
-        if (of.canvas == 0) continue;
         auto& c = out[t];
+        std::size_t inside = 0;
+        for (const int kid : of.kids) for (std::size_t k = std::size_t(r.canvases[std::size_t(kid)]); k < r.tables.size() && r.tables[k].canvas == kid; ++k) ++inside;
+        c.holds = inside > 2 && !of.inst;
+        if (of.canvas == 0) continue;
         if (!of.runs) continue;   // asleep: a fused unit does its work, or it is paused
         c.weight = std::sqrt(of.seconds / all) + 1e-3;
         c.may_slow = of.kids.empty() && ins[t] > 0 && !idle[t] && outs[t] > 0;
@@ -335,12 +359,22 @@ inline std::string broken(const Usual& before, const Usual& now) {
 class Search {
 public:
     static constexpr Setting options[]{{1, 0, leave}, {3, 0, 1}, {0, 0, leave}, {2, 0, leave}, {3, 0, 0}, {leave, 1, leave},
-                                       {leave, 3, leave}, {leave, 7, leave}, {3, 0, Setting::feed}, {3, 0, 33333}, {3, 0, 100000}, {3, 0, 4000}};
+                                       {leave, 3, leave}, {leave, 7, leave}, {3, 0, Setting::feed}, {3, 0, 33333}, {3, 0, 100000}, {leave, leave, leave, 4},
+                                       {leave, leave, leave, nodus::kBatchAll}, {3, 0, 4000}};
     static constexpr int kinds = int(std::size(options)), islands = 4, crowd = 8;
     static constexpr int greedy = 4, greedy_most = 6;   // Free as its ports allow keeps a core busy: never many at once
     static constexpr double least_delay = 200, most_delay = 1e6;   // microseconds
 
-    Search(std::vector<Candidate> tables, std::uint64_t seed, std::vector<State> start = {}) : tables_(std::move(tables)), random_(seed) {
+    static constexpr int shared[]{1, 2, 3, 4, 6, 8, 12, 16};   // threads to a canvas's tick
+
+    // `batches`: how much a table takes in one run is tried too, and how many threads share a canvas's tick. The solver
+    // row's record and saved states name neither.
+    Search(std::vector<Candidate> tables, std::uint64_t seed, std::vector<State> start = {}, bool batches = false) : tables_(std::move(tables)), batches_(batches), random_(seed) {
+        // More hands on a tick than it has work for only wait for one another: few threads are among the first things tried.
+        if (batches_) for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].holds) {
+            holders_.push_back(int(t));
+            for (const int n : {8, 2, 4}) { State s; s[int(t)].workers = n; start.insert(start.begin(), std::move(s)); }
+        }
         for (std::size_t t = 0; t < tables_.size(); ++t) if (tables_[t].weight > 0) order_.push_back(int(t));
         heaviest(order_);
         for (const int t : order_) fed_ |= tables_[std::size_t(t)].feed != 0;
@@ -352,7 +386,7 @@ public:
     }
     // A state somebody else thinks worth a trial: it takes its turn, and has to prove itself as any other.
     void suggest(State s) {
-        for (auto it = s.begin(); it != s.end();) it = it->first < 0 || std::size_t(it->first) >= tables_.size() || tables_[std::size_t(it->first)].weight <= 0 ? s.erase(it) : std::next(it);
+        for (auto it = s.begin(); it != s.end();) it = it->first < 0 || std::size_t(it->first) >= tables_.size() || (tables_[std::size_t(it->first)].weight <= 0 && !tables_[std::size_t(it->first)].holds) ? s.erase(it) : std::next(it);
         auto& to = island_[suggested_++ % islands].arrivals;
         if (!s.empty() && to.size() < 4) to.push_back(std::move(s));
     }
@@ -428,7 +462,8 @@ private:
     static constexpr int pairs = 8, looks = 7, patience = 60, sheds = 160;
     static constexpr double fades = .95;                    // what a reading still counts for after each turn of its island
     std::vector<Candidate> tables_;
-    std::vector<int> order_;
+    std::vector<int> order_, holders_;
+    bool batches_ = false;
     std::mt19937_64 random_;
     State base_, best_;
     Island island_[islands];
@@ -461,7 +496,7 @@ private:
     }
     std::vector<int> allowed(const std::vector<int>& of, int kind) const {
         std::vector<int> out;
-        if (kind == greedy && of.size() > greedy_most) return out;
+        if ((kind == greedy && of.size() > greedy_most) || (options[kind].batch != leave && !batches_)) return out;
         for (const int t : of) if (tables_[std::size_t(t)].weight > 0 && (options[kind].clock != Setting::feed || tables_[std::size_t(t)].feed) && (!options[kind].slower() || tables_[std::size_t(t)].may_slow)) out.push_back(t);
         return out;
     }
@@ -472,6 +507,7 @@ private:
         if (follows && !tables_[std::size_t(table)].feed) return;
         if (o.mode != leave) { at.mode = o.mode; at.clock = follows ? tables_[std::size_t(table)].feed : o.clock; }
         if (o.skip != leave) at.skip = o.skip;
+        if (o.batch != leave) at.batch = o.batch;
     }
     State with(State s, const std::vector<int>& on, int kind) const { for (const int t : on) put(s, t, kind); return s; }
     // Every table at once for each kind, in an order of the island's own; one that fails goes on by halves.
@@ -626,7 +662,7 @@ private:
     }
     int some_kind() {   // what has worked is tried more, nothing is given up
         double all = 0, p[kinds];
-        for (int k = 0; k < kinds; ++k) all += p[k] = options[k].clock == Setting::feed && !fed_ ? 0 : (wins_[k] + .5) / (tries_[k] + 2);
+        for (int k = 0; k < kinds; ++k) all += p[k] = (options[k].clock == Setting::feed && !fed_) || (options[k].batch != leave && !batches_) ? 0 : (wins_[k] + .5) / (tries_[k] + 2);
         double at = chance() * all;
         for (int k = 0; k < kinds; ++k) if ((at -= p[k]) <= 0) return k;
         return 0;
@@ -680,7 +716,9 @@ private:
         auto& at = s[table];
         if (at.skip > 0) { at.skip = std::clamp(int(std::lround((at.skip + 1) * std::exp(by))) - 1, 0, 60); return; }
         const double now = at.mode == 3 && at.clock > 1 ? at.clock : Setting::frame;
+        const auto workers = at.workers;
         at = {3, 0, std::int32_t(std::clamp(now * std::exp(by), least_delay, slow ? most_delay : double(Setting::frame)))};
+        at.workers = workers;
     }
     void choose() {
         now_ = Now::candidate;
@@ -702,6 +740,14 @@ private:
             parent_ = from.fit;
             Move m{from.state, 0, {}};
             const double how = chance();
+            if (!holders_.empty() && chance() < .08) {   // more or fewer threads to one canvas's tick
+                const int t = holders_[std::size_t(chance() * double(holders_.size()))];
+                m.state[t].workers = shared[std::size_t(chance() * std::size(shared))];
+                m.on = {};
+                if (m.state == from.state) continue;
+                trying_ = std::move(m);
+                return;
+            }
             if (!i.queue.empty() && how < .5) {
                 auto group = std::move(i.queue.front());
                 i.queue.pop_front();

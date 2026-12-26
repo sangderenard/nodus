@@ -192,7 +192,7 @@ struct NodusHeadlessGraph {
     // The last graph policy change (graph_policy.h), at the top of a tree: what each changed setting was, while the
     // change is on trial, and the tick the trial ends.
     struct PolicySetting {
-        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged, length, guard, batch, level, budget };
+        enum Kind : int32_t { keep, on_change, empty, skip, clock, mode, paused, plugged, length, guard, batch, level, budget, workers };
         Kind kind;
         NodusHeadlessGraph* canvas;   // null: a tree wire's own setting, `a` its index
         NodusHeadlessGraph *from, *to;   // the canvases whose tables the setting reaches
@@ -1818,6 +1818,13 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     return 0;
                 }
                 trailer_guards.emplace_back(module + base, guard);
+            } else if (tag == "WORKERS") {   // the canvas's own: one taken into another graph runs as that one does
+                int32_t most = 0;
+                if (!(ss >> most) || most < 0) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                if (!base) gp_canvas_set_parallel_worker_limit(g->ctx, most);
             } else if (tag == "MODULE_BATCH") {
                 int32_t module = -1, most = 0;
                 if (!(ss >> module >> most) || module < 0) {
@@ -1886,7 +1893,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 int32_t kind = -1, from_contact = -1, to_contact = -1, value = 0;
                 std::string from, to;
                 if (!(ss >> kind >> std::quoted(from) >> from_contact >> std::quoted(to) >> to_contact >> value) || kind < 0 ||
-                    kind > NodusHeadlessGraph::PolicySetting::budget) {
+                    kind > NodusHeadlessGraph::PolicySetting::workers) {
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
@@ -2282,6 +2289,7 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         trailer << "EDGE_CONTRACT " << e.desc.a_module << " " << e.desc.a_contact_idx << " "
                 << e.desc.b_module << " " << e.desc.b_contact_idx << " " << text << "\n";
     }
+    if (int workers = 0; gp_canvas_get_parallel_worker_limit(g->ctx, &workers) && workers) trailer << "WORKERS " << workers << "\n";
     // The wires between canvases belong to the top of the tree, so the top's file holds them, by their ends' places.
     if (!nodus_headless_canvas_parent(g, nullptr, nullptr)) {
         const int32_t wires = nodus_headless_wire_count(g);
@@ -2894,6 +2902,9 @@ extern "C" int32_t nodus_headless_get_module_exec_mode(
     return g && g->ctx ? gp_canvas_get_module_exec_mode(g->ctx, module_idx, out_mode) : 0;
 }
 
+extern "C" int32_t nodus_headless_set_module_drag(NodusHeadlessGraph* g, int32_t module_idx, int32_t us) {
+    return g && g->ctx ? gp_canvas_set_module_drag(g->ctx, module_idx, us) : 0;
+}
 extern "C" int32_t nodus_headless_set_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx, int32_t count) {
     return g && g->ctx && count >= 0 ? gp_canvas_set_module_exec_skip_count(g->ctx, module_idx, count) : 0;
 }
@@ -5015,6 +5026,10 @@ bool set_policy(NodusHeadlessGraph* top, const PolicySetting& s, int32_t value) 
     case PolicySetting::skip: return nodus_headless_set_module_exec_skip_count(s.canvas, s.a, value) != 0;
     case PolicySetting::clock: return nodus_headless_set_module_free_clock(s.canvas, s.a, value) != 0;
     case PolicySetting::guard: return gp_canvas_set_module_guard(s.canvas->ctx, s.a, value) != 0;
+    case PolicySetting::workers: {
+        auto* held = held_canvas(s.canvas, s.a);
+        return held && gp_canvas_set_parallel_worker_limit(held->ctx, value) != 0;
+    }
     case PolicySetting::batch: return gp_canvas_set_module_batch(s.canvas->ctx, s.a, value) != 0;
     case PolicySetting::level: case PolicySetting::budget: {        // one setting of the table's, two of the policy's
         int level = 0, budget = 0;
@@ -5201,7 +5216,7 @@ void built_policy(NodusHeadlessGraph* top, const PolicyTopology& topology, nodus
             if (found == tables.end()) continue;
             auto& t = p.tables[found->second];
             if (kind == PolicySetting::clock && value < 0) { t.clock = clock_as_policy(top, topology, value); continue; }
-            (kind == PolicySetting::mode ? t.mode : kind == PolicySetting::skip ? t.skip : kind == PolicySetting::clock ? t.clock : kind == PolicySetting::batch ? t.batch : kind == PolicySetting::level ? t.level : kind == PolicySetting::budget ? t.budget : kind == PolicySetting::guard ? t.guard : t.paused) = value;
+            (kind == PolicySetting::mode ? t.mode : kind == PolicySetting::skip ? t.skip : kind == PolicySetting::clock ? t.clock : kind == PolicySetting::batch ? t.batch : kind == PolicySetting::level ? t.level : kind == PolicySetting::budget ? t.budget : kind == PolicySetting::workers ? t.workers : kind == PolicySetting::guard ? t.guard : t.paused) = value;
         } else {
             const auto [first, last] = paths.equal_range(std::make_pair(At{from, fm, from_contact}, At{to, tm, to_contact}));
             for (auto i = first; i != last; ++i) {
@@ -5292,6 +5307,8 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
                 gp_canvas_get_module_guard(g->ctx, m, &t.guard, nullptr);
                 gp_canvas_get_module_batch(g->ctx, m, &t.batch);
                 gp_canvas_get_module_stress(g->ctx, m, &t.level, &t.budget);
+                t.workers = 0;
+                if (auto* held = held_canvas(g, m)) gp_canvas_get_parallel_worker_limit(held->ctx, &t.workers);
                 current->tables.push_back(t);
             }
         }
@@ -5344,7 +5361,7 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
     };
     for (size_t i = 0; i < policy.tables.size(); ++i) {
         const auto& t = policy.tables[i];
-        int32_t mode = 0, skip = 0, paused = 0, clock = 0, guard = 0, batch = 0, level = 0, budget = 0;
+        int32_t mode = 0, skip = 0, paused = 0, clock = 0, guard = 0, batch = 0, level = 0, budget = 0, workers = 0;
         if (!valid(t) || t.canvas < 0 || size_t(t.canvas) >= topology.canvases.size()) return finish(Status::out_of_range, i);
         auto* g = topology.canvases[size_t(t.canvas)];
         if (t.module < 0 || t.module >= nodus_headless_get_module_count(g) || !nodus_headless_get_module_exec_mode(g, t.module, &mode) ||
@@ -5353,6 +5370,10 @@ nodus::graph_policy::Receipt run_graph_policy(NodusHeadlessGraph* top, const uin
             !nodus_headless_get_module_free_clock(g, t.module, &clock) || !gp_canvas_get_module_guard(g->ctx, t.module, &guard, nullptr) || !gp_canvas_get_module_batch(g->ctx, t.module, &batch) ||
             !gp_canvas_get_module_stress(g->ctx, t.module, &level, &budget) ||
             t.guard >= nodus::kGuardRow + nodus_headless_get_module_row_count(g, t.module)) return finish(Status::out_of_range, i);
+        if (auto* held = t.workers == kLeave ? nullptr : held_canvas(g, t.module)) {
+            gp_canvas_get_parallel_worker_limit(held->ctx, &workers);
+            want(PolicySetting::workers, g, g, g, t.module, 0, nullptr, 0, t.workers, workers, i);
+        } else if (t.workers > 0) return finish(Status::out_of_range, i);   // it holds no canvas
         want(PolicySetting::guard, g, g, g, t.module, 0, nullptr, 0, t.guard, guard, i);
         want(PolicySetting::batch, g, g, g, t.module, 0, nullptr, 0, t.batch, batch, i);
         want(PolicySetting::level, g, g, g, t.module, 0, nullptr, 0, t.level, level, i);

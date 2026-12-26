@@ -414,7 +414,7 @@ text{pointer-events:none;fill:#000;font-size:10px}
 <div id="bar">
  <label>A <select id="a"></select></label>
  <label>B <select id="b"></select></label>
- <label>View <select id="view"><option value="a">A</option><option value="b">B</option><option value="ab">A beside B</option><option value="diff">B against A</option><option value="edgesa">Edges of A</option><option value="edges">Edges of B</option><option value="edgediff">Edges, B against A</option></select></label>
+ <label>View <select id="view"><option value="a">A</option><option value="b">B</option><option value="ab">A beside B</option><option value="diff">B against A</option><option value="edgesa">Edges of A</option><option value="edges">Edges of B</option><option value="edgeworka">Work gradient of A</option><option value="edgework">Work gradient of B</option><option value="edgediff">Edges, B against A</option></select></label>
  <span id="legend"></span>
 </div>
 <button id="full">Full screen</button><div id="info">Hover a table.</div><div id="maps"></div>
@@ -435,10 +435,10 @@ PAGES.forEach((p,i)=>{ const text=(i+1)+'. '+p.label+' ('+p.run.toFixed(1)+' s)'
 selA.value=Math.max(0,PAGES.length-2); selB.value=PAGES.length-1;
 if(PAGES.length>1 && PAGES[PAGES.length-1].all.length) selV.value='diff';
 else if(PAGES.length) selA.value=PAGES.length-1;
-// A run with edge readings opens on its edges, against the one before it if that has them too.
-if(metered(PAGES[PAGES.length-1])) selV.value=metered(PAGES[PAGES.length-2])?'edgediff':'edges';
-// The last run has no edge readings yet and an earlier one has: that one's edges, not squares.
-else for(let i=PAGES.length-2;i>=0;--i) if(metered(PAGES[i])){ selB.value=i; selV.value='edges'; break; }
+// A run with edge readings opens on its cables, coloured from the inputs to the outputs.
+if(metered(PAGES[PAGES.length-1])) selV.value='edgework';
+// The last run has no edge readings yet and an earlier one has: that one's cables, not squares.
+else for(let i=PAGES.length-2;i>=0;--i) if(metered(PAGES[i])){ selB.value=i; selV.value='edgework'; break; }
 function ramp(x,stops){ x=Math.max(0,Math.min(1,x));
   for(let i=1;i<stops.length;i++) if(x<=stops[i][0]){const [a,ca]=stops[i-1],[b,cb]=stops[i],f=(x-a)/(b-a||1);
     return 'rgb('+ca.map((v,k)=>Math.round(v+(cb[k]-v)*f)).join(',')+')';}
@@ -550,15 +550,15 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
     if(mine===turn) timer=setTimeout(look,document.hidden?3000:1500); }
   PAGES.length=0; list(0,0); selV.value='edgesa'; look(); }
 // The runs the chosen view draws, the one it is laid out by first.
-function shown(){ const A=PAGES[+selA.value], B=PAGES[+selB.value]; return {a:[A],edgesa:[A],b:[B],edges:[B]}[selV.value]||(selV.value==='ab'?[A,B]:[B,A]); }
+function shown(){ const A=PAGES[+selA.value], B=PAGES[+selB.value]; return {a:[A],edgesa:[A],edgeworka:[A],b:[B],edges:[B],edgework:[B]}[selV.value]||(selV.value==='ab'?[A,B]:[B,A]); }
 const tagged=(name,p)=>typeof LIVE==='undefined'?'':'<b style="color:'+(p===PAGES[0]?(live.away&&live.away.on?'#ff7a7a':'#5fe08a'):'#ffc46b')+'">'+name+': '+(p===PAGES[0]?(live.away&&live.away.on?'LAST READING, house down':'\u25cf LIVE'):p.label)+'</b> over '+(p.run<10?p.run.toFixed(1):p.run.toFixed(0))+' s  ';
 function show(){ stopEdges(); const maps=document.getElementById('maps');
   const A=PAGES[+selA.value], B=PAGES[+selB.value], v=selV.value, W=window.innerWidth, H=window.innerHeight-(document.body.classList.contains('full')?0:100);
   const legend=document.getElementById('legend');
   if(!A || !B) { legend.textContent='No graph runs recorded.'; return; }
   kept.canEdit=kept.mayEdit&&shown()[0]===PAGES[0]; const both=tagged('A',A)+tagged('B',B);
-  if(/^edge/.test(v)){ const main=v==='edgesa'?A:B, other=v==='edgediff'?A:null; legend.innerHTML=(other?both:tagged(v==='edgesa'?'A':'B',main))+edgeLegend(main,other);
-    const made=renderEdges(main,other,document.documentElement.clientWidth,Math.max(320,window.innerHeight-maps.getBoundingClientRect().top-2));
+  if(/^edge/.test(v)){ const ofA=v==='edgesa'||v==='edgeworka', main=ofA?A:B, other=v==='edgediff'?A:null, grad=/^edgework/.test(v)&&metered(main)?graded(main):null; legend.innerHTML=(other?both:tagged(ofA?'A':'B',main))+(grad?gradLegend(main):edgeLegend(main,other));
+    const made=renderEdges(main,other,document.documentElement.clientWidth,Math.max(320,window.innerHeight-maps.getBoundingClientRect().top-2),grad);
     if(maps.firstChild!==made||maps.childNodes.length>1) maps.replaceChildren(made); return; }
   maps.innerHTML='';
   if(v==='a'||v==='b'){ const P=v==='a'?A:B; maps.appendChild(render(P,W,H,t=>heat(t,P),'',null));

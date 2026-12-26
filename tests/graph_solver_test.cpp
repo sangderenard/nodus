@@ -171,15 +171,48 @@ int main() {
     CHECK(!judge(less, u, {}).sound && judge(less, u, {{1, {leave, 1, leave}}}).sound);   // nothing says what this one delivers
     less = r; less.paths[2].r.refused = 50;
     CHECK(!judge(less, u, {}).sound);
-    less = r; less.paths[2].r.occupancy_sum = 1200;              // each packet two ticks later
-    CHECK(judge(less, u, {}).sound && std::fabs(judge(less, u, {}).cost - 12) < 1e-9);
+    less = r; less.paths[2].r.occupancy_sum = 600;               // each packet a tick later: still the newest when it is used
+    CHECK(judge(less, u, {}).sound && judge(less, u, {}).fresh == 1 && std::fabs(judge(less, u, {}).cost - 11) < 1e-9);
+    less.paths[2].r.occupancy_sum = 1200;                        // two ticks later, where one was due: half as fresh
+    CHECK(judge(less, u, {}).sound && judge(less, u, {}).fresh == .5 && std::fabs(judge(less, u, {}).cost - 22) < 1e-9);
+    auto patient = u; patient.due[1] = 2;                        // unless that end may wait two
+    CHECK(judge(less, patient, {}).fresh_ticks == 1 && judge(less, patient, {}).fresh == .5);   // in ticks; its contract in time is another
+    patient.due_ms[1] = 34;
+    CHECK(judge(less, patient, {}).fresh == 1);
     less.paths[1].r.occupancy_sum = 600;                          // and one before it: the two follow one another
-    CHECK(std::fabs(judge(less, u, {}).cost - 12.5) < 1e-9);
-    auto beside = r;                                             // the same two side by side: only the longer counts
+    CHECK(std::fabs(judge(less, u, {}).cost - 33) < 1e-9);
+    auto beside = r;                                             // the same two side by side: one end is fresh, the other half
     beside.paths[2].a = 2; beside.paths[2].b = 1;
     const auto was_beside = usual(std::vector{beside});
     beside.paths[1].r.occupancy_sum = 600; beside.paths[2].r.occupancy_sum = 1200;
-    CHECK(std::fabs(judge(beside, was_beside, {}).cost - 12) < 1e-9);
+    CHECK(judge(beside, was_beside, {}).fresh == .75);
+    less = r; less.run *= 1.1;                                   // as many ticks, each a tenth too long: behind the clock by a second
+    const auto slow = judge(less, u, {});                         // at the end and half of one in the middle, a tick being due
+    CHECK(slow.sound && slow.fresh_ticks == 1 && std::fabs(slow.fresh_time - 1 / 30.) < 1e-6 && slow.fresh == slow.fresh_time);
+    auto leisure = u; leisure.due_ms[1] = 600;                    // unless that end's contract in time allows it
+    CHECK(judge(less, leisure, {}).fresh == 1);
+    auto flat_out = u; flat_out.all.tables[0].seconds = 10;       // a graph with no time to spare keeps no clock
+    CHECK(judge(less, flat_out, {}).fresh_time == 1);
+    // How much a run takes is tried only by a search that is told to.
+    for (const bool batches : {false, true}) {
+        Search s(c, 7, {}, batches);
+        bool any = false;
+        for (int n = 0; n < 400; ++n) { for (const auto& [t, x] : s.next()) any |= x.batch != leave; s.measured(plain); }
+        CHECK(any == batches);
+    }
+    // Threads to a canvas's tick: a move of the same search, found when fewer of them are quicker.
+    for (const bool all : {false, true}) {
+        auto held = c;
+        held[0].holds = true;
+        Search s(held, 7, {}, all);
+        for (int n = 0; n < 400 && !s.done(); ++n) {
+            if (n == 200) s.finish();
+            auto m = plain;
+            if (const auto at = s.next().find(0); at != s.next().end() && at->second.workers != leave) m.cost *= at->second.workers == 1 ? 1.4 : at->second.workers > 8 ? 1. : .6;
+            s.measured(m);
+        }
+        CHECK(all ? s.best().size() == 1 && s.best().begin()->second.workers > 1 && s.gain() > .3 : s.best().empty());
+    }
     const auto first = first_to_try(r, c);
     CHECK((!first.empty() && first[0] == State{{2, {3, 0, 4000}}}));
     // The players' route, with what is handed round on the way and the tables that hold it.

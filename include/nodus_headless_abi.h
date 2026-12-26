@@ -576,6 +576,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_get_module_exec_mode(
 // microseconds (canvas_abi.h). Saved with the canvas (MODULE_FREE_CLOCK).
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_free_clock(NodusHeadlessGraph* g, int32_t module_idx, int32_t clock);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_free_clock(NodusHeadlessGraph* g, int32_t module_idx, int32_t* out_clock);
+// Holds a table up by `us` microseconds more in every run (0 none): what the graph loses by it says whether it waits for
+// that table. For a copy that is being measured; never saved (canvas_abi.h).
+NODUS_HEADLESS_API int32_t nodus_headless_set_module_drag(NodusHeadlessGraph* g, int32_t module_idx, int32_t us);
 NODUS_HEADLESS_API int32_t nodus_headless_set_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx,
                                                                      int32_t count);
 NODUS_HEADLESS_API int32_t nodus_headless_get_module_exec_skip_count(NodusHeadlessGraph* g, int32_t module_idx,

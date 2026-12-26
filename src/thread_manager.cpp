@@ -1299,6 +1299,8 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
             const unsigned long long outer = gp_table_run_begin();
             ~Run() { gp_table_run_end(outer); }
         } const run;
+        if (mod.drag > 0)
+            for (const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(mod.drag); std::chrono::steady_clock::now() < until;) {}
         // Handle per-module execution cadence (exec_skip_count): manager maintains a persistent
         // counter per module and only executes the module once every (exec_skip_count+1) frames.
         if (mod.module_idx >= 0) {
