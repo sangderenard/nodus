@@ -1253,6 +1253,8 @@ extern "C" int32_t nodus_headless_rest_unwatched(NodusHeadlessGraph* g, const ch
     return table;
 }
 
+extern "C" int32_t nodus_headless_resting(NodusHeadlessGraph* g) { return g && g->resting.load(std::memory_order_relaxed) ? 1 : 0; }
+
 extern "C" int32_t nodus_headless_tell_viewer(NodusHeadlessGraph* g, const char* place, const void* come, const void* gone, int32_t bytes,
                                               char* error, int32_t error_capacity) {
     const int32_t table = g && !g->parent ? module_by_label(g, "rests until watched") : -1;

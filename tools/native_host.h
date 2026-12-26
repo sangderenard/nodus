@@ -34,6 +34,7 @@
 //   --fuse-itself CHECKOUT  gets the table that compiles it, from its first seconds on (nodus_headless_fuse_itself)
 //   --fuse-hold NAME        a table whose name begins so stands still while a group is timed; may be repeated
 //   --rest-unwatched TABLE   that table of the top canvas rests while nobody looks at this graph, on its page or over a link, and
+//   the host steps it at most 20 times a second then; it all
 //   goes on when somebody does; repeatable   --watched-by TABLE   packets that table sends (a game window's input) count as somebody
 //   --watched-display PLACE=WxH   a camera's display-info input (@table.row:port), told of a display that size while somebody looks but the window is closed
 //   --serve-graph PORT      serves this graph's page, and those of the instances it looks at, on 127.0.0.1 (nodus_headless_serve_graph)
@@ -563,7 +564,7 @@ public:
             if (console_) console_->service();   // the console's views and ACTIONs, between steps
             const auto now = std::chrono::steady_clock::now();
             if (canvas_changed().load() && now >= save_after) { save(); save_after = now + std::chrono::seconds(2); }
-            next += period;
+            next += nodus_headless_resting(g_) ? std::max<decltype(period)>(period, std::chrono::milliseconds(50)) : period;   // nobody looks: 20 a second at most
             if (next > now) std::this_thread::sleep_until(next);
             else next = now;
         }

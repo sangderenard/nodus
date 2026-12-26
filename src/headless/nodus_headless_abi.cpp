@@ -272,6 +272,7 @@ struct NodusHeadlessGraph {
     // `watched_feeds`: each linked instance somebody has on the page here by itself; `watched_all_ns` is everything at once.
     uint64_t watched_ns = 0, watched_here_ns = 0, watched_all_ns = 0;
     std::map<std::string, uint64_t> watched_feeds;
+    std::atomic<bool> resting{false};        // tables of this one rest because nobody looks
     uint64_t watched_last() const { uint64_t at = std::max({watched_ns, watched_here_ns, watched_all_ns}); for (const auto& [n, t] : watched_feeds) at = std::max(at, t); return at; }
     std::string meter_name;
     double meter_tensor_ns = 0.;     // what sizing one tensor at a publish costs here, timed when the meter begins
@@ -5061,6 +5062,7 @@ int32_t run_watched(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead
             int at = -1;
             for (int k = 0; gp_canvas_tree_wire_at(g->ctx, m, GP_CANVAS_ROW_PORT_CONTACT_BASE + c, 1, k, &wire, &at); ++k) moved += gp_table_edge_sent(wire, at);
         }
+    g->resting.store(!resting.empty(), std::memory_order_relaxed);
     said = "moved " + std::to_string(moved) + "\n";
     for (const auto& l : resting) said += "resting " + l + "\n";
     return left(std::max({g->watched_ns, g->watched_here_ns, g->watched_all_ns}));
