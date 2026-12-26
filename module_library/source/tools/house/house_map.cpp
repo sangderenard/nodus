@@ -311,11 +311,13 @@ private:
         if(!actor||keyed_actors_.at(control.identity)!=map_control_session(event))return true;
         auto& frame=control.control;
         if(!std::ranges::all_of(frame,[](double x){return std::isfinite(x);})||std::hypot(frame[0],frame[1])>1.000001||frame[7]!=1.||
-           frame[6]<0.||frame[6]>=double((signals::player_slots+1)<<signals::player_slot_shift)||std::floor(frame[6])!=frame[6]||
+           frame[6]<0.||frame[6]>=double((signals::player_first_item+signals::player_items)<<signals::player_slot_shift)||std::floor(frame[6])!=frame[6]||
+           !signals::player_choice(std::int64_t(frame[6])>>signals::player_slot_shift)||
            (std::int64_t(frame[6])&signals::player_finder))return true;
-        if(const auto slot=std::int64_t(frame[6])>>signals::player_slot_shift) {
+        if(const auto choice=std::int64_t(frame[6])>>signals::player_slot_shift) {
             if(!order_room(ports))return false;
-            order_inventory(ports,std::int64_t(*actor),inventory_choose,slot-1);
+            if(choice<signals::player_first_item)order_inventory(ports,std::int64_t(*actor),inventory_choose,choice-1);
+            else order_inventory(ports,std::int64_t(*actor),inventory_hold,choice-signals::player_first_item);
             frame[6]=double(std::int64_t(frame[6])&((std::int64_t{1}<<signals::player_slot_shift)-1));
         }
         return send_keyed(ports,keyed_edit(WalkEdit::keyed_control,control));

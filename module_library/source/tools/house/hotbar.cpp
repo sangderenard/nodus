@@ -1,5 +1,6 @@
 // The hotbar over the head's picture (hotbar.h). Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "hotbar.h"
+#include "item_tile.h"
 #include "pixel_canvas.h"
 #include "pixel_frame.h"
 
@@ -59,7 +60,7 @@ private:
     PixelCanvas compose() const {
         constexpr int cells = int(std::tuple_size_v<decltype(HotbarSlots::shown)>);
         const float s = std::min(float(high_) / 720.f, float(wide_) / 900.f), cell = std::floor(84 * s), tall = std::floor(66 * s), head = std::floor(24 * s), gap = std::max(1.f, std::floor(2 * s));
-        const float letters = std::max(1.f, std::round(2 * s)), small = std::max(1.f, std::round(s));   // whole, so no letter loses a line
+        const float letters = std::max(1.f, std::round(2 * s));   // whole, so no letter loses a line
         PixelCanvas c(int(cell) * cells + int(gap), int(head + tall + gap));
         const PixelColor dark{14, 22, 27, 255}, plain{29, 42, 50, 255}, gold{230, 186, 115, 255}, pale{214, 226, 224, 255};
         c.clear(dark);
@@ -75,19 +76,7 @@ private:
             const float x = float(k) * cell, w = cell - gap;
             if (k + 1 == slots_.selected) c.box(x, head - gap, cell + gap, tall + 2 * gap, gold);
             c.box(x + gap, head, w, tall, plain);
-            if (const auto i = item(slots_.shown[std::size_t(k)]); i < s_.names.size() && s_.picture[i] >= 0) {
-                const auto* from = &s_.rgba[std::size_t(s_.picture[i]) * s_.picture_bytes()];
-                PixelCanvas p(int(std::min(w, tall * float(s_.width) / float(s_.height))), int(tall));
-                p.picture(from, int(s_.width), int(s_.height), 0, 0, float(p.width), float(p.height));
-                const int px = int(x + gap + (w - float(p.width)) / 2), py = int(head);
-                for (int y = 0; y < p.height; ++y) for (int xx = 0; xx < p.width; ++xx) {
-                    const auto* v = &p.rgba[(std::size_t(y) * std::size_t(p.width) + std::size_t(xx)) * 4];
-                    const auto mix = [&](int n, std::uint8_t under) { return std::uint8_t((v[n] * v[3] + under * (255 - v[3])) / 255); };
-                    if (v[3]) c.plot(px + xx, py + y, {mix(0, plain.r), mix(1, plain.g), mix(2, plain.b), 255});
-                }
-            } else if (slots_.shown[std::size_t(k)]) {
-                c.text(x + gap + (w - PixelCanvas::text_width("Part") * small) / 2, head + tall / 2, "Part", small, pale);
-            }
+            item_picture(c, s_, slots_.shown[std::size_t(k)], x + gap, head, w, tall, plain);
             const auto ink = k + 1 == slots_.selected ? gold : pale;
             const float left = std::floor(x + gap + 4 * s), over = std::floor(head + 4 * s);
             c.text(left, over, std::to_string((k + 1) % 10), letters, ink);

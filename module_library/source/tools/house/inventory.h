@@ -9,7 +9,9 @@
 //  15 hands out (ActorHand: each actor's at the start, and one when it changes), 16 unclaimed fire out
 //  (AdmittedFire: a pull that fired nothing, for the tool in that actor's hand),
 //  17 whose slots are watched in (int64: the actor from 1; 0 nobody), 18 those slots out (HotbarSlots: when asked for, and
-//  each time they change; nothing while nobody watches).
+//  each time they change; nothing while nobody watches),
+//  19 belongings out (int64 tensor, every actor's slots and what they carry, at the start and when it changes; layout at
+//  inventory_belongings).
 // State layout: items, actors, width, then held_by, installed, output_released, tool, requires_tool, tool_wear
 // (one per item each), selected (one per actor), slots (actors × width), workbench (one).
 #include "row_settings.h"
@@ -29,7 +31,12 @@ struct InventoryOrder { std::int64_t ticket{}, actor{}, action{}, target{}; };
 struct InventoryReceipt { std::int64_t ticket{}, result{}; };
 // The orders that others than the table's own shell send: a slot chosen (target: the slot, from 0), and everything the
 // actor carries put back where it is kept (a visitor who leaves).
-inline constexpr std::int64_t inventory_choose = 2, inventory_put_back = 10;
+// A carried item taken into the hand (target: the item, from 0) comes into a slot if it has none.
+inline constexpr std::int64_t inventory_choose = 2, inventory_hold = 5, inventory_put_back = 10,
+                              inventory_tell = 11;   // the belongings record told again, to a reader that has just come
+// The belongings record: actors, width, carried; the chosen slot of each actor, from 1; the item in each slot (actors x
+// width), from 1; then for each carried item its actor, its number and the authored item it looks like, all from 1.
+inline constexpr std::size_t inventory_belongings = 3;
 // What one actor has in the hand: the item, from 1; 0 nothing. `here` is 1 for the player at this house's own window, whose
 // uses arrive without an actor (InventoryPickupRay); every other actor's name theirs (ActorUseRay).
 struct ActorHand { std::uint64_t actor{}; std::int64_t item{}; std::uint64_t here{}; };

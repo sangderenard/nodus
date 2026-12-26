@@ -38,6 +38,11 @@ inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player
 // which orders it of the inventory.
 inline constexpr int player_slot_shift=7;
 inline constexpr int64_t player_slots=10;
+// Or of something they carry, to have in the hand: the item, from 0, above this.
+inline constexpr int64_t player_first_item=16, player_items=int64_t{1}<<20;
+inline constexpr bool player_choice(int64_t c) {
+    return (c>=0&&c<=player_slots)||(c>=player_first_item&&c<player_first_item+player_items);
+}
 
 // Two control frames on one input become one: the newest stick position, look summed, flags combined.
 inline PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {
