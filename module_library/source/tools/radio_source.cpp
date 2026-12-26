@@ -101,6 +101,13 @@ public:
         work[4] = Shared::fft_real; work[5] = Shared::fft_imag;
         work[6] = Shared::fft_magnitude; work[7] = 2 * n; work[8] = 2;
         left_.assign(n, 0.0f); right_.assign(n, 0.0f);
+        // The FFT size is fixed for this source. Reuse its Hann coefficients
+        // for every frame and both channels.
+        fft_window_.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            fft_window_[i] = 0.5f - 0.5f * std::cos(
+                6.2831853071795864769f * static_cast<float>(i) / static_cast<float>(n - 1));
+        }
         config_token_ = radio_words_tensor(config);
         work_token_ = radio_words_tensor(work);
         frame_token_ = radio_frame_tensor();
@@ -248,8 +255,7 @@ public:
             const size_t at = (ring_write_ + i) % n;
             values[i] = left_[at]; values[n+i] = right_[at];
             power += 0.5 * (double(values[i])*values[i] + double(values[n+i])*values[n+i]);
-            const float window = 0.5f - 0.5f * std::cos(
-                6.2831853071795864769f * static_cast<float>(i) / static_cast<float>(n - 1));
+            const float window = fft_window_[i];
             values[i] *= window; values[n+i] *= window;
         }
         input = {};
@@ -299,6 +305,7 @@ private:
     uint64_t captured_since_fft_ = 0;
     size_t ring_write_ = 0;
     std::vector<float> left_, right_;
+    std::vector<float> fft_window_;
     uint64_t config_token_ = 0, work_token_ = 0, frame_token_ = 0;
     RadioFrame frame_{};
 };
