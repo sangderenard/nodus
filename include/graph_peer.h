@@ -37,11 +37,12 @@ struct Look {
     uint32_t magic = kLookMagic, version = kVersion;
     uint64_t tag = 0;
     uint32_t seconds = 10;      // how long the paths are listened to after this look; 0 asks for the graph without readings
-    uint32_t reserved = 0;
+    uint32_t columns = 0;       // not 0: only what its cables carry right now, that wide (edge_samples.h), and no graph. An
+                                // instance that does not allow it says nothing
 };
 static_assert(sizeof(Look) == 24);
 
-enum class Kind { other, look, answer, passed };
+enum class Kind { other, look, answer, passed, samples };
 
 // What an arrived tensor is, by its first bytes. Its contents are checked by whoever reads it.
 inline Kind kind_of(uint64_t handle) {
@@ -52,12 +53,14 @@ inline Kind kind_of(uint64_t handle) {
         return Kind::other;
     if (head[0] == kLookMagic && d.total_bytes == sizeof(Look)) return Kind::look;
     if (head[0] != canvas_hook::kResultMagic) return Kind::other;
-    return head[1] == uint32_t(canvas_hook::Op::TimingSnapshot) ? Kind::answer : head[1] == uint32_t(canvas_hook::Op::PeerGraph) ? Kind::passed : Kind::other;
+    return head[1] == uint32_t(canvas_hook::Op::TimingSnapshot) ? Kind::answer : head[1] == uint32_t(canvas_hook::Op::PeerGraph) ? Kind::passed :
+           head[1] == uint32_t(canvas_hook::Op::EdgeSamples) ? Kind::samples : Kind::other;
 }
 
 inline bool read_look(uint64_t handle, Look& look) {
     return nodus_tensor_read(handle, 0, &look, sizeof(look)) == int64_t(sizeof(look)) && look.magic == kLookMagic &&
-           look.version == kVersion && look.seconds <= kMostSeconds;
+           look.version == kVersion && look.seconds <= kMostSeconds &&
+           (!look.columns || (look.columns >= 16 && look.columns <= 512));
 }
 
 inline uint64_t tensor_of(const void* bytes, size_t size) {

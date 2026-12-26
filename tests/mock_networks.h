@@ -2,6 +2,7 @@
 // Test graphs whose true numbers are known, each made to mislead: whoever tunes them by the wrong sign makes them worse.
 // Every network is one canvas, held by the table "line" of a top canvas that also has a way to its own hook port.
 #include "headless_rows.h"
+#include "tools/tensor_program/layer.h"
 #include "nodus_headless_abi.h"
 #include "port_empty.h"
 #include "mock_station.h"
@@ -133,27 +134,14 @@ inline float rounds_a_microsecond() {
     return found;
 }
 
-inline void must(bool ok, const std::string& what) { if (!ok) throw std::runtime_error(what); }
-inline int contact(int row, int pin) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE + pin; }
+using tensor_program::must;
+using tensor_program::contact;
+using tensor_program::lay_table;
+using tensor_program::lay;
 inline std::vector<std::uint8_t> file_bytes(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(in), {}};
 }
-inline int lay_table(NodusHeadlessGraph* g, const std::string& name) {
-    GP_CanvasModuleDesc d{};
-    d.w = 300; d.h = 200;
-    std::snprintf(d.label, sizeof(d.label), "%s", name.c_str());
-    const int m = nodus_headless_add_module(g, &d);
-    must(m >= 0 && nodus_headless_set_module_identity(g, m, name.c_str()) && nodus_headless_set_module_stack_contract(g, m, 1), "no table " + name);
-    return m;
-}
-inline int lay(NodusHeadlessGraph* g, int a, int from, int b, int to, const NodusHeadlessFifoConfig& fifo) {
-    const GP_CanvasEdgeDesc d{a, from, b, to};
-    const int e = nodus_headless_add_edge(g, &d, 0);
-    must(e >= 0 && nodus_headless_configure_edge_fifo(g, e, &fifo), "no cable");
-    return e;
-}
-
 struct Rows { std::string station, canvas; };
 inline NodusHeadlessGraph* held(NodusHeadlessGraph* in, const std::string& canvas_row, const std::string& folder);
 // The network in a top canvas of its own, with "requests" (in) and "answers" (out) to and from the hook port.

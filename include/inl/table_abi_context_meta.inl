@@ -139,8 +139,13 @@ struct GP_TableContext {
     // The edge meter's tensor byte counters (table_abi.h gp_table_meter_edges), one per edge. A Free worker may be
     // publishing while the meter is switched, so an array once published stays until the table goes.
     struct PayloadMeter {
-        explicit PayloadMeter(size_t n) : bytes(n) {}
+        explicit PayloadMeter(size_t n) : bytes(n), tastes(n) {}
         std::vector<std::atomic<uint64_t>> bytes;
+        // The start of one packet of each edge, for whoever asked (gp_table_sample_edges). An edge asked for is filled by the
+        // next publish on it and by no other until it is asked for again: 0 nobody asked, 1 asked, 2 being filled, 3 filled.
+        struct Taste { std::atomic<uint32_t> state{0}; nodus::edge_samples::Taken taken; };
+        std::vector<Taste> tastes;
+        std::atomic<uint32_t> tasting{0};       // the columns asked for; 0: never asked, and a publish looks no further
     };
     std::atomic<PayloadMeter*> payload_meter{nullptr};
     std::vector<std::unique_ptr<PayloadMeter>> payload_meters;

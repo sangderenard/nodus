@@ -62,22 +62,32 @@ public:
         if (!ctx.stack.raw || !ports || !ports->publish || !ports->consume || !ports->can_publish || name_.empty()) return;
         uint64_t h = 0;
         size_t got = 0;
-        while (ports->consume(ports->host, 2, &h, sizeof(h), &got) && got == sizeof(h)) nodus_tensor_destroy(h);
-        while (ports->can_publish(ports->host, 1, 1) && ports->consume(ports->host, 0, &h, sizeof(h), &got) && got == sizeof(h)) {
+        while (ports->consume(ports->host, 2, &h, sizeof(h), &got) && got == sizeof(h)) {
+            hook::Result r;     // whether somebody here wants to see what that one's cables carry
+            if (nodus_tensor_read(h, 0, &r, sizeof(r)) == int64_t(sizeof(r)) && r.op == uint32_t(hook::Op::EdgeSamples)) columns_ = r.status == 1 ? r.value : 0;
+            nodus_tensor_destroy(h);
+        }
+        while (ports->can_publish(ports->host, 1, 2) && ports->consume(ports->host, 0, &h, sizeof(h), &got) && got == sizeof(h)) {
             NodusTensorDesc d{};
             const auto kind = peer::kind_of(h);
-            if ((kind == peer::Kind::answer || kind == peer::Kind::passed) && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes <= kMostBytes) {
+            if ((kind == peer::Kind::answer || kind == peer::Kind::passed || kind == peer::Kind::samples) && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes <= kMostBytes) {
                 std::vector<uint8_t> bytes(size_t(d.total_bytes));
                 if (nodus_tensor_read(h, 0, bytes.data(), bytes.size()) == int64_t(bytes.size())) {
-                    const auto request = hook::request(hook::Op::PeerGraph, 0, -1, -1, kind == peer::Kind::passed ? 1 : 0, -1, name_, bytes.data(), bytes.size());
-                    const uint64_t t = peer::tensor_of(request.data(), request.size());
-                    if (t && !ports->publish(ports->host, 1, &t, sizeof(t))) nodus_tensor_destroy(t);
+                    if (kind == peer::Kind::samples) {
+                        sampled_ = {};
+                        tell(ports, hook::request(hook::Op::EdgeSamples, 0, -1, -1, 0, 2, name_, bytes.data() + sizeof(hook::Result), bytes.size() - sizeof(hook::Result)));
+                    } else {
+                        tell(ports, hook::request(hook::Op::PeerGraph, 0, -1, -1, kind == peer::Kind::passed ? 1 : 0, -1, name_, bytes.data(), bytes.size()));
+                        if (kind == peer::Kind::answer && !columns_) tell(ports, hook::request(hook::Op::EdgeSamples, 0, -1, -1, 0, 3, "", nullptr, 0));
+                    }
                 }
             }
             nodus_tensor_destroy(h);
         }
         const auto now = Clock::now();
-        if (now < next_) return;
+        // One look at the samples at a time, some time apart; one that is not answered is given up after a while.
+        const bool samples = columns_ >= 16 && now - looked_ >= kApart && (sampled_ == Clock::time_point{} || now - sampled_ >= kGivenUp);
+        if (now < next_ && !samples) return;
         auto& stack = *ctx.stack.raw;
         ValueTypeId top = kInvalidValueTypeId;
         nodus::tensors::AbstractTensorHandle waiting{};
@@ -85,12 +95,26 @@ public:
             raw_stack_peek_abstract_tensor(stack, waiting) && waiting.id) return;   // the link has not taken the last one
         peer::Look look;
         look.tag = ++tag_;
+        if (now < next_) {
+            look.seconds = 0; look.columns = uint32_t(columns_);
+            const uint64_t t = peer::tensor_of(&look, sizeof(look));
+            if (t && raw_stack_push_abstract_tensor(stack, {t})) looked_ = sampled_ = now;
+            else if (t) nodus_tensor_destroy(t);
+            return;
+        }
         look.seconds = std::min(peer::kMostSeconds, period_ms_ * 3 / 1000 + 2);   // two lost looks do not end the listening
         const uint64_t t = peer::tensor_of(&look, sizeof(look));
         if (t && !raw_stack_push_abstract_tensor(stack, {t})) nodus_tensor_destroy(t);
         next_ = now + std::chrono::milliseconds(period_ms_);
     }
 private:
+    static void tell(const ToolRowPortAccess* ports, const std::vector<uint8_t>& request) {
+        const uint64_t t = peer::tensor_of(request.data(), request.size());
+        if (t && !ports->publish(ports->host, 1, &t, sizeof(t))) nodus_tensor_destroy(t);
+    }
+    static constexpr auto kApart = std::chrono::milliseconds(200), kGivenUp = std::chrono::milliseconds(3000);
+    int32_t columns_ = 0;                                      // wanted of that one's cables; 0: nobody here is looking
+    Clock::time_point looked_{}, sampled_{};                   // the last look at them, and the one still unanswered
     static constexpr uint32_t kMagic = 0x3156474Eu;            // "NGV1"
     static constexpr uint64_t kMostBytes = 64ull << 20;
     const char* id_;

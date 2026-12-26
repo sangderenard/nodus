@@ -260,7 +260,8 @@ function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.get
   // How far the sleepers have gone in, and where a table is drawn now.
   const slept=now=>calm?1:settle((now-kept.sleep)/2200), centre=(root.own?root.own[0].ball:ORIGIN).c, placed=(t,x)=>{ const d=kept.shape.deep(t), k=slept(overlay.now||performance.now()); return d?inward(x,d===2?1:d===3?k:1-k):x.p; };
   let focus=null; const inFocus=e=>!focus||(focus.path?focus.path===e:focus.table?e.a===focus.table||e.b===focus.table:focus.set.has(e));
-  function light(){ paths.forEach((e,i)=>lit.fill(inFocus(e)?1:.06,i*per,(i+1)*per)); scene.lit(lit); stale=true; }
+  function light(){ paths.forEach((e,i)=>lit.fill((inFocus(e)?1:.06)*(typeof realDim==='function'?realDim(p,e):1),i*per,(i+1)*per)); scene.lit(lit); stale=true; }
+  kept.light=light; kept.page=p;
   const o2=ui.back.getContext('2d'), n2=ui.names.getContext('2d'), own=Math.max(1e-9,...p.all.filter(t=>!t.kids.length).map(t=>t.s));
   // A table's dot eases the same way: its cost's shade and its size, before and after.
   const dotsTo=new Map(); p.all.forEach(t=>{ const o=kept.dots.get(t.key), to=[costShade(perTick(p,t)),Math.sqrt((t.kids.length?0:t.s)/own)], m=k=>o?o[k]+(o[k+2]-o[k])*before[0]:to[k]; dotsTo.set(t.key,[m(0),m(1),...to]); }); kept.dots=dotsTo;
@@ -303,7 +304,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     info.textContent=f.set.size+' paths whose tables match'; }
   // What is looked at is kept by name, so the next readings find it again.
   function look(f,hold){ if(!f||!focus||f.table!==focus.table){ kept.inside=false; kept.side='both'; } kept.held=!!f&&!!hold; kept.focus=!f||f.set?null:f.path?{path:f.path.key}:{table:f.table.key};
-    if(f&&focus&&f.path===focus.path&&f.table===focus.table&&f.set===focus.set||!f&&!focus) return; focus=f; light(); tell(); editor(); }
+    if(f&&focus&&f.path===focus.path&&f.table===focus.table&&f.set===focus.set||!f&&!focus){ if(hold&&f&&f.path&&typeof realWindow==='function') realWindow(p,f.path); return; } focus=f; if(hold&&f&&f.path&&typeof realWindow==='function') realWindow(p,f.path); light(); tell(); editor(); }
   function pick(mx,my){ let best=9, hit=null; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(placed(t,x)); if(!q) return; const d=Math.hypot(q[0]-mx,q[1]-my)-q[2]*2; if(d<best){ best=d; hit={table:t}; } }); if(hit) return hit;
     if(!flat){ flat=new Float32Array(curves.length*(STEPS+1)*2); let o=0; curves.forEach(c=>c.forEach(v=>{ const q=seen(v); flat[o++]=q[0]; flat[o++]=q[1]; })); } best=6;
     paths.forEach((e,i)=>{ if(kept.held&&!inFocus(e)) return; const base=i*(STEPS+1)*2; for(let s=0;s<STEPS;s++){ const o=base+s*2,ax=flat[o],ay=flat[o+1],vx=flat[o+2]-ax,vy=flat[o+3]-ay,
@@ -419,7 +420,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
   const f=kept.focus, e=f&&f.path&&p.pathBy[f.path], t=f&&f.table&&p.byKey[f.table]; look3(); focus=e?{path:e}:t?{table:t}:null; light(); tell(); editor(); if(!focus&&find.value) search();
   let last=0; (function frame(now){ if(ui.gl.isContextLost()) return; if(!calm&&!kept.over&&!kept.held&&last){ view.yaw+=Math.min(.1,(now-last)/1000)*.05; look3(); } last=now;
     const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now; const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); scene.draw(w,H,dpr,cam,tween,[...centre,inn]);
-    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); edgeFrame=requestAnimationFrame(frame); })(performance.now());
+    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm}); edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 const gradeBy=()=>{ let by='even'; try{ by=localStorage.getItem('graph gradient')||by; }catch(e){} return by==='time'?'time':'even'; };
 const graded=p=>{ const g=gradient(p), by=gradeBy(); g.of.forEach(v=>v.x=v[by]); return g; };

@@ -1,5 +1,6 @@
 #include "table_abi.h"
 #include "canvas_abi.h"
+#include "edge_samples.h"
 #include <cstdlib>
 #include "menu_waveform_abi.h"
 // Local copy of LassoConfig layout (kept here to avoid cross-translation-unit
