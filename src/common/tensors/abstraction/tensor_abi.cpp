@@ -90,6 +90,12 @@ bool op_from_int(int32_t value, nodus::ops::CanonicalOp* out) {
     return true;
 }
 
+bool engine_from_int(int32_t value, nodus::tensors::TensorMathEngine* out) {
+    if (value != NODUS_TENSOR_ENGINE_BUILTIN && value != NODUS_TENSOR_ENGINE_EIGEN) return false;
+    *out = static_cast<nodus::tensors::TensorMathEngine>(value);
+    return true;
+}
+
 // A borrowed AbstractTensor over a handle the ABI already owns. AbstractTensor
 // is move-only and its destructor releases what it owns, so every wrapper here
 // is explicitly non-owning: the caller's handle outlives the call, and
@@ -409,7 +415,7 @@ int32_t nodus_tensor_allocation(uint64_t handle,
     return info.alive ? NODUS_OK : NODUS_ERR_UNKNOWN_HANDLE;
 }
 
-int32_t nodus_tensor_unary(int32_t op, uint64_t input, uint64_t output) {
+static int32_t unary_by(nodus::tensors::TensorMathEngine on, int32_t op, uint64_t input, uint64_t output) {
     nodus::ops::CanonicalOp typed{};
     if (!op_from_int(op, &typed) || !input || !output) {
         return NODUS_ERR_INVALID_ARG;
@@ -419,14 +425,23 @@ int32_t nodus_tensor_unary(int32_t op, uint64_t input, uint64_t output) {
     if (!wrap_handle(input, &in_wrap) || !wrap_handle(output, &out_wrap)) {
         return NODUS_ERR_UNKNOWN_HANDLE;
     }
-    return nodus::tensors::tensor_elementwise_unary(
-               typed, in_wrap.tensor, &out_wrap.tensor)
+    return nodus::tensors::tensor_elementwise_unary_on(
+               on, typed, in_wrap.tensor, &out_wrap.tensor)
                ? NODUS_OK
                : NODUS_ERR_UNSUPPORTED;
 }
 
-int32_t nodus_tensor_binary(int32_t op, uint64_t left, uint64_t right,
-                            uint64_t output) {
+int32_t nodus_tensor_unary(int32_t op, uint64_t input, uint64_t output) {
+    return unary_by(nodus::tensors::TensorMathEngine::Default, op, input, output);
+}
+
+int32_t nodus_tensor_unary_on(int32_t engine, int32_t op, uint64_t input, uint64_t output) {
+    nodus::tensors::TensorMathEngine on{};
+    if (!engine_from_int(engine, &on)) return NODUS_ERR_INVALID_ARG;
+    return unary_by(on, op, input, output);
+}
+
+static int32_t binary_by(nodus::tensors::TensorMathEngine on, int32_t op, uint64_t left, uint64_t right, uint64_t output) {
     nodus::ops::CanonicalOp typed{};
     if (!op_from_int(op, &typed) || !left || !right || !output) {
         return NODUS_ERR_INVALID_ARG;
@@ -438,14 +453,23 @@ int32_t nodus_tensor_binary(int32_t op, uint64_t left, uint64_t right,
         !wrap_handle(output, &out_wrap)) {
         return NODUS_ERR_UNKNOWN_HANDLE;
     }
-    return nodus::tensors::tensor_elementwise_binary(
-               typed, left_wrap.tensor, right_wrap.tensor, &out_wrap.tensor)
+    return nodus::tensors::tensor_elementwise_binary_on(
+               on, typed, left_wrap.tensor, right_wrap.tensor, &out_wrap.tensor)
                ? NODUS_OK
                : NODUS_ERR_UNSUPPORTED;
 }
 
-int32_t nodus_tensor_scalar(int32_t op, uint64_t tensor, double scalar,
-                            int32_t scalar_on_left, uint64_t output) {
+int32_t nodus_tensor_binary(int32_t op, uint64_t left, uint64_t right, uint64_t output) {
+    return binary_by(nodus::tensors::TensorMathEngine::Default, op, left, right, output);
+}
+
+int32_t nodus_tensor_binary_on(int32_t engine, int32_t op, uint64_t left, uint64_t right, uint64_t output) {
+    nodus::tensors::TensorMathEngine on{};
+    if (!engine_from_int(engine, &on)) return NODUS_ERR_INVALID_ARG;
+    return binary_by(on, op, left, right, output);
+}
+
+static int32_t scalar_by(nodus::tensors::TensorMathEngine on, int32_t op, uint64_t tensor, double scalar, int32_t scalar_on_left, uint64_t output) {
     nodus::ops::CanonicalOp typed{};
     if (!op_from_int(op, &typed) || !tensor || !output) {
         return NODUS_ERR_INVALID_ARG;
@@ -455,11 +479,21 @@ int32_t nodus_tensor_scalar(int32_t op, uint64_t tensor, double scalar,
     if (!wrap_handle(tensor, &in_wrap) || !wrap_handle(output, &out_wrap)) {
         return NODUS_ERR_UNKNOWN_HANDLE;
     }
-    return nodus::tensors::tensor_elementwise_scalar(
-               typed, in_wrap.tensor, scalar, scalar_on_left != 0,
+    return nodus::tensors::tensor_elementwise_scalar_on(
+               on, typed, in_wrap.tensor, scalar, scalar_on_left != 0,
                &out_wrap.tensor)
                ? NODUS_OK
                : NODUS_ERR_UNSUPPORTED;
+}
+
+int32_t nodus_tensor_scalar(int32_t op, uint64_t tensor, double scalar, int32_t scalar_on_left, uint64_t output) {
+    return scalar_by(nodus::tensors::TensorMathEngine::Default, op, tensor, scalar, scalar_on_left, output);
+}
+
+int32_t nodus_tensor_scalar_on(int32_t engine, int32_t op, uint64_t tensor, double scalar, int32_t scalar_on_left, uint64_t output) {
+    nodus::tensors::TensorMathEngine on{};
+    if (!engine_from_int(engine, &on)) return NODUS_ERR_INVALID_ARG;
+    return scalar_by(on, op, tensor, scalar, scalar_on_left, output);
 }
 
 int32_t nodus_tensor_reduce_sum_all(uint64_t input, uint64_t output) {
@@ -488,7 +522,7 @@ int32_t nodus_tensor_reduce_mean_all(uint64_t input, uint64_t output) {
                : NODUS_ERR_UNSUPPORTED;
 }
 
-int32_t nodus_tensor_matmul(uint64_t left, uint64_t right, uint64_t output) {
+static int32_t matmul_by(nodus::tensors::TensorMathEngine on, uint64_t left, uint64_t right, uint64_t output) {
     if (!left || !right || !output) {
         return NODUS_ERR_INVALID_ARG;
     }
@@ -508,20 +542,21 @@ int32_t nodus_tensor_matmul(uint64_t left, uint64_t right, uint64_t output) {
         dtype != out_wrap.tensor.desc().dtype) {
         return NODUS_ERR_INVALID_ARG;
     }
+    if (on == nodus::tensors::TensorMathEngine::Default) on = nodus::tensors::tensor_math_default_engine(dtype);
+    if (on == nodus::tensors::TensorMathEngine::Eigen) {
+        if (dtype != TensorDType::F32 && dtype != TensorDType::F64) return NODUS_ERR_UNSUPPORTED;
+        return nodus::tensors::tensor_matmul_eigen_into(
+                   left_wrap.tensor, right_wrap.tensor, &out_wrap.tensor)
+                   ? NODUS_OK
+                   : NODUS_ERR_INVALID_ARG;
+    }
     // Rank and inner-extent agreement are checked by TensorMathImpl::matmul
     // itself, which reports a mismatch as an empty tensor; that is handled
     // below with every other mismatch, so this boundary keeps no second copy
     // of the rule.
-    nodus::tensors::AbstractTensor product;
-    if (dtype == TensorDType::F32) {
-        product = nodus::tensors::tensor_matmul_f32(left_wrap.tensor,
-                                                    right_wrap.tensor);
-    } else if (dtype == TensorDType::F64) {
-        product = nodus::tensors::tensor_matmul_f64(left_wrap.tensor,
-                                                    right_wrap.tensor);
-    } else {
-        return NODUS_ERR_UNSUPPORTED;
-    }
+    if (dtype != TensorDType::F32 && dtype != TensorDType::F64) return NODUS_ERR_UNSUPPORTED;
+    nodus::tensors::AbstractTensor product =
+        nodus::tensors::tensor_matmul_builtin(left_wrap.tensor, right_wrap.tensor);
     // These helpers report a shape or backend mismatch by returning an empty
     // tensor (see the note in tensor_math.h). Treat that as the error it is
     // rather than letting the caller keep an untouched output buffer.
@@ -555,6 +590,16 @@ int32_t nodus_tensor_matmul(uint64_t left, uint64_t right, uint64_t output) {
     backend().unmap(to_handle(output));
     backend().unmap(product.handle());
     return limit == bytes ? NODUS_OK : NODUS_ERR_INVALID_ARG;
+}
+
+int32_t nodus_tensor_matmul(uint64_t left, uint64_t right, uint64_t output) {
+    return matmul_by(nodus::tensors::TensorMathEngine::Default, left, right, output);
+}
+
+int32_t nodus_tensor_matmul_on(int32_t engine, uint64_t left, uint64_t right, uint64_t output) {
+    nodus::tensors::TensorMathEngine on{};
+    if (!engine_from_int(engine, &on)) return NODUS_ERR_INVALID_ARG;
+    return matmul_by(on, left, right, output);
 }
 
 uint32_t nodus_tensor_dtype_size(int32_t dtype) {
