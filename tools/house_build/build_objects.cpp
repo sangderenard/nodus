@@ -1379,6 +1379,17 @@ void lay_control_desk(HouseBuild& h) {
         h.cable(hand+"unclaimed use > "+to_walker,ray_contract);
     if(actor_uses&&!inventory.empty())
         h.cable("@"+inventory+".inventory:actor unclaimed use > "+actor_return,actor_contract);
+    // A pull of the trigger goes from the walker through the map, which admits it, to the hand: for the pistols, and for the
+    // tools that work by it (the wall press, the ground), so also in a house with no projectile trigger board.
+    if(!inventory.empty()&&!walker.empty()&&h.has("map_occupancy")) {
+        std::string circuit,board,chip;
+        auto map=h.lines_of("map_machine");
+        if(map.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
+            throw std::runtime_error("Invalid fire admission map machine");
+        h.cable("@"+circuit+"/"+chip+".house_map:admitted fire > @"+inventory+".inventory:admitted fire",fire_contract);
+        h.cable("@"+walker+".walk_collide:live fire > @"+circuit+"/"+chip+".house_map:live fire",
+                "bytes "+std::to_string(sizeof(studio::machines::LiveFireIntent))+" slots 8 empty skip");
+    }
     if(!inventory.empty()&&h.has("map_projectile_trigger")) {
         auto triggers=h.lines_of("map_projectile_trigger");
         std::string destination;
@@ -1386,16 +1397,6 @@ void lay_control_desk(HouseBuild& h) {
             throw std::runtime_error("Invalid projectile trigger board");
         h.cable("@"+inventory+".inventory:shot request > @"+destination+".projectile_trigger:actor shot request",
                 "bytes "+std::to_string(sizeof(studio::machines::ActorShotRequest))+" slots 64 empty skip");
-        if(h.has("map_occupancy")&&!walker.empty()) {
-            std::string circuit,board,chip;
-            auto map=h.lines_of("map_machine");
-            if(map.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
-                throw std::runtime_error("Invalid fire admission map machine");
-            h.cable("@"+circuit+"/"+chip+".house_map:admitted fire > @"+inventory+".inventory:admitted fire",
-                    "bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip");
-            h.cable("@"+walker+".walk_collide:live fire > @"+circuit+"/"+chip+".house_map:live fire",
-                    "bytes "+std::to_string(sizeof(studio::machines::LiveFireIntent))+" slots 8 empty skip");
-        }
     }
     if (targets.empty()) {
         if (!walker.empty() && !inventory.empty()) h.cable(from_walker+" > "+to_inventory,ray_contract);

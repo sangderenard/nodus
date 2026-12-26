@@ -207,10 +207,11 @@ public:
         }
         // Authoritative single-shot custody: wait for the ordinary projectile
         // FIFO to accept the shot before consuming the equipped unit's state.
-        for (AdmittedFire fire{}; ports.can_publish(ports.host,12,1) &&
+        const bool shoots = !ports.connected || ports.connected(ports.host,12);   // a house may have no projectile board
+        for (AdmittedFire fire{}; (!shoots || ports.can_publish(ports.host,12,1)) &&
              ports.consume(ports.host,11,&fire,sizeof(fire),&size);) {
             if (size != sizeof(fire)) { context.succeeded=false; return; }
-            if (!fire_game_item(fire,ports)) { context.succeeded=false; return; }
+            if (!fire_game_item(fire,ports,shoots)) { context.succeeded=false; return; }
         }
         for (std::uint64_t actor{}; ports.consume(ports.host,13,&actor,sizeof(actor),&size);)
             if (size==sizeof(actor)) reload_game_item(actor);
@@ -269,13 +270,13 @@ private:
             field(Field::held_by)[index]!=std::int64_t(actor+1)) return c_.game_items.end();
         return item;
     }
-    bool fire_game_item(const AdmittedFire& fire,const ToolRowPortAccess& ports) {
+    bool fire_game_item(const AdmittedFire& fire,const ToolRowPortAccess& ports,bool shoots) {
         const auto item=equipped_pistol(fire.actor);
         // A pull of the pickup actor's with no pistol in the hand fires nothing here: it goes on to whatever works by
         // the trigger of the tool held (the ground fills by the shovel's). A pull its wire cannot take is dropped.
         if (item==c_.game_items.end() && fire.actor==c_.pickup_actor && ports.connected && ports.connected(ports.host,16) &&
             ports.can_publish(ports.host,16,1)) ports.publish(ports.host,16,&fire,sizeof(fire));
-        if (item==c_.game_items.end() || !item->second.loaded || !c_.next_game_shot ||
+        if (!shoots || item==c_.game_items.end() || !item->second.loaded || !c_.next_game_shot ||
             c_.next_game_shot==std::numeric_limits<std::uint64_t>::max()) return true;
         const auto finite=[](const auto& v) { return std::ranges::all_of(v,[](double x){return std::isfinite(x);}); };
         const auto norm=std::hypot(fire.direction[0],fire.direction[1],fire.direction[2]);
