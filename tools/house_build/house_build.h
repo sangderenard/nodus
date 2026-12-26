@@ -101,6 +101,10 @@ struct HouseBuild {
     // flow_if(boot) .. flow_end. Returns the row after flow_end, where the work rows go. bios: catalogue rows with settings.
     int power_board(NodusHeadlessGraph* canvas, int table, const Bytes& latch_settings,
                     const std::vector<std::pair<std::string, Bytes>>& bios);
+    // The power board of a table that may be on its machine's rear rocker (rocker_circuits): the switch when the table is
+    // the first of them, and a latch with a supply. A table on none has the latch `otherwise`.
+    int machine_power_board(NodusHeadlessGraph* canvas, int table, const std::string& name, const Bytes& otherwise,
+                            const std::vector<std::pair<std::string, Bytes>>& bios);
     // A flow row (flow_if, flow_break, flow_loop, flow_end ...) on a table-object field: the row's NFLW settings.
     int flow(NodusHeadlessGraph* canvas, int table, const std::string& kind, const std::string& condition = {},
              std::uint32_t expect = 1);
@@ -116,6 +120,8 @@ struct HouseBuild {
     void split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest);
     struct Split { std::string row, table; std::set<std::string> names; std::uint32_t used{}; };
     std::multimap<std::string, Split> splits;                 // by the source table's identity
+    // The control desk's output for each rocker circuit, by its owner: the desk is laid before some of their tables stand.
+    std::map<std::string, std::string> paddles;
     // Says which row ports have more than one cable: only the first of them carries anything.
     void report_doubled_cables() const;
 };
@@ -146,6 +152,16 @@ std::optional<bool> rear_rocker(const HouseBuild&, const std::string& owner);
 // The board of `owner`'s machine whose power board the rocker is on: a mains-fed board laid under its own identity
 // (build_offices), "" when the machine has none. A press of the rocker is a packet to that board's power_latch:switch.
 std::string rocker_board(const HouseBuild&, const std::string& owner);
+// A machine with a rear rocker whose tables are laid by other stages: the rocker is the contact on the power board of the
+// first of its tables that stands, and every one of them has its latch past that contact. `tables` are in laying order;
+// not every one need stand. `board` names the machine's supply (HousePowerDelivery), `owner` the machine.
+struct RockerCircuit { std::string owner, board; std::vector<std::string> tables; bool closed = true; };
+std::vector<RockerCircuit> rocker_circuits(const HouseBuild&);
+std::optional<RockerCircuit> rocker_circuit(const HouseBuild&, const std::string& table);
+// The switch and the latches of every circuit wired to the mains, and each rocker's face to its paddle. The last stage's.
+void wire_rocker_circuits(HouseBuild&);
+// The place of the table that holds `board`'s supply outlet: a canvas port of its power machine, "" when it has none.
+std::string mains_source(HouseBuild&, const std::string& board);
 // A flow row's settings (flow_row.h 'NFLW' v1) on a table-object field, as HouseBuild::flow lays them.
 Bytes flow_state(const std::string& condition, std::uint32_t expect);
 
@@ -189,6 +205,7 @@ struct Carry {
 void carry_outdoors(HouseBuild&, Carry&, bool restore);
 void carry_walk(HouseBuild&, Carry&, bool restore);
 void carry_power(HouseBuild&, Carry&, bool restore);
+void carry_paddles(HouseBuild&, Carry&, bool restore);
 
 void build_machines(HouseBuild&);       // map_machine / map_place / map_seed / map_read: the map and the House
 void build_compute(HouseBuild&);        // map_compute_*, map_resident_*, video matrix, displays, slime, phong

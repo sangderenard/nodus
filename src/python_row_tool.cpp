@@ -1,4 +1,5 @@
 #include "python_row_tool.h"
+#include "row_payloads.h"
 
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -866,10 +867,6 @@ bool Interpreter::execute(RawStackFrame& stack, std::string* error) {
         }
         output_bytes += value_type->size;
     }
-    if (output_bytes > stack.byte_capacity - cursor) {
-        set_error(error, "Python row outputs cannot fit after consuming declared inputs");
-        return false;
-    }
     for (size_t reverse = 0; reverse < input_count; ++reverse) {
         const Port& port = impl_->descriptor.inputs[input_count - 1 - reverse];
         const ValueTypeId tid = registered_type(port.type);
@@ -887,6 +884,10 @@ bool Interpreter::execute(RawStackFrame& stack, std::string* error) {
             }
         }
         cursor = start;
+    }
+    if (output_bytes > stack.byte_capacity - cursor) {
+        set_error(error, "Python row outputs cannot fit after consuming declared inputs");
+        return false;
     }
     size_t popped = 0;
     for (size_t reverse = 0; reverse < input_count; ++reverse) {
@@ -1143,70 +1144,35 @@ static bool call_values(PyObject* callable, const Descriptor& d,
     return ok;
 }
 
+// The ports as the rules a compiled row shares name them (row_payloads.h).
+static std::vector<row_payloads::Port> payload_ports(const std::vector<Port>& ports) {
+    std::vector<row_payloads::Port> out;
+    for (const auto& p : ports) out.push_back({p.name.c_str(), is_bytes(p.type) ? NODUS_DTYPE_U8 : tensor_dtype(p.type), is_bytes(p.type)});
+    return out;
+}
+
 Interpreter::TableResult Interpreter::execute_table(const ToolTableObject& object, std::string* error) {
-    if (!object.field) return TableResult::Unbound;
     const auto& d = impl_->descriptor;
-    size_t found = 0;
-    auto field = [&](const Port& port) -> std::span<uint8_t> {
-        uint64_t count = 0;
-        const char* storage = nullptr;
-        auto* data = static_cast<uint8_t*>(object.field(object.host,port.name.c_str(),&count,&storage));
-        if (!data) return {};
-        ++found;
-        if (is_bytes(port.type)) {
-            // A bytes port takes the field's whole memory, whatever numbers another row reads there.
-            PrimitiveType kind{};
-            const size_t width = !storage ? 0 : !std::strcmp(storage,"uint8") ? 1
-                : parse_primitive_type(storage,kind) && !is_bytes(kind) ? primitive_bytes(kind) : 0;
-            if (!width || count > static_cast<uint64_t>(std::numeric_limits<Py_ssize_t>::max())/width) return {};
-            return {data,static_cast<size_t>(count)*width};
-        }
-        if (!storage || std::strcmp(storage,primitive_type_name(port.type)) || count != 1) return {};
-        return {data,primitive_bytes(port.type)};
-    };
-    std::vector<std::span<const uint8_t>> inputs;
-    std::vector<std::span<uint8_t>> outputs;
-    for (const auto& port : d.inputs) inputs.push_back(field(port));
-    for (const auto& port : d.outputs) outputs.push_back(field(port));
-    if (!found) return TableResult::Unbound;
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        if (!inputs[i].empty()) continue;
-        set_error(error,"missing or incompatible table input " + d.inputs[i].name);
-        return TableResult::Refused;
-    }
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        if (!outputs[i].empty()) continue;
-        set_error(error,"missing or incompatible table output " + d.outputs[i].name);
-        return TableResult::Refused;
-    }
-    std::vector<std::vector<uint8_t>> values;
-    if (!initialize(error)) return TableResult::Refused;
-    bool ok = false;
-    if (impl_->calls.empty()) {
-        ok = call_values(impl_->callable,d,inputs,values,error);
-    } else {
+    const auto call = [&](const row_payloads::Views& inputs, row_payloads::Payloads& values, std::string* why) {
+        if (!initialize(why)) return false;
+        if (impl_->calls.empty()) return call_values(impl_->callable,d,inputs,values,why);
+        bool ok = false;
         PyGILState_STATE gil = PyGILState_Ensure();
         if (impl_->calls.front()->table) {
-            set_error(error, "Python row already has an active table turn");
+            set_error(why, "Python row already has an active table turn");
         } else {
             for (const auto& ref : impl_->calls) {
                 ref->table = &object;
                 ref->thread = PyThread_get_thread_ident();
             }
-            ok = call_values(impl_->callable,d,inputs,values,error);
+            ok = call_values(impl_->callable,d,inputs,values,why);
             for (const auto& ref : impl_->calls) ref->table = nullptr;
         }
         PyGILState_Release(gil);
-    }
-    if (!ok) return TableResult::Refused;
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        if (values[i].size() == outputs[i].size()) continue;
-        set_error(error,"Python row result does not fit table field " + d.outputs[i].name);
-        return TableResult::Refused;
-    }
-    for (size_t i = 0; i < outputs.size(); ++i)
-        std::memcpy(outputs[i].data(),values[i].data(),values[i].size());
-    return TableResult::Executed;
+        return ok;
+    };
+    const int ran = row_payloads::on_table(object, payload_ports(d.inputs), payload_ports(d.outputs), call, error);
+    return ran > 0 ? TableResult::Executed : ran < 0 ? TableResult::Refused : TableResult::Unbound;
 }
 
 // ABI v2 reads the borrowed tensors and returns whole new tensors. Refusal
@@ -1214,60 +1180,10 @@ Interpreter::TableResult Interpreter::execute_table(const ToolTableObject& objec
 bool Interpreter::execute_bytes(const std::vector<nodus::tensors::AbstractTensorHandle>& inputs, RawStackFrame& stack,
                                 std::string* error) {
     const auto& d = impl_->descriptor;
-    std::vector<std::vector<uint8_t>> input_bytes(inputs.size());
-    std::vector<std::span<const uint8_t>> views;
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        NodusTensorDesc t{};
-        if (!inputs[i].id || nodus_tensor_describe(inputs[i].id, &t) != NODUS_OK) {
-            set_error(error,"interpreted Python row input " + d.inputs[i].name + " is not a tensor");
-            return false;
-        }
-        const auto type = d.inputs[i].type;
-        const bool bytes = is_bytes(type);
-        if (t.dtype != tensor_dtype(type) ||
-            (bytes ? t.total_bytes > std::numeric_limits<Py_ssize_t>::max() : t.element_count != 1)) {
-            set_error(error,"tensor input " + d.inputs[i].name + " does not match its declared type");
-            return false;
-        }
-        auto& payload = input_bytes[i];
-        payload.resize(bytes ? static_cast<size_t>(t.total_bytes) : primitive_bytes(type));
-        if (!payload.empty() && nodus_tensor_read(inputs[i].id,0,payload.data(),payload.size()) !=
-                                static_cast<int64_t>(payload.size())) {
-            set_error(error,"could not read tensor input " + d.inputs[i].name);
-            return false;
-        }
-        views.emplace_back(payload);
-    }
-    std::vector<std::vector<uint8_t>> output_bytes;
-    if (!call_values(impl_->callable,d,views,output_bytes,error)) return false;
-    std::vector<nodus::tensors::AbstractTensorHandle> outputs;
-    for (size_t i = 0; i < output_bytes.size(); ++i) {
-        const auto& payload = output_bytes[i];
-        if (payload.empty()) continue;                    // an empty bytes result pushes nothing
-        const auto type = d.outputs[i].type;
-        const uint64_t shape[1] = {static_cast<uint64_t>(payload.size())};
-        uint64_t id = is_bytes(type) ? nodus_tensor_create(NODUS_DTYPE_U8,1,shape)
-                                     : nodus_tensor_create(tensor_dtype(type),0,nullptr);
-        if (id && nodus_tensor_write(id,0,payload.data(),payload.size()) != static_cast<int64_t>(payload.size())) {
-            nodus_tensor_destroy(id);
-            id = 0;
-        }
-        if (!id) {
-            for (auto& o : outputs) nodus_tensor_destroy(o.id);
-            set_error(error, "could not materialize Python row output " + d.outputs[i].name);
-            return false;
-        }
-        outputs.push_back(nodus::tensors::AbstractTensorHandle{id});
-    }
-    for (size_t i = 0; i < outputs.size(); ++i) {
-        if (!raw_stack_push_abstract_tensor(stack, outputs[i])) {
-            for (size_t k = 0; k < i; ++k) { nodus::tensors::AbstractTensorHandle undo{}; raw_stack_pop_abstract_tensor(stack, undo); }
-            for (auto& o : outputs) nodus_tensor_destroy(o.id);
-            set_error(error, "Python row outputs do not fit the row stack");
-            return false;
-        }
-    }
-    return true;
+    const auto call = [&](const row_payloads::Views& views, row_payloads::Payloads& values, std::string* why) {
+        return call_values(impl_->callable,d,views,values,why);
+    };
+    return row_payloads::on_stack(inputs, payload_ports(d.inputs), payload_ports(d.outputs), stack, call, error);
 }
 
 const Descriptor& Interpreter::descriptor() const noexcept { return impl_->descriptor; }

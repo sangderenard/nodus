@@ -1,7 +1,7 @@
 // The ground under the pond. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "pond_ground.h"
 #include "board_timing_card.h"
-#include "house_map.h"
+#include "occupant_places.h"
 #include "row_settings.h"
 
 #include "tool_api.h"
@@ -522,10 +522,10 @@ public:
             first_[c] = pin;
             pin += setup_.card_inputs[c] + setup_.card_outputs[c];
         }
-        // The hand and the face, after the cards: use ray in, unclaimed use out, hand item in, walker edits out,
-        // trigger in.
+        // The hand and the face, after the cards: use ray in, unclaimed use out, hands in, walker edits out, trigger in,
+        // actor use ray in, actor unclaimed use out, occupants in.
         hand_ = pin;
-        pins_ = pin + 5;
+        pins_ = pin + 8;
     }
     // The ground saves itself with its settings: the model as it stands, beside the survey it began as.
     bool serialize(OutputArchive& out) const override {
@@ -629,9 +629,12 @@ public:
         }
         if (pin == hand_) return in("use ray", sizeof(InventoryPickupRay));
         if (pin == hand_ + 1) return out("unclaimed use", sizeof(InventoryPickupRay));
-        if (pin == hand_ + 2) return in("hand item", sizeof(std::int64_t));
+        if (pin == hand_ + 2) return in("hands", sizeof(ActorHand));
         if (pin == hand_ + 3) return out("walker edits", sizeof(WalkEdit));
         if (pin == hand_ + 4) return in("trigger", sizeof(AdmittedFire));
+        if (pin == hand_ + 5) return in("actor use ray", sizeof(ActorUseRay));
+        if (pin == hand_ + 6) return out("actor unclaimed use", sizeof(ActorUseRay));
+        if (pin == hand_ + 7) return in("occupants", sizeof(std::uint64_t));
         return in("unused", 8);
     }
     ~PondGround() override = default;
@@ -656,21 +659,39 @@ public:
         }
         for (WalkerPlace place{}; ports.consume(ports.host, 5, &place, sizeof(place), &used);)
             if (used == sizeof(place)) walker_ = place;
-        // The hand: the item in it, then each use aimed while it was held. A use that is not the ground's goes on.
-        for (std::int64_t item{}; ports.consume(ports.host, hand_ + 2, &item, sizeof(item), &used);)
-            if (used == sizeof(item)) hand_item_ = item;
+        for (std::uint64_t state{}; ports.consume(ports.host, hand_ + 7, &state, sizeof(state), &used);) {
+            if (used != sizeof(state)) continue;
+            if (auto places = occupant_places(state)) {
+                people_.clear();
+                for (const auto& at : *places)
+                    people_.push_back({at[0], at[1] + WalkActor::eye_height, at[2], WalkActor::eye_height});
+            }
+            if (state) nodus_tensor_destroy(state);
+        }
+        // The hands: what is in each, then each use aimed while it was held. A use that is not the ground's goes on.
+        for (ActorHand hand{}; ports.consume(ports.host, hand_ + 2, &hand, sizeof(hand), &used);)
+            if (used == sizeof(hand)) hands_.hear(hand);
         if (!running_)
             for (InventoryPickupRay ray{}; ports.consume(ports.host, hand_, &ray, sizeof(ray), &used);) {
                 if (used != sizeof(ray)) continue;
-                if (use(ray)) changed_state = true;
+                if (use(ray, hands_.mine())) changed_state = true;
                 else if (!ports.connected || ports.connected(ports.host, hand_ + 1)) unclaimed_.push_back(ray);
             }
         if (!running_)
             for (AdmittedFire pull{}; ports.consume(ports.host, hand_ + 4, &pull, sizeof(pull), &used);)
-                if (used == sizeof(pull) && fill(pull.eye, pull.direction)) changed_state = true;
+                if (used == sizeof(pull) && fill(pull.eye, pull.direction, hands_.of(pull.actor))) changed_state = true;
+        if (!running_)
+            for (ActorUseRay event{}; ports.consume(ports.host, hand_ + 5, &event, sizeof(event), &used);) {
+                if (used != sizeof(event)) continue;
+                if (use(event.ray, hands_.of(event.actor))) changed_state = true;
+                else if (!ports.connected || ports.connected(ports.host, hand_ + 6)) actor_unclaimed_.push_back(event);
+            }
         while (!unclaimed_.empty() && ports.can_publish(ports.host, hand_ + 1, 1) &&
                ports.publish(ports.host, hand_ + 1, &unclaimed_.front(), sizeof(InventoryPickupRay)))
             unclaimed_.pop_front();
+        while (!actor_unclaimed_.empty() && ports.can_publish(ports.host, hand_ + 6, 1) &&
+               ports.publish(ports.host, hand_ + 6, &actor_unclaimed_.front(), sizeof(ActorUseRay)))
+            actor_unclaimed_.pop_front();
         for (std::uint64_t packet{}; ports.consume(ports.host, 6, &packet, sizeof(packet), &used);) {
             if (used != sizeof(packet) || !packet) continue;
             NodusTensorDesc d{};
@@ -832,22 +853,25 @@ private:
         face_cells_.insert(i);
     }
 
+    // Somebody stands in the cell: the walker of this house's window, or anyone the map shows.
     bool walker_in(std::size_t i) const {
         const auto c = model_.cell_center(i);
-        const double side = model_.geometry.spacing;
-        const double dx = walker_.x - c[0], dy = walker_.y - c[1], dz = walker_.z - c[2];
-        return std::abs(dx) < side * .5 + setup_.walker_radius && std::abs(dz) < side * .5 + setup_.walker_radius &&
-               dy > -side * .5 && dy < side * .5 + walker_.height;
+        const double half = model_.geometry.spacing * .5, reach = half + setup_.walker_radius;
+        const auto stands = [&](const WalkerPlace& who) {
+            const double dy = who.y - c[1];
+            return std::abs(who.x - c[0]) < reach && std::abs(who.z - c[2]) < reach && dy > -half && dy < half + who.height;
+        };
+        return stands(walker_) || std::ranges::any_of(people_, stands);
     }
 
     // ---- the hand ---------------------------------------------------------------------------------------------
     // A use aimed by the walker. Walk / Collide has already bounded the ray by its colliders and named the box that
     // stopped it, and the ground's boxes are its colliders: the box says which cell, turf or liner was aimed at.
     // True when the use was the ground's (whether or not anything could be done), false to pass it on.
-    bool use(const InventoryPickupRay& ray) {
+    bool use(const InventoryPickupRay& ray, std::int64_t held) {
         auto& t = model_;
         const auto& f = setup_.face;
-        const bool digs = f.dig_item >= 0 && hand_item_ == f.dig_item + 1;
+        const bool digs = f.dig_item >= 0 && held == f.dig_item + 1;
         if (!have_model_ || !digs || ray.blocked_pose <= 0 || !(ray.reach > 0. && ray.reach <= f.reach + .1))
             return false;
         const auto& grid = t.geometry;
@@ -892,10 +916,10 @@ private:
     // The trigger pulled with the digging item in the hand: soil from the spoil into the empty cell in front of the
     // aimed soil face. The pull carries no reach, so the ray is met with the shown soil itself: the nearest shown
     // cell's soil within the hand's reach. The cell filled is where the ray was just before that soil.
-    bool fill(const std::array<double,3>& eye, const std::array<double,3>& direction) {
+    bool fill(const std::array<double,3>& eye, const std::array<double,3>& direction, std::int64_t held) {
         auto& t = model_;
         const auto& f = setup_.face;
-        if (!have_model_ || f.dig_item < 0 || hand_item_ != f.dig_item + 1) return false;
+        if (!have_model_ || f.dig_item < 0 || held != f.dig_item + 1) return false;
         const double side = t.geometry.spacing;
         double nearest = f.reach;
         bool hit = false;
@@ -1512,10 +1536,7 @@ private:
             auto& donor = terrain.cells[from];
             auto& receiver = terrain.cells[to];
             if (receiver.height() >= 1. - 1e-6 || donor.mass <= 1e-6) co_return false;
-            const auto c = terrain.cell_center(to);
-            const double dx = walker_.x - c[0], dy = walker_.y - c[1], dz = walker_.z - c[2];
-            if (std::abs(dx) < side * .5 + setup_.walker_radius && std::abs(dz) < side * .5 + setup_.walker_radius &&
-                dy > -side * .5 && dy < side * .5 + walker_.height) co_return false;
+            if (walker_in(to)) co_return false;
             // The cap carries only this overhead face. Horizontal wet slumps and water exchange retain their ordinary
             // paths through the bay.
             const bool braced = vertical && terrain.supported(receiver.at);
@@ -2109,7 +2130,9 @@ private:
     bool visibility_{}, airlock_{}, caved_{}, hatch_failed_{}, save_{}, events_{};
     // The hand and the face.
     int hand_{kFixedPins};                            // the first of their four pins
-    std::int64_t hand_item_{};                        // the item in the hand, from 1; 0 none
+    ActorHands hands_;                                // what each player has in the hand
+    std::vector<WalkerPlace> people_;                 // everybody in the house, by the map
+    std::deque<ActorUseRay> actor_unclaimed_;
     std::deque<InventoryPickupRay> unclaimed_;
     std::deque<WalkEdit> edits_;                      // pose edits the walker's wire has not taken yet
     std::map<std::size_t,std::size_t> shown_;         // a shown cell -> its box of the pool

@@ -7,7 +7,9 @@
 #include "exec_row_registry.h"
 #include "tool_registry.h"
 #include "house/hdr_board.h"
+#include "house/house_power_core.h"
 #include "cpu_fabric_dispatch_tool.h"
+#include "plugin_versions.h"
 #include <functional>
 #include <regex>
 #include <set>
@@ -375,6 +377,98 @@ std::string rocker_board(const HouseBuild& h, const std::string& owner) {
     return {};
 }
 
+std::vector<RockerCircuit> rocker_circuits(const HouseBuild& h) {
+    std::vector<RockerCircuit> circuits;
+    const auto add = [&](const std::string& owner, const std::string& board, std::vector<std::string> tables) {
+        if (const auto closed = rear_rocker(h, owner)) circuits.push_back({owner, board, std::move(tables), *closed});
+    };
+    const auto boards = [&](const char* key, const std::function<std::vector<std::string>(const std::string&)>& tables) {
+        for (auto& line : h.lines_of(key)) {
+            std::string board;
+            if (line >> std::quoted(board) && board.rfind('/') != std::string::npos)
+                add(board.substr(0, board.rfind('/')), board, tables(board));
+        }
+    };
+    const auto itself = [](const std::string& board) { return std::vector{board}; };
+    if (h.has("map_video_matrix")) boards("map_video_lab_tv", [](const auto& b) { return std::vector{b + " screen input"}; });
+    // The Room edit card's own table runs only when it is asked something, so its rocker is on a table beside it.
+    boards("map_edit_clearance", [](const auto& b) { return std::vector{b + " mains", b}; });
+    boards("map_walk_ai", itself);
+    if (h.has("map_av_dish")) boards("map_antenna_driver", itself);   // without a dish the mast is the player's own radio
+    boards("map_photo_desk", [](const auto& b) { return std::vector{b, b + " album"}; });
+    boards("map_photo_rack", itself);
+    // Not the recorder (map_video_lab_vcr): its tap is in the player's own picture and waits for its capture board.
+    for (auto& line : h.lines_of("map_fabricator")) {
+        std::string owner;
+        if (line >> std::quoted(owner) && rocker_board(h, owner).empty())
+            add(owner, owner + "/output", {owner + "/output", owner + "/marks", owner + "/jobs"});
+    }
+    return circuits;
+}
+
+std::optional<RockerCircuit> rocker_circuit(const HouseBuild& h, const std::string& table) {
+    for (auto& c : rocker_circuits(h))
+        if (std::ranges::find(c.tables, table) != c.tables.end()) return c;
+    return {};
+}
+
+int HouseBuild::machine_power_board(NodusHeadlessGraph* canvas, int t, const std::string& name, const Bytes& otherwise,
+                                    const std::vector<std::pair<std::string, Bytes>>& bios) {
+    const auto circuit = rocker_circuit(*this, name);
+    if (!circuit) return power_board(canvas, t, otherwise, bios);
+    const bool first = std::ranges::none_of(circuit->tables, [&](const auto& other) {
+        NodusHeadlessGraph* where = nullptr;
+        return other != name && nodus_headless_find_place(top, ("@" + other).c_str(), &where) >= 0;
+    });
+    if (first) row(canvas, t, "power_switch", switch_settings(circuit->closed));
+    return power_board(canvas, t, on_mains(), bios);
+}
+
+std::string mains_source(HouseBuild& h, const std::string& board) {
+    const auto port = studio::machines::HousePowerDelivery::port_for(board);
+    const std::function<std::string(NodusHeadlessGraph*)> look = [&](NodusHeadlessGraph* graph) -> std::string {
+        for (int t = 0; t < nodus_headless_get_module_count(graph); ++t)
+            for (int r = 0; r < nodus_headless_get_module_row_count(graph, t); ++r)
+                if (auto* nested = nodus_headless_row_canvas(graph, t, r)) {
+                    for (int k = 0; k < nodus_headless_canvas_port_count(nested); ++k) {
+                        char name[512]{};
+                        int direction{}, contact{}, up{};
+                        if (nodus_headless_canvas_port_at(nested, k, name, sizeof(name), &direction, &contact, &up) &&
+                            direction == GP_CANVAS_PORT_OUT && port == name) return h.identity(graph, t);
+                    }
+                    if (auto source = look(nested); !source.empty()) return source;
+                }
+        return {};
+    };
+    return look(h.top);
+}
+
+void wire_rocker_circuits(HouseBuild& h) {
+    const std::string volts = "bytes " + std::to_string(sizeof(double)) + " slots 2 keep 2 empty skip";
+    for (const auto& c : rocker_circuits(h)) {
+        std::vector<std::string> standing;
+        for (const auto& table : c.tables) {
+            NodusHeadlessGraph* where = nullptr;
+            if (nodus_headless_find_place(h.top, ("@" + table).c_str(), &where) >= 0) standing.push_back(table);
+        }
+        if (standing.empty()) continue;   // a machine that has nothing of its own running
+        const auto source = mains_source(h, c.board);
+        if (source.empty()) throw std::runtime_error(c.owner + ": no placed mains supply for its rear rocker");
+        const auto& first = standing.front();
+        h.cable("@" + source + ".*:" + studio::machines::HousePowerDelivery::port_for(c.board) + " > @" + first + ".power_switch:line", volts);
+        if (standing.size() > 1) h.split(first, "power_switch", {"load"}, sizeof(double), false, true);
+        for (const auto& table : standing) h.cable("@" + first + ".power_switch:load > @" + table + ".power_latch:supply", volts);
+        if (const auto paddle = h.paddles.find(c.owner); paddle != h.paddles.end())
+            h.cable(paddle->second + " > @" + first + ".power_switch:paddle", "bytes " + std::to_string(sizeof(std::int32_t)) + " slots 8 empty skip");
+    }
+}
+
+void carry_paddles(HouseBuild& h, Carry& c, bool restore) {
+    const std::string key = "paddle ";
+    if (!restore) for (const auto& [owner, port] : h.paddles) c.put(key + owner, port);
+    else for (const auto& [name, port] : c.values) if (name.starts_with(key)) h.paddles[name.substr(key.size())] = port;
+}
+
 int HouseBuild::flow(NodusHeadlessGraph* canvas, int t, const std::string& kind, const std::string& condition,
                      std::uint32_t expect) {
     return row(canvas, t, kind, flow_state(condition, expect));
@@ -559,7 +653,8 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("The still save row was not registered: " + report);
         }
         // The stages, each with the source file that is its code. After each one the canvas and the carry are saved as
-        // a checkpoint keyed by the scene and the code of every stage so far; a build resumes after the last checkpoint
+        // a checkpoint keyed by the scene, the code of every stage so far and the sources of the rows that code names (a
+        // saved canvas holds the rows as they were built then); a build resumes after the last checkpoint
         // whose key still holds, so a refusal costs only its own stage and those after it.
         namespace fs = std::filesystem;
         struct Stage { const char* name; void (*run)(HouseBuild&); const char* source; };
@@ -577,6 +672,14 @@ int main(int argc, char** argv) {
             return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
         };
         const fs::path sources = fs::path(NODUS_REPO_ROOT) / "tools" / "house_build";
+        const auto rows_named = [&](const std::string& code, const std::function<void(const fs::path&)>& take) {
+            static const fs::path rows = fs::path(NODUS_REPO_ROOT) / "module_library" / "source" / "tools";
+            static const std::regex word("\"([A-Za-z0-9_]+)\"");
+            std::set<std::string> found;
+            for (std::sregex_iterator m(code.begin(), code.end(), word), end; m != end; ++m)
+                if (const auto row = rows / ((*m)[1].str() + ".cpp"); fs::is_regular_file(row)) found.insert(row.string());
+            for (const auto& row : found) take(row);
+        };
         std::vector<std::string> keys(count);
         {
             std::uint64_t key = 1469598103934665603ull;   // FNV-1a over the scene and the shared code, then each stage's
@@ -584,13 +687,19 @@ int main(int argc, char** argv) {
                 for (const char c : text) { key ^= static_cast<unsigned char>(c); key *= 1099511628211ull; }
                 key ^= 0xff; key *= 1099511628211ull;
             };
+            std::set<std::string> mixed;
+            const auto mix_code = [&](const std::string& code) {
+                mix(code);
+                rows_named(code, [&](const fs::path& row) {
+                    for (const auto& file : nodus::plugin_versions::sources_of(row, NODUS_REPO_ROOT, mixed)) mix(read_all(file));
+                });
+            };
             mix(read_all(argv[1]));
             if(network_head)mix("network-head");
             mix(read_all(h.packaged("blueprint-geometry-rooms.txt")));
-            mix(read_all(sources / "house_build.h"));
-            mix(read_all(sources / "house_build.cpp"));
+            for (const char* shared : {"house_build.h", "house_build.cpp", "item_pictures.h", "policy_port.h"}) mix_code(read_all(sources / shared));
             for (std::size_t k = 0; k < count; ++k) {
-                mix(read_all(sources / stages[k].source));
+                mix_code(read_all(sources / stages[k].source));
                 char hex[24];
                 std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(key));
                 keys[k] = hex;
@@ -599,14 +708,9 @@ int main(int argc, char** argv) {
         h.read_places();
         // The rows the stages name (each by a string that is a row's file) are built first, all beside each other.
         {
-            const fs::path rows = fs::path(NODUS_REPO_ROOT) / "module_library" / "source" / "tools";
-            static const std::regex word("\"([A-Za-z0-9_]+)\"");
             std::set<std::string> found;
-            for (const auto& file : fs::directory_iterator(sources)) {
-                const auto text = read_all(file.path());
-                for (std::sregex_iterator m(text.begin(), text.end(), word), end; m != end; ++m)
-                    if (const auto row = rows / ((*m)[1].str() + ".cpp"); fs::is_regular_file(row)) found.insert(row.string());
-            }
+            for (const auto& file : fs::directory_iterator(sources))
+                rows_named(read_all(file.path()), [&](const fs::path& row) { found.insert(row.string()); });
             std::vector<const char*> names;
             for (const auto& f : found) names.push_back(f.c_str());
             std::printf("house build: %d of %zu rows built\n", nodus_headless_prepare_plugin_sources(names.data(), int32_t(names.size()), NODUS_REPO_ROOT), names.size());
@@ -621,6 +725,7 @@ int main(int argc, char** argv) {
             carry_power(h, c, restore);
             carry_outdoors(h, c, restore);
             carry_walk(h, c, restore);
+            carry_paddles(h, c, restore);
         };
         // The saved house carries the key of everything it was laid from (<house>.key): the same key, nothing to lay.
         const fs::path house_key = fs::path(std::string(argv[4]) + ".key");

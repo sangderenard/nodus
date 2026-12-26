@@ -11,7 +11,16 @@
 //   nodus_row_build <source.cpp> --sources           the files the row is made from, the main one first
 //   nodus_row_build <source.cpp> --adopt=<library>   begin the history of a row built before rows were recorded: its source
 //                                                    as found, which may be newer than that library
+//
+// A Python row is compiled ahead of the lay from its descriptor (python_row.cpp); the lay takes what is kept, or the Python:
+//
+//   nodus_row_build <row>.pyabi [--turing=<folder>] [--python=<file>] [--limit=<seconds a try>] [--again] [--bytes=<port>:<n>]
+//                                                    compiled whole, or with call-outs to Python, or left Python; prints what
+//                                                    each try came to, "row <id>" and "result native|call-outs|stays Python".
+//                                                    Its own modules are found beside its source and on PYTHONPATH.
+//                                                    A bytes port is given all lengths, or the one --bytes says it takes
 #include "nodus_headless_abi.h"
+#include "python_row.h"
 #include "fuse_source.h"
 #include "plugin_versions.h"
 #include "tool_registry.h"
@@ -67,7 +76,8 @@ std::vector<std::string> rows_at_fault(const std::string& said, const std::strin
 int main(int argc, char** argv) {
     namespace fs = std::filesystem;
     namespace versions = nodus::plugin_versions;
-    std::string source, note, adopt, root = NODUS_REPO_ROOT;
+    std::string source, note, adopt, compare, root = NODUS_REPO_ROOT, turing = NODUS_TURING_ROOT, python = NODUS_PYTHON;
+    PythonRowBuild from_python;
     bool list = false, fits = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -77,14 +87,27 @@ int main(int argc, char** argv) {
         else if (a == "--sources") list = true;
         else if (a == "--fits") fits = true;
         else if (a == "--quiet") run_quietly();
+        else if (a.rfind("--turing=", 0) == 0) turing = a.substr(9);
+        else if (a.rfind("--python=", 0) == 0) python = a.substr(9);
+        else if (a.rfind("--limit=", 0) == 0) from_python.limit = std::atoi(a.c_str() + 8);
+        else if (a.rfind("--compare=", 0) == 0) compare = a.substr(10);     // python_row.cpp's own second process
+        else if (a == "--again") from_python.again = true;
+        else if (const auto of = a.rfind(':'); a.rfind("--bytes=", 0) == 0 && of != std::string::npos) from_python.sizes[a.substr(8, of - 8)] = std::strtoull(a.c_str() + of + 1, nullptr, 10);
         else source = a;
     }
     std::error_code e;
     if (source.empty() || !fs::is_regular_file(source, e)) {
-        std::fprintf(stderr, "nodus_row_build <source.cpp> [--note=<text>] [--sources] [--adopt=<library>]\n");
+        std::fprintf(stderr, "nodus_row_build <source.cpp> [--note=<text>] [--sources] [--adopt=<library>]\nnodus_row_build <row>.pyabi [--turing=<folder>] [--limit=<seconds>] [--again]\n");
         return 2;
     }
     const fs::path main = fs::absolute(source).lexically_normal(), repo = fs::absolute(root).lexically_normal();
+    if (main.extension() == ".pyabi" || main.extension() == ".pyrow") {
+        if (!compare.empty()) return compare_python_row(main, fs::absolute(compare), repo, from_python.sizes);
+        from_python.descriptor = main; from_python.repo = repo; from_python.python = python;
+        from_python.turing = fs::absolute(turing).lexically_normal();
+        from_python.program = fs::absolute(argv[0]);
+        return build_python_row(from_python);
+    }
     if (list) {
         for (const auto& f : versions::sources_of(main, repo)) std::printf("%s\n", f.generic_string().c_str());
         return 0;

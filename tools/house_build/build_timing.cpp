@@ -17,7 +17,8 @@
 // A socketed board is a table whose chip is fitted in play, so it is laid with its class and its gate rows and no chip:
 //   bare socket   [field_values] | [timing card rows] | [field_mail report] | [work_gate] | [board_controls]
 //   cabled socket Input x inputs | [field_values] | law_feed_write | law_feed_read | Output x outputs | tensor_returns
-//                 (the chip row is fitted between the two feed rows, in play)
+//                 (the chip row is between the two feed rows: laid there when the package has the chip's compiled product
+//                 beside the socket's table, else fitted in play)
 // A table of the board's identity already laid by another subsystem is left as it is.
 //
 // The House Clock is not laid here, and no wire to it: the clock pin of every card is left unwired (room_timing_in
@@ -29,6 +30,7 @@
 
 #include "machine_table.h"
 #include "law_feed_tools.h"
+#include "turing_product_adopter.h"
 #include "house/board_timing_card.h"
 #include "house/field_mail.h"
 #include "house/field_values.h"
@@ -40,6 +42,7 @@
 #include <optional>
 #include <cstdio>
 #include <iomanip>
+#include <iostream>
 #include <set>
 
 namespace house_build {
@@ -331,10 +334,33 @@ int tool_id_row(HouseBuild& h, const std::string& name, std::string& id) {
     return 0;
 }
 
-// A cabled socket: an Input row per input socket, the feed write, [the chip, fitted in play], the feed read, an Output
-// row per output. It waits until every input holds a packet.
+// The chip a package fits in a socket: the compiled product beside the socket's table, adopted. Its row's id, "" when the
+// package has none and the socket is laid empty.
+std::string fitted_chip(HouseBuild& h, const std::string& identity, const std::string& table) {
+    const auto folder = h.packaged(table).parent_path() / "product";
+    const auto receipt = folder / "nodus-row-tool-product.receipt";
+    if (!std::filesystem::is_regular_file(receipt)) return {};
+    char tool[1024]{}, source[4096]{};
+    GP_TuringProductAdoptionReport adoption{};
+    if (!gp_turing_product_loaded_tool(receipt.string().c_str(), tool, sizeof(tool)) &&
+        !gp_turing_product_adopt_and_load(receipt.string().c_str(), NODUS_REPO_ROOT, h.built(folder).string().c_str(), &adoption,
+                                          tool, sizeof(tool), source, sizeof(source)))
+        throw std::runtime_error(identity + ": cannot adopt the chip in its socket");
+    return tool;
+}
+
+// A cabled socket: an Input row per input socket, the feed write, [the chip `chip`], the feed read, an Output row per
+// output. It waits until every input holds a packet.
 void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& identity, const MachineTable& design,
-                       const studio::machines::FieldValuesSettings& values, int trash_table) {
+                       const studio::machines::FieldValuesSettings& values, int trash_table, const std::string& chip) {
+    const auto circuit = rocker_circuit(h, identity);   // on its machine's rear rocker, else always on
+    if (circuit) {
+        const auto name = identity + " mains";
+        const int mains = h.table(canvas, name);
+        h.table_class(canvas, mains, std::string("nodus.table-class.v1\nclass BoardMains\n") + kPowerBoardFields);
+        h.machine_power_board(canvas, mains, name, on_mains(), {});
+        if (!nodus_headless_set_module_empty_input(canvas, mains, 1)) throw std::runtime_error(identity + ": cannot clock its mains");
+    }
     const int t = h.table(canvas, identity);
     h.table_class(canvas, t, with_fields(design.class_text, kPowerBoardFields));
     std::string write_id, read_id, values_id, latch_id, break_id, if_id, end_id, returns_id;
@@ -359,6 +385,7 @@ void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::str
     rows.push_back({1, 0, 0, 1, end_id.c_str()});
     const int write_row = int(rows.size());
     rows.push_back({1, 0, 0, 1, write_id.c_str()});
+    if (!chip.empty()) rows.push_back({1, 0, 0, 1, chip.c_str()});
     const int read_row = int(rows.size());
     rows.push_back({1, 0, 0, 1, read_id.c_str()});
     for (std::size_t k = 0; k < design.outputs.size(); ++k) rows.push_back({2, 0, 1, 0, nullptr});
@@ -378,7 +405,9 @@ void lay_cabled_socket(HouseBuild& h, NodusHeadlessGraph* canvas, const std::str
         !nodus_headless_set_row_state(canvas, t, write_row, w.bytes.data(), w.bytes.size()) ||
         !nodus_headless_set_row_state(canvas, t, read_row, r.bytes.data(), r.bytes.size()))
         throw std::runtime_error(identity + ": the cabled socket's feed rows refused their settings");
-    const Bytes power[] = {latch_settings(3, 1.0, 0.0, 1), flow_state("powered", 0), flow_state("boot", 1), flow_state({}, 1)};
+    // The latch sees its supply only when the board is asked, so one good reading is enough. A question asked in the dark
+    // is lost, as it is by any board that is off.
+    const Bytes power[] = {circuit ? latch_settings(0, 85., 60., 1) : latch_settings(3, 1.0, 0.0, 1), flow_state("powered", 0), flow_state("boot", 1), flow_state({}, 1)};
     for (int k = 0; k < 3; ++k)
         if (!nodus_headless_set_row_state(canvas, t, latch_row + k, power[k].data(), power[k].size()))
             throw std::runtime_error(identity + ": the power board refused its settings");
@@ -449,7 +478,10 @@ void lay_socketed_boards(HouseBuild& h) {
                 h.power_board(canvas, trash, latch_settings(3, 1.0, 0.0, 1), {});
                 it = packet_trash.emplace(canvas, trash).first;
             }
-            lay_cabled_socket(h, canvas, identity, design, values, it->second);
+            const auto chip = fitted_chip(h, identity, product);
+            if (edit && chip.empty())
+                std::cerr << "house build: " << identity << " has no chip in its socket: the Room editor moves no wall\n";
+            lay_cabled_socket(h, canvas, identity, design, values, it->second, chip);
             continue;
         }
 

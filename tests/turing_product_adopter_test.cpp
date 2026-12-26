@@ -87,6 +87,21 @@ extern "C" __declspec(dllexport) void row_entry(void** buffers, int64_t* extents
         output[i] = workspace[i] + 2.0;
     }
 }
+// A row with bytes ports, an int64 for each byte: `front`, the first of them; `twice`, each and 1, in memory of its own.
+static int64_t live = 0;
+extern "C" __declspec(dllexport) void bytes_entry(void** buffers, int32_t* extents) {
+    const auto* data = static_cast<int64_t*>(buffers[1]);
+    const int64_t count = *static_cast<int64_t*>(buffers[0]), size = extents[0];
+    auto* own = new int64_t[size + 1];
+    ++live;
+    for (int64_t i = 0; i < size; ++i) { own[i] = data[i] + 1; if (i < count) static_cast<int64_t*>(buffers[2])[i] = data[i]; }
+    *static_cast<int64_t*>(buffers[3]) = count < size ? count : size;
+    *static_cast<int64_t**>(buffers[4]) = own;
+    *static_cast<int64_t*>(buffers[5]) = size;
+    *static_cast<int64_t*>(buffers[6]) = size + 1;
+    *static_cast<int64_t*>(buffers[7]) = live;
+}
+extern "C" __declspec(dllexport) void bytes_release(void** buffers) { delete[] *static_cast<int64_t**>(buffers[4]); --live; }
 )CPP")) return 1;
 
     const fs::path backend_project = test_root / "backend_project";
@@ -213,6 +228,90 @@ extern "C" __declspec(dllexport) void row_entry(void** buffers, int64_t* extents
     if (!gp_plugin_unload(next_id) || !gp_plugin_unload(loaded_id)) {
         std::cerr << "loaded row tools could not be unloaded\n";
         return 1;
+    }
+
+    // A row with bytes ports (compiled_payloads.h): on the stack, on a table's object, and refused by both rather than cut.
+    if (!write_text(product / "backend" / "bytes_fixture.nodus_buffer_abi.txt",
+                    "NODUS BUFFER ABI V2\nBACKEND \"llvm\"\nEXTENT_DTYPE \"i32\"\nTOOL \"imported.bytes_fixture.llvm\" \"Bytes Fixture\"\nENTRY \"bytes_entry\"\n"
+                    "VALUE INPUT \"%d\" \"i64\" 1 ?\nVALUE INPUT \"%n\" \"i64\" 0\nVALUE INPUT \"%x\" \"f64\" 0\n"
+                    "VALUE WORKSPACE \"%l\" \"i64\" 1 1\nVALUE WORKSPACE \"%ol\" \"i64\" 0\nVALUE WORKSPACE \"%oc\" \"i64\" 1 1\n"
+                    "VALUE OUTPUT \"%f\" \"i64\" 1 ?\nVALUE OUTPUT \"%o\" \"i64\" 1 ?\nVALUE OUTPUT \"%live\" \"i64\" 0\nVALUE OUTPUT \"%d.3\" \"i64\" 1 ?\n"
+                    "COLUMN \"%d\" \"data\"\nCOLUMN \"%n\" \"count\"\nCOLUMN \"%x\" \"spare\"\nCOLUMN \"%f\" \"front\"\nCOLUMN \"%o\" \"twice\"\nCOLUMN \"%live\" \"live\"\nCOLUMN \"%d.3\" \"data\"\n"
+                    "UNUSED \"%x\"\nPORT \"%d\" \"bytes\"\nPORT \"%f\" \"bytes\"\nLENGTH \"%f\" FROM \"%l\"\nPORT \"%o\" \"bytes\"\nOWNED \"%o\" LENGTH \"%ol\" CAPACITY \"%oc\"\n"
+                    "PORT \"%live\" \"u8\"\nPASS \"%d.3\" FROM \"%d\"\nPORT \"%d.3\" \"bytes\"\nRELEASE \"bytes_release\"\n"
+                    "BUFFER \"%n\"\nBUFFER \"%d\"\nBUFFER \"%f\"\nBUFFER \"%l\"\nBUFFER \"%o\"\nBUFFER \"%ol\"\nBUFFER \"%oc\"\nBUFFER \"%live\"\n"
+                    "EXTENT \"%d\" 0\nSHAPE \"%f\" 0 FROM \"%d\" 0\n") ||
+        !write_text(product / "nodus-row-tool-product.json",
+                    "{\n  \"schema\": \"nodus-turing-row-tool-product-v1\",\n  \"backend\": \"llvm\",\n  \"loadable\": true\n}\n") ||
+        !write_text(product / "bytes.receipt",
+                    "NODUS ROW TOOL PRODUCT V1\nBACKEND \"llvm\"\nMANIFEST \"nodus-row-tool-product.json\"\n"
+                    "ABI \"backend/bytes_fixture.nodus_buffer_abi.txt\"\nBINARY \"backend/fake_product_backend.dll\"\n") ||
+        !gp_turing_product_adopt_and_load((product / "bytes.receipt").string().c_str(), repo.string().c_str(), module_library.string().c_str(),
+                                          &report, loaded_id, sizeof(loaded_id), staged_source, sizeof(staged_source))) {
+        std::cerr << "a row with bytes ports was not adopted and loaded\n";
+        return 1;
+    }
+    {
+        auto row = tool_registry_global().create(loaded_id);
+        row->initialize(ToolInitContext{});
+        // "" for a refusal, or what is on the stack after the turn, the last output first; a number's byte in brackets
+        const auto turn = [&](const std::string& data, int64_t count) -> std::string {
+            RawStackFrame frame{};
+            raw_stack_init_frame(frame, 2048);
+            const uint64_t shape[1] = {data.size()};
+            const double spare = 0.;
+            const uint64_t made[3] = {nodus_tensor_create(NODUS_DTYPE_U8, 1, shape), nodus_tensor_create(NODUS_DTYPE_I64, 0, nullptr), nodus_tensor_create(NODUS_DTYPE_F64, 0, nullptr)};
+            nodus_tensor_write(made[0], 0, data.data(), data.size());
+            nodus_tensor_write(made[1], 0, &count, 8);
+            nodus_tensor_write(made[2], 0, &spare, 8);
+            for (const uint64_t id : made) raw_stack_push_abstract_tensor(frame, nodus::tensors::AbstractTensorHandle{id});
+            ToolStackContext c{};
+            c.stack.raw = &frame;
+            row->execute_stack(c);
+            std::string said = c.succeeded ? "" : "refused ";
+            for (nodus::tensors::AbstractTensorHandle h{}; raw_stack_pop_abstract_tensor(frame, h);) {
+                NodusTensorDesc desc{};
+                nodus_tensor_describe(h.id, &desc);
+                std::string bytes(static_cast<size_t>(desc.total_bytes), '\0');
+                nodus_tensor_read(h.id, 0, bytes.data(), bytes.size());
+                if (c.succeeded) said += desc.rank ? bytes + "|" : "[" + std::to_string(static_cast<int>(bytes[0])) + "]|";
+                else said += h.id == made[0] || h.id == made[1] || h.id == made[2] ? "+" : "?";
+                if (c.succeeded) nodus_tensor_destroy(h.id);
+            }
+            for (const uint64_t id : made) nodus_tensor_destroy(id);
+            raw_stack_free_mask(frame);
+            return said;
+        };
+        struct Table {
+            std::string data, front, twice; int64_t count = 0; double spare = 0.; uint8_t live = 0;
+            static void* field(void* host, const char* name, uint64_t* n, const char** storage) {
+                auto& t = *static_cast<Table*>(host);
+                const std::string f = name;
+                std::string* bytes = f == "data" ? &t.data : f == "front" ? &t.front : f == "twice" ? &t.twice : nullptr;
+                *n = bytes ? bytes->size() : 1;
+                *storage = f == "count" ? "int64" : f == "spare" ? "float64" : "uint8";
+                return bytes ? static_cast<void*>(bytes->data()) : f == "count" ? static_cast<void*>(&t.count) : f == "spare" ? static_cast<void*>(&t.spare) : f == "live" ? &t.live : nullptr;
+            }
+        } fields{"abcd", "..", "....", 2};
+        ToolTableObject object{};
+        object.host = &fields;
+        object.field = &Table::field;
+        const auto on_table = [&] { ToolStackContext c{}; c.object = &object; row->execute_stack(c); return c.succeeded; };
+        const std::string whole = turn("abcd", 2), nothing = turn("abcd", 0), high = turn(std::string("a\xff"), 1), after = turn("z", 9);
+        const bool ran = on_table();
+        const std::string made = fields.data + " " + fields.front + " " + fields.twice + " " + std::to_string(fields.live);
+        fields.count = 3;                                    // three do not fill a field of two, so nothing is written
+        fields.twice = "keep";
+        const bool cut = on_table();
+        // one live allocation in every turn: the one before, refused or not, was given back
+        if (whole != "abcd|[1]|bcde|ab|" || nothing != "abcd|[1]|bcde|" || high != "refused +++" || after != "z|[1]|{|z|" || !ran || made != "abcd ab bcde 1" ||
+            cut || fields.twice != "keep") {
+            std::cerr << "a row with bytes ports gave '" << whole << "' '" << nothing << "' '" << high << "' '" << after << "' and on a table '" << made << "'\n";
+            return 1;
+        }
+        row->shutdown();
+        row.reset();
+        if (!gp_plugin_unload(loaded_id)) return 1;
     }
 
     // A receipt may not name a missing or escaping artifact, and refusal must

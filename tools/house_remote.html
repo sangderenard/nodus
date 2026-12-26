@@ -43,13 +43,24 @@
   #work-view figure button { position:absolute; transform:translate(-50%,-50%); min-width:18px; min-height:18px; padding:0; background:transparent; border:1px solid transparent; border-radius:3px }
   #work-view figure button:hover, #work-view figure button:focus-visible { background:#e6ba7333; border-color:#e6ba73 }
   #work-view figure button:hover::after, #work-view figure button:focus-visible::after { content:attr(aria-label); position:absolute; left:50%; bottom:calc(100% + 4px); transform:translateX(-50%); white-space:nowrap; background:#10161b; padding:2px 8px; border-radius:3px; font-size:14px }
+  #live-bar { display:grid; grid-template-columns:repeat(10,minmax(0,1fr)); gap:4px; margin:4px 0; max-width:1036px }
+  #live-bar[hidden], #carried-view[hidden] { display:none }
+  #live-bar button, #carried-items button { position:relative; padding:2px; width:100%; aspect-ratio:4/3; background:#10161b; border:2px solid #2b3a40; border-radius:4px }
+  #live-bar button[aria-pressed="true"], #carried-items button[aria-pressed="true"] { border-color:#e6ba73 }
+  #live-bar img, #carried-items img { display:block; width:100%; height:100%; object-fit:contain }
+  #live-bar b, #carried-items b { position:absolute; left:5px; top:2px; color:#92b9b4; font-size:14px }
+  #carried-view { position:fixed; inset:0; z-index:40; overflow-y:auto; background:#0b1013f2; padding:0 8px 24px }
+  #carried-view header { position:sticky; top:0; z-index:2; background:#0b1013; padding:8px 4px; align-items:center }
+  #carried-items { display:grid; grid-template-columns:repeat(auto-fill,minmax(110px,1fr)); gap:10px; max-width:1100px; margin:auto }
+  #carried-items button { display:block; margin-bottom:3px }
+  #carried-items div { color:#b5c7c8; font-size:14px }
   #work-view figcaption { max-width:1100px; margin:auto; padding:4px 0; color:#92b9b4 }
   [hidden] { display:none!important }
 </style>
 </head>
 <body data-public-game="false">
 <header><h1>Marble Studio</h1><span id="room">Connecting</span></header>
-<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-camera" hidden aria-pressed="false">Camera (V)</button><span id="browser-live-lens" hidden><label>Lens <select data-dial="0"></select></label> <label>Aperture <select data-dial="2"></select></label> <label>Focus <select data-dial="1"></select></label></span><button id="browser-live-return" hidden>Return to recorded</button><button id="browser-live-work" hidden>Work view (R)</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact. V looks through the camera and V leaves it; there the wheel changes the lens, [ and ] the focus, comma and period the aperture.</p></div>
+<div id="browser-live-controls" hidden><button id="browser-live-toggle">Play live (browser shader)</button><label>Shader <select id="browser-live-shader"><option value="">The house’s</option><option value="studio">Studio Phong</option><option value="base">Base (fast)</option><option value="cartoon">Cartoon</option></select></label><button id="browser-live-camera" hidden aria-pressed="false">Camera (V)</button><span id="browser-live-lens" hidden><label>Lens <select data-dial="0"></select></label> <label>Aperture <select data-dial="2"></select></label> <label>Focus <select data-dial="1"></select></label></span><button id="browser-live-return" hidden>Return to recorded</button><button id="browser-live-work" hidden>Work view (R)</button><button id="browser-live-carried" hidden>Carried (I)</button><span id="browser-live-status" role="status"></span><p id="browser-live-hint" hidden>WASD to move, click the live image to look, E to interact. 1 to 9 and 0 choose what is in the hand, and a click then pulls its trigger: the shovel digs with E and fills with a click. I shows everything you carry. V looks through the camera and V leaves it; there the wheel changes the lens, [ and ] the focus, comma and period the aperture.</p></div>
 <canvas width="1280" height="720" id="view" aria-label="Recorded game transition"></canvas>
 <video id="transition" playsinline muted hidden aria-label="Recorded game transition"></video>
 <div id="panorama-stage"><canvas id="panorama-view" hidden aria-label="Look around the recorded location"></canvas><div id="portal-actions" aria-label="Travel portals" hidden></div></div>
@@ -58,12 +69,14 @@
 <label id="interaction-controls" hidden>Click action <select id="interaction-mode"><option value="approach">Approach</option><option value="back">Other side</option><option value="use">Use</option><option value="fire">Fire</option></select></label>
 <button id="traversal-pause" hidden>Pause traversal</button>
 <canvas id="browser-live-view" width="640" height="360" hidden aria-label="Live browser shader view"></canvas>
+<div id="live-bar" role="group" aria-label="Your belt" hidden></div>
 <div id="live-touch-panel" hidden aria-label="Live touch controls">
   <p>Drag the image to look.</p>
   <button data-live-key="w">Forward</button><button data-live-key="s">Back</button><button data-live-key="a">Left</button><button data-live-key="d">Right</button>
   <button data-live-key=" ">Jump</button><button data-live-key="c">Crouch</button><button data-live-action="16">Use</button><button data-live-action="32">Fire</button>
 </div>
 <div id="work-view" role="dialog" aria-label="Work view" hidden><header><strong id="work-title"></strong><span id="work-status" role="status"></span><button id="work-close">Close (R)</button></header><div id="work-photos"></div></div>
+<div id="carried-view" role="dialog" aria-label="What you carry" hidden><header><strong>What you carry</strong><span id="carried-status" role="status"></span><button id="carried-close">Close (I)</button></header><div id="carried-items"></div></div>
 <div id="house-down" role="alert" hidden style="position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:50;padding:8px 18px;border-radius:6px;background:#a3182a;color:#fff;font-weight:600;box-shadow:0 2px 12px #000a"></div>
 <div id="status" role="status">Waiting for the house</div>
 <div id="exits" aria-label="Available destinations"></div>
@@ -128,7 +141,7 @@
   let busy = false, page = null;
   const sharedMap=document.querySelector("#shared-map"), mapView=document.querySelector("#map-view");
   const browserPreview=document.querySelector("#browser-preview"), browserPreviewButton=document.querySelector("#browser-preview-toggle");
-  let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0;
+  let browserPreviewMounted=false,previewStop=null,liveMode=false, liveSession=null, liveStop=null, liveSending=false, liveTimer=null, liveMouse=[0,0], liveActions=0, liveSlot=0;
   let liveStateTimer=null, liveRenderer=null, livePose=null, liveFov=62, livePanel=null;
   let liveLenses=null, liveFinder=false, liveDials=[0,0,0,0];
   // One socket carries the live player: controls up, the admitted camera and geometry deltas pushed down.
@@ -138,13 +151,14 @@
     if(typeof event.data==="string") {
       const message=JSON.parse(event.data);
       if(message.panel){livePanel=message.panel;liveRenderer?.setPanel(livePanel);}
+      if(message.belongings)showBelongings(message.belongings);
       return;
     }
     const view=new DataView(event.data),magic=view.getUint32(0,true);
     if(magic===0x314d4143) {
       if(!liveSession)return;
       livePose={actor_slot:view.getUint32(4,true),eye:[8,16,24].map(at=>view.getFloat64(at,true)),direction:[32,40,48].map(at=>view.getFloat64(at,true))};
-      liveRenderer?.setView({...livePose,fov:liveFov});
+      showLive();
     } else if(magic===0x31444753) {
       // A resubscription from zero starts at the next keyframe.
       if(liveGeometryAfter===0n&&!livePackets.length&&view.getUint32(8,true)!==1)return;
@@ -199,27 +213,78 @@
   const liveTouch=document.querySelector("#live-touch-panel"),touchPointers=new Map();
   const liveHint=document.querySelector("#browser-live-hint");
   let lookPointer=null;
-  const clearLiveInput=()=>{liveKeys.clear();liveMouse=[0,0];liveActions=0;touchPointers.clear();lookPointer=null;};
+  const clearLiveInput=()=>{liveKeys.clear();liveMouse=[0,0];liveActions=0;liveSlot=0;touchPointers.clear();lookPointer=null;};
   async function liveControl() {
     if(!liveSession||liveSending)return;
     const axis=(positive,negative)=>Number(positive.some(key=>liveKeys.has(key)))-Number(negative.some(key=>liveKeys.has(key)));
-    const flags=(liveKeys.has("shift")?1:0)|(liveKeys.has(" ")?2:0)|(liveKeys.has("c")?4:0)|liveActions;
+    const flags=(liveKeys.has("shift")?1:0)|(liveKeys.has(" ")?2:0)|(liveKeys.has("c")?4:0)|liveActions|liveSlot<<7;
     const forward=axis(["w","arrowup"],["s","arrowdown"]),side=axis(["d","arrowright"],["a","arrowleft"]);
     const magnitude=Math.max(1,Math.hypot(forward,side));
     const control=[forward/magnitude,side/magnitude,...liveMouse,0,0,flags,1];
     if(liveSocket&&livePlayer) {
       // A backed-up socket keeps accumulating here instead of queueing stale frames.
       if(liveSocket.readyState!==WebSocket.OPEN||liveSocket.bufferedAmount>256)return;
-      liveMouse=[0,0];liveActions=0;liveSocket.send(new Float64Array(control));return;
+      liveMouse=[0,0];liveActions=0;liveSlot=0;liveSocket.send(new Float64Array(control));return;
     }
-    liveSending=true;liveMouse=[0,0];liveActions=0;
+    liveSending=true;liveMouse=[0,0];liveActions=0;liveSlot=0;
     try{await request("/api/live/control",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({identity:avatarIdentity,credential:avatarCredential,session:liveSession,control}),background:true});}
-    catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;}
+    catch(error){liveStatus.textContent=error.message;liveMouse[0]+=control[2];liveMouse[1]+=control[3];liveActions|=flags&48;liveSlot||=flags>>7;}
     finally{liveSending=false;}
   }
-  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode||event.target.matches?.("input,select"))return;const key=event.key.toLowerCase();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat)liveActions|=16;if(!event.repeat)sendLiveSoon();}});
+  document.addEventListener("keydown",event=>{if(!liveSession||!liveMode||event.target.matches?.("input"))return;const key=event.key.toLowerCase(),menu=event.target.matches?.("select");if(menu&&!["w","a","s","d","e"].includes(key))return;if(menu)event.target.blur();if(["w","a","s","d","arrowup","arrowdown","arrowleft","arrowright","shift"," ","c","e"].includes(key)){event.preventDefault();liveKeys.add(key);if(key==="e"&&!event.repeat){liveActions|=16;pressCamera();}if(!event.repeat)sendLiveSoon();}});
+  // 1 to 9, then 0: what is in that place of the player's belt comes into the hand.
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.repeat||event.ctrlKey||event.altKey||event.metaKey||!/^[0-9]$/.test(event.key)||event.target.matches?.("input,select"))return;
+    event.preventDefault();liveSlot=Number(event.key)||10;sendLiveSoon();
+  });
   document.addEventListener("keyup",event=>{if(liveKeys.delete(event.key.toLowerCase()))sendLiveSoon();});
   window.addEventListener("blur",clearLiveInput);
+  // The player's belt under the picture, and everything they carry on a page of its own (I). The house says what it is; a
+  // press only asks: slot 1 to 10, or 15 and the carried item's number, above the action flags.
+  const belt=document.querySelector("#live-bar"),carried={view:document.querySelector("#carried-view"),items:document.querySelector("#carried-items"),status:document.querySelector("#carried-status"),open:document.querySelector("#browser-live-carried")};
+  let itemList=null,belongings=null,belongingsShown="";
+  const askHand=choice=>{if(liveSession&&liveMode){liveSlot=choice;sendLiveSoon();}};
+  function itemTile(looks,mark,title,pressed,choice) {
+    const button=document.createElement("button"),[name,picture]=itemList.items[looks-1]??["",-1];
+    button.setAttribute("aria-pressed",String(pressed));button.setAttribute("aria-label",title||name||"Empty");button.title=name;
+    if(picture>=0){const image=new Image(96,72);image.src=`api/items/${picture}.png`;image.alt="";image.loading="lazy";button.append(image);}
+    else if(name)button.append(name);
+    if(mark){const b=document.createElement("b");b.textContent=mark;button.append(b);}
+    button.addEventListener("click",()=>askHand(choice));
+    return button;
+  }
+  function showBelongings(told) {
+    belongings=told;
+    if(!itemList) {
+      itemList={items:[]};
+      void request("/api/items",{background:true}).then(r=>r.json()).then(list=>{if(list.items){itemList=list;belongingsShown="";if(belongings)showBelongings(belongings);}}).catch(()=>{itemList=null;});
+    }
+    const now=JSON.stringify(told);if(now===belongingsShown)return;belongingsShown=now;
+    const looks=new Map(told.carried),name=item=>itemList.items[looks.get(item)-1]?.[0]??"";
+    belt.replaceChildren(...told.slots.map((item,i)=>itemTile(looks.get(item)??0,String((i+1)%10),`${(i+1)%10}: ${name(item)||"empty"}`,told.selected===i+1,i+1)));
+    // Things that look the same are one tile, with their number; the one in the belt stands for them.
+    const kinds=new Map();
+    for(const [item,look] of told.carried) {
+      const kind=kinds.get(look)??{count:0,item,slot:0},slot=told.slots.indexOf(item)+1;kinds.set(look,kind);
+      ++kind.count;if(slot&&(!kind.slot||slot===told.selected))Object.assign(kind,{item,slot});
+    }
+    carried.items.replaceChildren(...[...kinds].map(([look,kind])=>{
+      const cell=document.createElement("div"),label=itemList.items[look-1]?.[0]??"",held=kind.slot>0&&kind.slot===told.selected;
+      cell.append(itemTile(look,kind.slot?String(kind.slot%10):"",`Take ${label} in the hand`,held,15+kind.item),`${label}${kind.count>1?` × ${kind.count}`:""}`);
+      return cell;
+    }));
+    carried.status.textContent=told.carried.length?"Click a thing to have it in the hand.":"Nothing. E takes what is in front of you.";
+  }
+  function closeCarried(){carried.view.hidden=true;}
+  function openCarried(){if(!liveSession)return;clearLiveInput();document.exitPointerLock?.();closeWork();carried.view.hidden=false;}
+  function clearBelongings(){belongings=null;belongingsShown="";belt.replaceChildren();carried.items.replaceChildren();closeCarried();}
+  carried.open.addEventListener("click",openCarried);
+  document.querySelector("#carried-close").addEventListener("click",closeCarried);
+  document.addEventListener("keydown",event=>{
+    if(!liveSession||!liveMode||event.target.matches?.("input,select")||event.repeat||event.ctrlKey||event.altKey||event.metaKey)return;
+    if(event.key.toLowerCase()==="i"){event.preventDefault();if(carried.view.hidden)openCarried();else closeCarried();}
+    else if(event.key==="Escape"&&!carried.view.hidden)closeCarried();
+  });
   // The work view: the photographs of the machines in front of the player, one above the other as they stand, to scroll
   // through. A control in a picture is pressed by the player's own hand: look at its place in the house and use it, in
   // one input, so the house decides about reach and what is in the way exactly as it does for a walk-up press.
@@ -257,7 +322,7 @@
   function closeWork() { work.view.hidden=true;work.photos.replaceChildren(); }
   async function openWork() {
     if(!liveSession||!livePose)return;
-    clearLiveInput();document.exitPointerLock?.();
+    clearLiveInput();document.exitPointerLock?.();closeCarried();
     work.view.hidden=false;work.title.textContent="Work view";work.status.textContent="Looking for pictures of what is in front of you…";
     let photos;
     try{photos=workPhotos((await request("/api/photos",{background:true}).then(r=>r.json())).photos);}
@@ -292,7 +357,7 @@
       if(!liveSession)return;
       event.preventDefault();button.setPointerCapture(event.pointerId);
       if(button.dataset.liveKey!==undefined){touchPointers.set(event.pointerId,button.dataset.liveKey);liveKeys.add(button.dataset.liveKey);}
-      else liveActions|=Number(button.dataset.liveAction);
+      else{liveActions|=Number(button.dataset.liveAction);if(Number(button.dataset.liveAction)&16)pressCamera();}
       sendLiveSoon();
     });
     for(const event of ["pointerup","pointercancel","lostpointercapture"])button.addEventListener(event,release);
@@ -317,7 +382,7 @@
     if(!liveSession||!livePose)return;
     event.preventDefault();if(liveFinder){turnDial(0,-Math.sign(event.deltaY));return;}
     liveFov=Math.max(20,Math.min(100,liveFov+Math.sign(event.deltaY)*3));
-    liveRenderer?.setView({...livePose,fov:liveFov});
+    showLive();
   },{passive:false});
   // Whether the house itself is there: its server can answer for it, or not answer either.
   {
@@ -343,11 +408,37 @@
       const response=await request(`/api/live/state/${session}`,{background:true});
       if(response.status===200) {
         const pose=await response.json();
-        if(liveSession===session){livePose=pose;liveRenderer?.setView({...pose,fov:liveFov});}
+        if(liveSession===session){livePose=pose;showLive();if(pose.belongings)showBelongings(pose.belongings);}
       }
     }catch(error){liveStatus.textContent=error.message;}
     finally{if(liveSession===session)liveStateTimer=setTimeout(()=>pollLiveState(session),50);}
   }
+  // A camera that stands in the house, and where the visitor stood when they put their eye to it. As in the house's own
+  // window: pressed again it is left, and so it is by a step away from it.
+  let liveCameras=[], liveHead=null;
+  const leaveStep=.35, pressReach=1.65;
+  function showLive() {
+    if(!livePose)return;
+    if(liveHead&&Math.hypot(livePose.eye[0]-liveHead.from[0],livePose.eye[2]-liveHead.from[2])>leaveStep)leaveHead();
+    liveRenderer?.setView({...livePose,fov:liveFov,...liveHead&&{eye:liveHead.eye,direction:liveHead.direction,through_camera:true}});
+  }
+  function leaveHead() { liveHead=null;liveFinder=false;showFinder(); }
+  function pressCamera() {
+    if(!livePose||!liveLenses)return;
+    // The house's own test of what a press is on (board_controls.cpp, aimed), on the cameras' buttons alone.
+    const dot=(a,b)=>a.reduce((sum,x,i)=>sum+x*b[i],0),d=livePose.direction;
+    const aimed=liveCameras.find(({press})=>{
+      const toward=dot(d,press.normal),from=press.center.map((x,i)=>x-livePose.eye[i]);if(toward>=-.07)return false;
+      const hit=dot(from,press.normal)/toward,off=d.map((x,i)=>x*hit-from[i]);
+      return hit>=.02&&hit<pressReach&&Math.abs(dot(off,press.right))<=press.half[0]&&Math.abs(dot(off,press.up))<=press.half[1];
+    });
+    if(!aimed)return;
+    if(liveHead?.name===aimed.name)leaveHead();
+    else{liveHead={...aimed,from:[...livePose.eye]};liveFinder=true;showFinder();}
+    showLive();
+  }
+  // A menu that was used gives the keyboard back to the player, or their walking keys would go on choosing in it.
+  liveControls.addEventListener("change",event=>{if(liveSession&&event.target.matches("select"))event.target.blur();});
   document.querySelector("#browser-live-shader").addEventListener("change",event=>liveRenderer?.setShader(event.target.value));
   // The visitor's own finder, on the Player Camera's lens table: lens, focus, iris and back, a dial each.
   const cameraButton=document.querySelector("#browser-live-camera"),lensPanel=document.querySelector("#browser-live-lens");
@@ -370,7 +461,7 @@
     for(let next=liveDials[dial]+steps;next>=0&&next<liveLenses.counts[dial]&&mark()===was;next+=steps)liveDials[dial]=next;
     showFinder();
   }
-  const toggleFinder=()=>{if(liveSession&&liveLenses){liveFinder=!liveFinder;showFinder();}};
+  const toggleFinder=()=>{if(liveSession&&liveLenses){if(liveHead)leaveHead();else{liveFinder=!liveFinder;showFinder();}showLive();}};
   cameraButton.addEventListener("click",toggleFinder);
   lensPanel.addEventListener("change",event=>{liveDials[Number(event.target.dataset.dial)]=Number(event.target.value);showFinder();});
   document.addEventListener("keydown",event=>{
@@ -400,11 +491,12 @@
       // A house with no lens table has no camera to look through.
       liveLenses??=await request("/api/render/assets/camera-optics.txt",{background:true}).then(r=>r.text()).then(studioLensTable).catch(()=>null);
       if(liveLenses)liveDials=liveLenses.counts.map((stops,dial)=>dial%2?Math.floor(stops/2):0);   // as the house's camera starts
+      liveCameras=await request("/api/cameras",{background:true}).then(r=>r.json()).then(told=>told.cameras,()=>[]);
       const admission=await request("/api/live/join",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(join)}).then(r=>r.json());
       liveSession=admission.session;
-      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=work.open.hidden=true;closeWork();liveFinder=false;liveMode=false;liveButton.disabled=false;};
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveHead=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=work.open.hidden=carried.open.hidden=belt.hidden=true;closeWork();clearBelongings();liveFinder=false;liveMode=false;liveButton.disabled=false;};
       sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
-      liveHint.hidden=work.open.hidden=false;cameraButton.hidden=!liveLenses;showFinder();liveTimer=setInterval(liveControl,1000/60);
+      liveHint.hidden=work.open.hidden=carried.open.hidden=belt.hidden=false;cameraButton.hidden=!liveLenses;showFinder();liveTimer=setInterval(liveControl,1000/60);
       if(liveSocket){livePlayer={identity:avatarIdentity,credential:avatarCredential,session:liveSession};liveSocket.send(JSON.stringify(livePlayer));}
       else void pollLiveState(liveSession);
     }catch(error){closeLiveSocket();liveRenderer?.close();liveRenderer=null;liveMode=false;liveButton.disabled=false;liveStatus.textContent=error.message;}

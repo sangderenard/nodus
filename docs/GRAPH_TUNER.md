@@ -4,7 +4,8 @@ A Nodus instance that makes another Nodus graph cheaper to run. It copies the gr
 and takes one to the running graph only when it is clearly better there, as a trial that undoes itself. The copy is the
 petri dish, the running graph the patient. It changes how a graph runs, never what its rows compute.
 
-Quarantined on `claude/timing-withdraws` (owner, 2026-12-25). It has not been near the house or a copy of it.
+On the default branch since 2026-12-25 (owner: "I do want the tuner material folded in now it's doing very well"). It has not yet
+been near the house or a copy of it.
 
 ## A round
 

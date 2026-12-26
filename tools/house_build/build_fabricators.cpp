@@ -361,7 +361,7 @@ void build_fabricators(HouseBuild& h) {
             canvas = f.jobs ? machine_canvas(h, f.identity, &parent, &holder) : h.place_parent(f.identity);
             table = h.table(canvas, f.identity + "/output");
             h.table_class(canvas, table, timed("nodus.table-class.v1\nclass FabricatorOutput\n" + std::string(kPowerBoardFields)));
-            h.power_board(canvas, table, latch_settings(3, 85., 60., 1), {});
+            h.machine_power_board(canvas, table, f.identity + "/output", latch_settings(3, 85., 60., 1), {});
             timed_rows(canvas, table);
         }
         h.row(canvas, table, "fabricator_output", saved(f.settings));
@@ -470,7 +470,7 @@ void build_fabricators(HouseBuild& h) {
         } else {
             const auto marks = h.table(p.graph, f.identity + "/marks");
             h.table_class(p.graph, marks, "nodus.table-class.v1\nclass FabricatorMarks\n" + std::string(kPowerBoardFields));
-            h.power_board(p.graph, marks, latch_settings(3, 85., 60., 1), {});
+            h.machine_power_board(p.graph, marks, f.identity + "/marks", latch_settings(3, 85., 60., 1), {});
             const auto decal = h.row(p.graph, marks, "mark_decal", saved(studio::machines::MarkDecalSettings{}));
             const auto mark = packets(int(sizeof(studio::machines::FabricatorMark)), 16);
             if (nodus_headless_connect_across(p.graph, p.table, board_port(p.row, 4), p.graph, marks, board_port(decal, 0),
@@ -491,7 +491,7 @@ void build_fabricators(HouseBuild& h) {
                 start.fields.push_back({"stock", f.opening, false});
                 bios.emplace_back("field_values", saved(start));
             }
-            h.power_board(p.graph, jobs, latch_settings(3, 85., 60., 1), bios);
+            h.machine_power_board(p.graph, jobs, f.identity + "/jobs", latch_settings(3, 85., 60., 1), bios);
             timed_rows(p.graph, jobs);
             const auto job = h.row(p.graph, jobs, "fabricator_job", saved(f.job));
             const auto done = packets(int(sizeof(studio::machines::FabricatorJobDone)), 16);

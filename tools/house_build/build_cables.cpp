@@ -478,6 +478,7 @@ void build_cables(HouseBuild& h) {
                 throw std::runtime_error("Cannot finalize the Geometry Filter input contract");
         }
     }
+    wire_rocker_circuits(h);
     h.report_doubled_cables();
     rest_unfed_cards(h);
     interactive_tables(h,h.top);

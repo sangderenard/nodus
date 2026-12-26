@@ -11,6 +11,7 @@ house to page
     binary ``CAM1``, u32 actor slot, six f64         the admitted eye and direction, newest only
     binary ``SGD1`` ...                              the native geometry packets, in order
     text ``{"panel": {...}}``                        the Phong machine's switches, when they change
+    text ``{"belongings": {...}}``                   what this player carries, when it changes
 
 Each connection has its own reader and writer, so a slow page delays no other page. The camera is
 dropped to the newest; geometry packets keep the delivery's order and restart from its keyframe.
@@ -48,9 +49,18 @@ class _Bounded:
         return self.stream.read(size)
 
 
+def valid_flags(flags):
+    """The action flags (1 to 32), and from 128 up a choice: slot 1 to 10, or 16 and the carried item from 0
+    (machine_signals.h, player_choice)."""
+    if not 0 <= flags < (16 + 2**20) * 128 or int(flags) != flags or int(flags) & 64:
+        return False
+    choice = int(flags) >> 7
+    return choice <= 10 or choice >= 16
+
+
 def valid_control(control):
     return (all(math.isfinite(x) for x in control) and all(abs(x) <= 1 for x in control[:2])
-            and 0 <= control[6] <= 63 and int(control[6]) == control[6] and control[7] == 1)
+            and valid_flags(control[6]) and control[7] == 1)
 
 
 def serve(handler, transport, camera_of, control_packet):
@@ -77,7 +87,7 @@ def serve(handler, transport, camera_of, control_packet):
             connection.sendall(realtime.frame(opcode, payload))
 
     def push():
-        seen, camera_sent, panel_sent = -1, None, None
+        seen, camera_sent, panel_sent, belongings_sent = -1, None, None, None
         try:
             while not closed.is_set():
                 with transport.lock:
@@ -86,9 +96,13 @@ def serve(handler, transport, camera_of, control_packet):
                     camera = camera_of(player["session"], player["identity"]) if player else None
                     after, epoch = geometry["after"], geometry["epoch"]
                     panel = getattr(transport, "phong_panel", None)
+                    belongings = getattr(transport, "belongings", {}).get(camera["actor_slot"]) if camera else None
                 if panel != panel_sent:
                     send(TEXT, json.dumps({"panel": panel}).encode())
                     panel_sent = panel
+                if belongings is not None and belongings != belongings_sent:
+                    send(TEXT, json.dumps({"belongings": belongings}).encode())
+                    belongings_sent = belongings
                 if camera is not None:
                     packet = CAMERA.pack(b"CAM1", camera["actor_slot"], *camera["eye"], *camera["direction"])
                     if packet != camera_sent:

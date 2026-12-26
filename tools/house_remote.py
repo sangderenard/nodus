@@ -26,6 +26,7 @@ import subprocess
 import sys
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import house_graph
@@ -87,6 +88,36 @@ def native_map_state(packet):
             if not session or session in cameras or not all(math.isfinite(x) for x in eye+direction) or abs(math.hypot(*direction)-1.)>1e-6:return None
             cameras[session]={**roster[int(actor)],"eye":eye,"direction":direction,"keyed":int(keyed)}
     return roster,cameras
+
+
+def native_belongings(packet):
+    """Each actor's chosen slot, slots and carried items (inventory.h, inventory_belongings), by the actor's place from 0."""
+    if packet is None or len(packet) < MAP_STATE_HEADER.size + 3 * 8:
+        return None
+    magic, dtype, rank, _, _, size, values = MAP_STATE_HEADER.unpack_from(packet)
+    if (magic, dtype, rank) != (b"NFRM001\0", 6, 1) or size != values * 8 or len(packet) != MAP_STATE_HEADER.size + size:
+        return None
+    v = struct.unpack_from(f"<{values}q", packet, MAP_STATE_HEADER.size)
+    actors, width, carried = v[:3]
+    if min(actors, width, carried) < 0 or values != 3 + actors * (1 + width) + 3 * carried:
+        return None
+    slots, items = 3 + actors, 3 + actors * (1 + width)
+    out = {actor: {"selected": v[3 + actor], "slots": list(v[slots + actor * width:slots + (actor + 1) * width]), "carried": []}
+           for actor in range(actors)}
+    for at in range(items, values, 3):
+        if v[at] - 1 not in out:
+            return None
+        out[v[at] - 1]["carried"].append([v[at + 1], v[at + 2]])
+    return out
+
+
+def png(width, height, rgba):
+    """An RGBA picture, top row first, as a PNG file."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    rows = b"".join(b"\0" + rgba[y * width * 4:(y + 1) * width * 4] for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def occupied_health(packet, observations):
@@ -475,6 +506,7 @@ class GraphTransport:
         self.map_frame_packet = None
         self.environment_state_packet = None
         self.phong_panel = None
+        self.belongings, self.belongings_asked = {}, None
         self.sky_pictures, self.sky_serial = {}, 0
         self.avatar_health = {}
         self.browser_preview_grants = {}
@@ -629,6 +661,15 @@ class GraphTransport:
                     if panel!=self.phong_panel:
                         self.phong_panel=panel
                         fresh=True
+                while (packet:=self.consume("data_belongings")) is not None:
+                    told=native_belongings(packet)
+                    if told is not None:
+                        self.belongings=told
+                        fresh=True
+                # What was told before this connection is gone: ask for it, once a connection.
+                asked=tuple(self.ports[key].socket if key in self.ports else None for key in ("data_belongings","belongings_ask"))
+                if None not in asked and asked!=self.belongings_asked and self.publish("belongings_ask",struct.pack("<4q",0,0,11,0)):
+                    self.belongings_asked=asked
                 map_state=None
                 while (packet:=self.consume("data_map_state")) is not None:
                     self.map_state_packet=map_state=packet
@@ -785,6 +826,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
     decode_lock = threading.Lock()
 
     photos = house_photos.Album(recordings.parent / "photos", map_path)
+    cameras = [] if map_path is None else house_photos.standing_cameras(
+        Path(map_path).with_name("camera-heads.txt"), house_photos.read_controls(Path(map_path)))
     objects = house_objects.read(map_path)
 
     def recording_route(ticket):
@@ -1043,7 +1086,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     if self.path.endswith("/control"):
                         control=body["control"]
                         if len(control)!=8 or any(type(x) not in (int,float) or not math.isfinite(x) for x in control):raise ValueError()
-                        if any(abs(x)>1 for x in control[:2]) or not 0<=control[6]<=63 or int(control[6])!=control[6] or control[7]!=1:raise ValueError()
+                        if any(abs(x)>1 for x in control[:2]) or not house_live_socket.valid_flags(control[6]) or control[7]!=1:raise ValueError()
                         packet=BROWSER_LIVE_CONTROL.pack(4,0,identity,*control,session)
                         ticket=None
                     else:
@@ -1273,6 +1316,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 return self.json(200, objects)
             if self.path == "/api/objects/map":
                 return self.json(200, {"map": house_objects.living_map(objects)})
+            if self.path == "/api/cameras":
+                return self.json(200, {"cameras": cameras})
             if self.path.split("?", 1)[0] == "/api/photos" or self.path.startswith("/api/photos/"):
                 return photos.serve(self)
             if self.path == "/":
@@ -1324,6 +1369,26 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 self.end_headers()
                 if body is not None:self.wfile.write(body)
                 return
+            # The items' names, and each one's picture (written beside data-ports.json when the house is laid).
+            if self.path=="/api/items" or (match:=re.fullmatch(r"/api/items/(\d{1,6})\.png",self.path)):
+                folder=transport.port_directory.parent
+                try:
+                    items=json.loads((folder/"items.json").read_text(encoding="utf-8"))
+                    if self.path=="/api/items":return self.json(200,items)
+                    size=items["width"]*items["height"]*4
+                    with open(folder/"items.rgba","rb") as pictures:
+                        pictures.seek(int(match[1])*size)
+                        rgba=pictures.read(size)
+                    if len(rgba)!=size:raise ValueError()
+                except (OSError,ValueError,KeyError):
+                    return self.json(404,{"error":"No such picture of an item"})
+                body=png(items["width"],items["height"],rgba)
+                self.send_response(200)
+                self.send_header("Content-Type","image/png")
+                self.send_header("Content-Length",str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if self.path=="/api/render/panel":
                 if "phong_panel" not in getattr(transport,"ports",{}):
                     return self.json(404,{"error":"Native Phong machine unavailable"})
@@ -1360,6 +1425,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     identity=next((name for name,owner in owners.items() if owner[1]==session),None)
                     state=native_map_state(getattr(transport,"map_state_packet",None))
                     camera=state[1].get(session) if state and state[1] is not None else None
+                    if camera is not None:camera={**camera,"belongings":getattr(transport,"belongings",{}).get(camera["actor_slot"])}
                 if identity is None:return self.json(404,{"error":"Unknown live player session"})
                 if camera is None or camera["identity"].encode("utf-8")!=identity:return self.json(202,{"state":"pending"})
                 return self.json(200,camera)

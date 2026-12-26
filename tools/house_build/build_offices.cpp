@@ -39,6 +39,7 @@
 #include "python_row_workflow.h"
 #include "house/freight_lift.h"
 #include "house/work_view.h"
+#include "item_pictures.h"
 #include "stack_fan_settings.h"
 #include "tcp_byte_stream_tool.h"
 #include "policy_port.h"
@@ -162,31 +163,15 @@ void refresh(const Machine& m) {
     if (m.parent && m.holder >= 0) nodus_headless_row_canvas(m.parent, m.holder, 0);
 }
 
-// Find the named physical supply socket laid on this board's power machine by build_power.
-// The canvas port stays with the power machine when the house is saved or the builder resumes a stage.
-std::optional<std::string> mains_source(HouseBuild& h,NodusHeadlessGraph* graph,const std::string& port) {
-    for (int table=0;table<nodus_headless_get_module_count(graph);++table)
-        for (int row=0;row<nodus_headless_get_module_row_count(graph,table);++row)
-            if (auto* nested=nodus_headless_row_canvas(graph,table,row)) {
-                for (int k=0;k<nodus_headless_canvas_port_count(nested);++k) {
-                    char name[512]{};
-                    int direction{},contact{},up{};
-                    if (nodus_headless_canvas_port_at(nested,k,name,sizeof(name),&direction,&contact,&up) &&
-                        direction==GP_CANVAS_PORT_OUT && port==name) return h.identity(graph,table);
-                }
-                if (const auto source=mains_source(h,nested,port)) return source;
-            }
-    return {};
-}
 // The mains of `board`'s machine to the power board of the table `name`: to its switch when it has one, and from there to
 // its latch; else to the latch.
 void wire_mains(HouseBuild& h, const std::string& board, const std::string& name, bool rocker) {
     const auto port=studio::machines::HousePowerDelivery::port_for(board);
-    const auto source=mains_source(h,h.top,port);
-    if (!source) throw std::runtime_error(board+": no placed mains supply");
+    const auto source=mains_source(h,board);
+    if (source.empty()) throw std::runtime_error(board+": no placed mains supply");
     const auto place="@"+name;
     const std::string volts="bytes "+std::to_string(sizeof(double))+" slots 2 keep 2";
-    h.cable("@"+*source+".*:"+port+" > "+place+(rocker?".power_switch:line":".power_latch:supply"),volts);
+    h.cable("@"+source+".*:"+port+" > "+place+(rocker?".power_switch:line":".power_latch:supply"),volts);
     if (rocker) h.cable(place+".power_switch:load > "+place+".power_latch:supply",volts+" empty skip");
 }
 // The power board of `table` on the mains of `board`'s machine. That machine's rear rocker, when it has one, is a contact
@@ -241,7 +226,7 @@ std::string python_chip(HouseBuild& h, const std::string& relative, bool isolate
     if (isolate) library /= descriptor.filename();
     GP_PythonRowDeploymentReport report{};
     char tool[1024]{};
-    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "cpython", nullptr, nullptr, nullptr, nullptr, NODUS_REPO_ROOT,
+    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "best", nullptr, nullptr, nullptr, nullptr, NODUS_REPO_ROOT,
                                           library.string().c_str(), &report, tool, sizeof(tool), nullptr, 0, nullptr, 0))
         throw std::runtime_error("Cannot deploy the Python chip " + relative);
     return id = tool;
@@ -1125,7 +1110,7 @@ void lay_player_controls(HouseBuild& h) {
         const auto transmitter=machine_of(h,h.house,owner_of(mast));
         const int table=h.table(transmitter.canvas,mast);
         h.table_class(transmitter.canvas,table,classed("RadioBroadcast"));
-        h.power_board(transmitter.canvas,table,always_on(),{});
+        h.machine_power_board(transmitter.canvas,table,mast,always_on(),{});
         const int row=h.row(transmitter.canvas,table,"radio_broadcast");
         if (!nodus_headless_set_port_empty(transmitter.canvas,table,contact(row,0),nodus::kPortEmptyWait) ||
             !nodus_headless_set_port_empty(transmitter.canvas,table,contact(row,1),nodus::kPortEmptyWait) ||
@@ -1162,7 +1147,15 @@ void lay_player_controls(HouseBuild& h) {
             h.table_class(canvas, io, classed("GameIo"));
             h.power_board(canvas, io, always_on(), {});
         }
-        const int controller_row=h.row(canvas, io, "game_controller");
+        studio::machines::GameControllerSettings controller;
+        std::uint64_t occupant{};
+        for(auto& line:h.lines_of("map_occupant")) {
+            std::string identity,room;
+            bool local{};
+            if(line>>std::quoted(identity)>>std::quoted(room)>>local&&local)controller.player=occupant;
+            ++occupant;
+        }
+        const int controller_row=h.row(canvas, io, "game_controller", saved(controller));
         auto camera=h.lines_of("map_view_rack");
         if(!camera.empty()) {
             if(!h.has("map_native_head_peer"))port_in(canvas,nodus_shell_wheel,io,contact(controller_row,5),fifo(sizeof(double),8));
@@ -1232,19 +1225,31 @@ void lay_player_controls(HouseBuild& h) {
 // Local native device peers retain the same system port records. Video and audio use the
 // existing tensor packet codec so neither a tensor handle nor a process address crosses the wire.
 constexpr std::uint16_t head_input_port=18810,head_display_info_port=18811,head_display_port=18812,
-                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815,head_aim_port=18817;
+                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815,head_aim_port=18817,head_hotbar_port=18818;
+// Two rows on one port leave one of them without a listener, and nothing says so until somebody plays: refuse to build.
+constexpr bool distinct_ports(std::initializer_list<std::uint16_t> ports) {
+    for(auto a=ports.begin();a!=ports.end();++a)for(auto b=a+1;b!=ports.end();++b)if(*a==*b)return false;
+    return true;
+}
+static_assert(distinct_ports({head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
+                              head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
+              "two of the head's streams share a port");
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
+constexpr std::uint16_t head_carried_port=18819;
+static_assert(distinct_ports({head_carried_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
+                              head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
+              "the carried page's stream has another's port");
 
 struct HeadRow {int table, row;};
 HeadRow head_stream(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& name,std::uint16_t port,
-                    int bytes,bool outgoing,bool dial,bool broadcast=false,bool release=false) {
+                    int bytes,bool outgoing,bool dial,bool broadcast=false,bool release=false,int back=0) {   // back: bytes of a record the other way
     nodus::net::TcpByteStreamConfig config;
     config.id="tcp_byte_stream";config.port=port;config.dial=dial;config.reconnectable=true;
     config.maximum_frame_bytes=bytes<0?head_packet_limit:std::uint64_t(bytes);
     config.pending_frames=!outgoing&&bytes>0?16:2;   // small records from the head: a late tick catches up at once
     config.broadcast_readers=broadcast?4:0;
     config.zero_on_disconnect=release;
-    if(outgoing)config.send_bytes=bytes;else config.receive_bytes=bytes;
+    config.send_bytes=outgoing?bytes:back;config.receive_bytes=outgoing?back:bytes;
     const int table=h.table(canvas,name);
     h.table_class(canvas,table,classed("DevicePeerStream"));
     h.power_board(canvas,table,always_on(),{});
@@ -1291,6 +1296,17 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         head_stream(h,canvas,"Native head aim",head_aim_port,sizeof(studio::machines::InventoryPickupRay),true,false,true);
         h.cable("@"+walker+".walk_collide:control aim > @Native head aim.tcp_byte_stream:send",
                 "bytes "+std::to_string(sizeof(studio::machines::InventoryPickupRay))+" slots 1 keep 1 empty skip");
+    }
+    // The head's hotbar (house/hotbar.h) says whose slots it watches, and gets them; a head that goes watches nobody (0).
+    // The inventory, laid later, cables it (build_objects).
+    if(h.has("map_inventory_board"))
+        head_stream(h,canvas,"Native head hotbar",head_hotbar_port,sizeof(studio::machines::HotbarSlots),true,false,false,true,sizeof(std::int64_t));
+    // The head's page of what the player carries (house/carried_view.h): the belongings out, its orders in; cabled there too.
+    if(h.has("map_inventory_board")) {
+        head_codec(h,canvas,"Native head carried packet",false,false);
+        head_stream(h,canvas,"Native head carried",head_carried_port,-1,true,false,false,false,sizeof(studio::machines::InventoryOrder));
+        h.cable("@Native head carried packet.frame_tensor_packet:tensor out > @Native head carried.tcp_byte_stream:send",
+                "bytes 8 slots 1 keep 1 type abstract-tensor empty skip");
     }
     const char* tensor="bytes 8 slots 2 type abstract-tensor";
     head_codec(h,canvas,"Native head display packet",false,true);
@@ -1341,7 +1357,8 @@ void lay_data_dish(HouseBuild& h) {
         const auto address="@"+board+".tcp_byte_stream:";
         const auto contract=bytes<0?"bytes 8 slots "+std::to_string(slots)+" keep "+std::to_string(keep)+" type abstract-tensor dtype 16 empty skip":
             "bytes "+std::to_string(bytes)+" slots "+std::to_string(slots)+" keep "+std::to_string(keep)+" empty skip";
-        h.cable(outgoing ? endpoint+" > "+address+"send" : address+"receive > "+endpoint,contract);
+        // No endpoint: a machine laid later cables it.
+        if(!endpoint.empty())h.cable(outgoing ? endpoint+" > "+address+"send" : address+"receive > "+endpoint,contract);
         if(!nodus_headless_set_module_empty_input(canvas,socket,1))throw std::runtime_error("Cannot clock native network port "+label);
         network.push_back({label,config.port,bytes,slots,outgoing});
     };
@@ -1478,6 +1495,14 @@ void lay_data_dish(HouseBuild& h) {
         if(chip=="nodus.studio.phong.raster")
             lane("phong_panel",sizeof(PhongPanelState),1,true,"@"+board+".phong_panel:panel",1);
     }
+    // What each player carries, for the live page to show its own player's; a gateway that comes asks for it again. The
+    // inventory, laid later, cables both (build_objects).
+    if(h.has("map_inventory_board")&&h.has("map_occupancy")) {
+        head_codec(h,canvas,"Belongings packet",false,false);
+        lane("data_belongings",-1,1,true,"@Belongings packet.frame_tensor_packet:tensor out",1);
+        lane("belongings_ask",sizeof(studio::machines::InventoryOrder),4,false,{});
+        write_items(h);
+    }
     // The port's capacity is checked independently for each service by its row.
     // A periodic geometry keyframe is a normal graph turn, even if no input moved.
     for(int pin=0;pin<16;++pin)
@@ -1503,6 +1528,42 @@ void lay_data_dish(HouseBuild& h) {
         h.power_board(h.top,policy,always_on(),{});
         connect_policy_port(h.top,policy,h.row(h.top,policy,"tcp_byte_stream",saved(policy_stream_config(link))),link);
     }
+}
+
+// The player's hotbar over the head's picture, under the views that take the whole head: laid before them.
+void lay_hotbar(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
+    using namespace studio::machines;
+    const auto tool=peer.tool_id("hotbar");
+    if(tool.empty()||!house.has("map_inventory_board"))return;
+    const auto link=head_stream(peer,canvas,"Device hotbar",head_hotbar_port,sizeof(HotbarSlots),false,true,false,false,sizeof(std::int64_t));
+    const auto [bar,row]=lay_row(canvas,"Hotbar",tool.c_str(),saved(hotbar_settings(house)));
+    lay_between(canvas,bar,row,{{nodus_shell_display,0,3,false}});
+    lay_cable(canvas,{link.table,contact(link.row,1),bar,row_contact(row,1)},fifo(sizeof(HotbarSlots),2));
+    lay_cable(canvas,{link.table,contact(link.row,2),bar,row_contact(row,2)},fifo(sizeof(std::int32_t),4));
+    lay_cable(canvas,{bar,row_contact(row,4),link.table,contact(link.row,0)},fifo(sizeof(std::int64_t),2));
+    for(int pin=0;pin<3;++pin)
+        if(!nodus_headless_set_port_empty(canvas,bar,row_contact(row,pin),nodus::kPortEmptySkip))throw std::runtime_error("Cannot clock the hotbar");
+    if(!nodus_headless_set_port_empty(canvas,link.table,contact(link.row,0),nodus::kPortEmptySkip)||!nodus_headless_set_module_empty_input(canvas,bar,1))
+        throw std::runtime_error("Cannot clock the hotbar");
+}
+
+// The page of what the player carries, over the whole head: outside the work view, which sees no key while it is open.
+void lay_carried_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
+    using namespace studio::machines;
+    const auto tool=peer.tool_id("carried_view");
+    if(tool.empty()||!house.has("map_inventory_board"))return;
+    const auto link=head_stream(peer,canvas,"Device carried",head_carried_port,-1,false,true,false,false,sizeof(InventoryOrder));
+    const auto decode=head_codec(peer,canvas,"Device carried packet",true,false);
+    const NodusHeadlessFifoConfig tensors{8,2,0,nodus_headless_abstract_tensor_type_id(),2,0,0};
+    edge(canvas,link.table,contact(link.row,1),decode.table,contact(decode.row,0),tensors,"carried packet");
+    const auto [view,row]=lay_row(canvas,"Carried things",tool.c_str(),saved(hotbar_settings(house)));
+    lay_view_between(canvas,view,row);
+    lay_cable(canvas,{decode.table,contact(decode.row,1),view,row_contact(row,5)},tensors);
+    lay_cable(canvas,{view,row_contact(row,11),link.table,contact(link.row,0)},fifo(sizeof(InventoryOrder),8));
+    lay_cable(canvas,{link.table,contact(link.row,2),view,row_contact(row,12)},fifo(sizeof(std::int32_t),4));
+    if(!nodus_headless_set_port_empty(canvas,view,row_contact(row,12),nodus::kPortEmptySkip)||
+       !nodus_headless_set_port_empty(canvas,link.table,contact(link.row,0),nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the carried page");
 }
 
 // The head's work view, its shelf of photographs, and the stream that says where the player stands (house/work_view.h).
@@ -1572,7 +1633,9 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
             port_out(canvas,nodus_shell_audio,unpack.table,contact(unpack.row,1),tensors);
         }
         lay_shell_link(canvas);
+        lay_hotbar(house,peer,canvas);
         lay_work_view(house,peer,canvas);
+        lay_carried_view(house,peer,canvas);
         if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);

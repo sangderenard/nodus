@@ -195,6 +195,7 @@ struct Row {
 struct Layout {
     int inputs = 0, outputs = 0;      // an Input row of `inputs` contacts first, an Output row of `outputs` last
     std::vector<Row> bios, work;
+    std::vector<Row> dark;            // rows that run without power too, above the break: they read `powered` themselves
     std::optional<bool> rocker;       // on the mains behind a rear rocker, which starts closed or open; none: always on
 };
 // The power latch of a compute board: always on (the rack's boards are fed from the rack itself).
@@ -231,6 +232,7 @@ int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
     std::vector<Row> rows;
     if (spec.rocker) rows.push_back({"power_switch", switch_settings(*spec.rocker)});
     rows.push_back({"power_latch", spec.rocker ? on_mains() : board_latch()});
+    for (const auto& r : spec.dark) rows.push_back(r);
     rows.push_back(flow(h, "flow_break", "powered", 0));
     rows.push_back(flow(h, "flow_if", "boot", 1));
     for (const auto& r : spec.bios) rows.push_back(r);
@@ -254,6 +256,7 @@ int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
         if (!rows[i].settings.empty() &&
             !nodus_headless_set_row_state(g, table, base + static_cast<int>(i), rows[i].settings.data(), rows[i].settings.size()))
             throw std::runtime_error("The row " + rows[i].tool + " refused its settings");
+    if (!spec.dark.empty()) return base + (spec.rocker ? 2 : 1);   // the first of them
     return base + (spec.rocker ? 5 : 4) + static_cast<int>(spec.bios.size());
 }
 
@@ -632,7 +635,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if(rack.archive && rack.archive->browser)
                 targets.emplace(rack.archive->browser->program,std::vector<std::uint64_t>{rack.archive->browser->target});
             library.configure_program_targets(std::move(targets));
-            // The Phong frame can be drawn stripped (phong_level_drops); its slime, images and panoramas cannot.
+            // The Phong frame can be drawn stripped (phong_level_steps); its slime, images and panoramas cannot.
             if (has_phong && !library.configure_program_levels({{phong_program+phong_job_frame,phong_levels}}))
                 throw std::runtime_error("The library refused the Phong frame's levels");
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
@@ -1223,7 +1226,7 @@ std::string owner_of(const std::string& identity) {
     return at == std::string::npos ? identity : identity.substr(0, at);
 }
 
-// A Python chip from its NODUSPYROW descriptor (nodus_headless_deploy_python_row, target "cpython"): its tool id, which a
+// A Python chip from its NODUSPYROW descriptor (nodus_headless_deploy_python_row, target "best"): its tool id, which a
 // table binds like any row. A deployed chip is a loaded tool already, so the table's laying never builds it from the
 // catalogue.
 std::string deploy_chip(HouseBuild& h, const std::filesystem::path& descriptor, const std::filesystem::path& library,
@@ -1233,7 +1236,7 @@ std::string deploy_chip(HouseBuild& h, const std::filesystem::path& descriptor, 
     if (!id.empty()) return id;
     GP_PythonRowDeploymentReport report{};
     char tool[1024]{};
-    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "cpython", nullptr, nullptr, nullptr, nullptr,
+    if (!nodus_headless_deploy_python_row(descriptor.string().c_str(), "best", nullptr, nullptr, nullptr, nullptr,
                                           NODUS_REPO_ROOT, library.string().c_str(), &report, tool, sizeof(tool), nullptr, 0,
                                           nullptr, 0))
         throw std::runtime_error("Cannot deploy the Python chip of " + what + " from " + descriptor.string());
@@ -1313,7 +1316,9 @@ Receiver lay_receiver(HouseBuild& h, NodusHeadlessGraph* parent, const std::stri
         return r;
     }
     Layout spec;
-    spec.work.push_back({"pixel_hold", {}});
+    // The panel is dark without power, so its row runs above the break: it shows black when the supply goes.
+    spec.dark.push_back({"pixel_hold", {}});
+    if (const auto circuit = rocker_circuit(h, name + " screen input")) spec.rocker = circuit->closed;
     int first = 0;
     const int table = board(h, canvas, name + " screen input", cls("ScreenInput"), spec, &first);
     port_in(canvas, "dvi_in", table, pin(first, 0), tensor_fifo(2));

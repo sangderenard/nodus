@@ -467,6 +467,70 @@ if(Vulkan_FOUND)
 else()
   message(STATUS "nodus: Vulkan not found -- SPIR-V kernels assemble but do not run")
 endif()
+# The Eigen lane's kernels (TensorMathEngine::Eigen). A library of its own, because the core exports every symbol of
+# its own sources, and this one has some four thousand of Eigen's.
+find_package(Eigen3 REQUIRED)
+add_library(nodus_tensor_eigen STATIC src/common/tensors/abstraction/tensor_math_eigen.cpp)
+target_include_directories(nodus_tensor_eigen PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(nodus_tensor_eigen PRIVATE Eigen3::Eigen)
+target_compile_features(nodus_tensor_eigen PRIVATE cxx_std_20)
+set_target_properties(nodus_tensor_eigen PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Which processor these kernels are built for. "native" is the one doing the build. On a processor with less than that
+# the core uses its built-in math instead; for a package made to run elsewhere, name what every one of them has.
+set(NODUS_TENSOR_CPU "native" CACHE STRING "Processor of the tensor kernels: native, AVX512, AVX2 or baseline")
+set_property(CACHE NODUS_TENSOR_CPU PROPERTY STRINGS native AVX512 AVX2 baseline)
+set(_nodus_tensor_cpu "${NODUS_TENSOR_CPU}")
+if(_nodus_tensor_cpu STREQUAL "native" AND CMAKE_CROSSCOMPILING)
+  set(_nodus_tensor_cpu "baseline")
+endif()
+if(NOT _nodus_tensor_cpu MATCHES "^(native|AVX512|AVX2|baseline)$")
+  message(FATAL_ERROR "NODUS_TENSOR_CPU is native, AVX512, AVX2 or baseline, not '${NODUS_TENSOR_CPU}'")
+endif()
+if(MSVC)
+  # MSVC has no "this machine" setting, so ask the processor. Asked again when the build tree meets another one.
+  if(_nodus_tensor_cpu STREQUAL "native")
+    cmake_host_system_information(RESULT _nodus_cpu_name QUERY PROCESSOR_DESCRIPTION)
+    if(NOT "${NODUS_TENSOR_CPU_ASKED}" STREQUAL "${_nodus_cpu_name}")
+      unset(NODUS_TENSOR_CPU_RAN CACHE)
+      unset(NODUS_TENSOR_CPU_BUILT CACHE)
+      try_run(NODUS_TENSOR_CPU_RAN NODUS_TENSOR_CPU_BUILT "${CMAKE_BINARY_DIR}/cpu_vector_level"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/cpu_vector_level.cpp"
+        CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${CMAKE_CURRENT_SOURCE_DIR}/include"
+        RUN_OUTPUT_VARIABLE _nodus_cpu_level)
+      if(NOT NODUS_TENSOR_CPU_BUILT OR NOT "${NODUS_TENSOR_CPU_RAN}" STREQUAL "0")
+        message(FATAL_ERROR "Could not ask this processor for its vector width; set NODUS_TENSOR_CPU to AVX512, AVX2 or baseline")
+      endif()
+      set(NODUS_TENSOR_CPU_LEVEL "${_nodus_cpu_level}" CACHE INTERNAL "Vector bits of the building processor")
+      set(NODUS_TENSOR_CPU_ASKED "${_nodus_cpu_name}" CACHE INTERNAL "The processor that was asked")
+    endif()
+    if(NODUS_TENSOR_CPU_LEVEL EQUAL 512)
+      set(_nodus_tensor_cpu "AVX512")
+    elseif(NODUS_TENSOR_CPU_LEVEL EQUAL 256)
+      set(_nodus_tensor_cpu "AVX2")
+    else()
+      set(_nodus_tensor_cpu "baseline")
+    endif()
+  endif()
+  if(NOT _nodus_tensor_cpu STREQUAL "baseline")
+    target_compile_options(nodus_tensor_eigen PRIVATE /arch:${_nodus_tensor_cpu})
+  endif()
+else()
+  if(_nodus_tensor_cpu STREQUAL "native")
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+      target_compile_options(nodus_tensor_eigen PRIVATE -mcpu=native)
+    else()
+      target_compile_options(nodus_tensor_eigen PRIVATE -march=native)
+    endif()
+  elseif(_nodus_tensor_cpu STREQUAL "AVX512")
+    target_compile_options(nodus_tensor_eigen PRIVATE -mavx2 -mfma -mavx512f -mavx512dq -mavx512bw -mavx512vl)
+  elseif(_nodus_tensor_cpu STREQUAL "AVX2")
+    target_compile_options(nodus_tensor_eigen PRIVATE -mavx2 -mfma)
+  endif()
+  # a - q * b is two operations unless a kernel asks for one.
+  target_compile_options(nodus_tensor_eigen PRIVATE -ffp-contract=off)
+endif()
+message(STATUS "nodus: tensor kernels built for ${_nodus_tensor_cpu} (NODUS_TENSOR_CPU=${NODUS_TENSOR_CPU})")
+target_link_libraries(nodus_tensor_core PRIVATE nodus_tensor_eigen)
 set_target_properties(nodus_tensor_core PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_compile_features(nodus_tensor_core PUBLIC cxx_std_20)
 
@@ -555,6 +619,11 @@ if(EXISTS "${NODUS_PYTHON_EXECUTABLE}")
             "${CMAKE_CURRENT_SOURCE_DIR}/ops/verify_canonical_ops.py")
   set_tests_properties(canonical_ops_agrees_with_turing PROPERTIES SKIP_RETURN_CODE 2)
 endif()
+
+# Every elementwise operation and the matrix product, the Eigen lane against the built-in math.
+add_executable(tensor_engine_compare_test tests/tensor_engine_compare_test.cpp)
+target_link_libraries(tensor_engine_compare_test PRIVATE nodus_tensor_core)
+add_test(NAME tensor_engine_compare_test COMMAND tensor_engine_compare_test)
 
 add_executable(tensor_calculator_bridge_test
   tests/tensor_calculator_bridge_test.cpp
@@ -879,11 +948,12 @@ if(WIN32)
 endif()
 
 # One row built and recorded as a version, apart from the graph that will run it (tools/row_build/row_build.cpp).
-add_executable(nodus_row_build tools/row_build/row_build.cpp)
+add_executable(nodus_row_build tools/row_build/row_build.cpp tools/row_build/python_row.cpp)
 target_include_directories(nodus_row_build PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(nodus_row_build PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(nodus_row_build PUBLIC cxx_std_20)
-target_compile_definitions(nodus_row_build PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+target_compile_definitions(nodus_row_build PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX
+  NODUS_TURING_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/../turing" NODUS_PYTHON="${NODUS_PYTHON_EXECUTABLE}")
 
 # Which graphics card a program's OpenGL uses (tools/host/high_performance_gl.cpp): the fastest, or with this off the
 # primary monitor's.
@@ -1092,6 +1162,34 @@ target_link_libraries(work_view_test PRIVATE nodus_tensor_core)
 target_compile_features(work_view_test PUBLIC cxx_std_20)
 target_compile_definitions(work_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 
+# The number keys, the inventory's slots and the hotbar drawn over a picture.
+add_executable(hotbar_test tests/hotbar_test.cpp module_library/source/tools/house/inventory.cpp
+  module_library/source/tools/house/game_io_rows.cpp)
+target_include_directories(hotbar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(hotbar_test PRIVATE nodus_tensor_core)
+target_compile_features(hotbar_test PUBLIC cxx_std_20)
+target_compile_definitions(hotbar_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME hotbar_test COMMAND hotbar_test)
+
+# The head's page of what the player carries, between a shell and a house that this test plays.
+add_executable(carried_view_test tests/carried_view_test.cpp)
+target_include_directories(carried_view_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(carried_view_test PRIVATE nodus_tensor_core)
+target_compile_features(carried_view_test PUBLIC cxx_std_20)
+target_compile_definitions(carried_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME carried_view_test COMMAND carried_view_test)
+
+# A screen and a card's asker while their machine is off at its rear rocker.
+add_executable(rear_rocker_rows_test tests/rear_rocker_rows_test.cpp)
+target_include_directories(rear_rocker_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(rear_rocker_rows_test PRIVATE nodus_tensor_core)
+target_compile_features(rear_rocker_rows_test PUBLIC cxx_std_20)
+target_compile_definitions(rear_rocker_rows_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME rear_rocker_rows_test COMMAND rear_rocker_rows_test)
+
 add_executable(graph_view_row_test tests/graph_view_row_test.cpp)
 target_include_directories(graph_view_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
@@ -1130,7 +1228,8 @@ target_compile_definitions(inventory_pickup_test PRIVATE NOMINMAX STUDIO_MACHINE
 add_test(NAME inventory_pickup_test COMMAND inventory_pickup_test)
 
 # The ground dug, filled, saved and loaded again (module_library/source/tools/house/pond_ground.cpp).
-add_executable(pond_ground_dig_test tests/pond_ground_dig_test.cpp module_library/source/tools/house/pond_ground.cpp)
+add_executable(pond_ground_dig_test tests/pond_ground_dig_test.cpp module_library/source/tools/house/pond_ground.cpp
+  module_library/source/tools/house/wall_press.cpp)
 target_include_directories(pond_ground_dig_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(pond_ground_dig_test PRIVATE nodus_tensor_core)
@@ -1829,6 +1928,10 @@ add_executable(test_thread_manager_affinity tests/thread_manager_affinity_test.c
 target_link_libraries(test_thread_manager_affinity PRIVATE canvas_tables_static)
 target_compile_features(test_thread_manager_affinity PRIVATE cxx_std_20)
 add_test(NAME thread_manager_affinity_test COMMAND test_thread_manager_affinity)
+add_executable(kept_threads_test tests/kept_threads_test.cpp)
+target_include_directories(kept_threads_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(kept_threads_test PRIVATE cxx_std_20)
+add_test(NAME kept_threads_test COMMAND kept_threads_test)
 add_executable(test_thread_manager_free tests/thread_manager_free_test.cpp)
 target_link_libraries(test_thread_manager_free PRIVATE canvas_tables_static)
 target_compile_features(test_thread_manager_free PRIVATE cxx_std_20)
@@ -1972,6 +2075,16 @@ add_test(NAME python_row_plugin_integration_test
 )
 if(WIN32)
   set_tests_properties(python_row_plugin_integration_test PROPERTIES
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:nodus_python_row>"
+  )
+endif()
+add_executable(python_row_results_test tests/python_row_results_test.cpp)
+target_link_libraries(python_row_results_test PRIVATE canvas_tables_static nodus_python_row)
+target_compile_definitions(python_row_results_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
+target_compile_features(python_row_results_test PRIVATE cxx_std_20)
+add_test(NAME python_row_results_test COMMAND python_row_results_test)
+if(WIN32)
+  set_tests_properties(python_row_results_test PROPERTIES
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:nodus_python_row>"
   )
 endif()
@@ -2455,6 +2568,12 @@ target_link_libraries(library_levels_test PRIVATE canvas_tables_static nodus_run
 target_compile_features(library_levels_test PRIVATE cxx_std_20)
 add_dependencies(library_levels_test level_law)
 add_test(NAME library_levels_test COMMAND library_levels_test $<TARGET_FILE:level_law>)
+# The level and budget set on the library's table, seen by the jobs it hands out in a running graph.
+add_executable(library_stress_test tests/library_stress_test.cpp src/headless/nodus_headless_abi.cpp)
+target_compile_definitions(library_stress_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_link_libraries(library_stress_test PRIVATE canvas_tables_static nodus_runtime ${NODUS_LINK_LIBS})
+target_compile_features(library_stress_test PRIVATE cxx_std_20)
+add_test(NAME library_stress_test COMMAND library_stress_test)
 # Archive replay issues the same bounded library request and settlement packets.
 add_executable(archive_replay_test tests/archive_replay_test.cpp module_library/source/tools/archive_replay.cpp)
 target_include_directories(archive_replay_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)

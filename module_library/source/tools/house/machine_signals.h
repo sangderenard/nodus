@@ -24,6 +24,7 @@ inline bool key_held(const KeySet& keys, int code) {
 inline constexpr int key_a=4, key_c=6, key_d=7, key_e=8, key_n=17, key_s=22, key_w=26, key_space=44,
                      key_lctrl=224, key_lshift=225, key_rctrl=228, key_rshift=229;
 // The camera's keys, as the old desktop window had them: V the finder, [ ] its focus, comma and period its iris.
+inline constexpr int key_1=30, key_0=39;   // the number row in order: 1 to 9, then 0
 inline constexpr int key_p=19, key_v=25, key_leftbracket=47, key_rightbracket=48, key_comma=54, key_period=55;
 // What the player's hand did to the camera since the last packet: the wheel, P, the focus and iris keys, and how often
 // the finder was pressed. With the finder open the steps turn the Player Camera's own dials.
@@ -33,6 +34,15 @@ inline constexpr int pad_button_south=0, pad_button_west=2, pad_button_left_stic
 // Action flags; sprint and jump as Walk / Collide's walk reads them, crouch and bend as its posture codes.
 inline constexpr int64_t player_sprint=1, player_jump=2, player_crouch=4, player_bend=8, player_pickup=16, player_fire=32,
                          player_finder=64;   // goes no further than the Game I/O chip
+// A browser player's choice of a slot, 1 to 10, above the action flags (0 none). It goes no further than the House Map,
+// which orders it of the inventory.
+inline constexpr int player_slot_shift=7;
+inline constexpr int64_t player_slots=10;
+// Or of something they carry, to have in the hand: the item, from 0, above this.
+inline constexpr int64_t player_first_item=16, player_items=int64_t{1}<<20;
+inline constexpr bool player_choice(int64_t c) {
+    return (c>=0&&c<=player_slots)||(c>=player_first_item&&c<player_first_item+player_items);
+}
 
 // Two control frames on one input become one: the newest stick position, look summed, flags combined.
 inline PlayerControl merge_control(PlayerControl into, const PlayerControl& next) {

@@ -6,8 +6,12 @@
 //  3 load in (int64 tensor, the state layout below), 4 state out (int64 tensor), 5 the same state out for the part poses
 //  (a second copy with pickup visibility appended; the inventory_poses row's pin 0), 6 aimed pickup in,
 //  7 unclaimed use out (the same ray returned for doors and curtains), 8 lift key held by pickup actor (uint8),
-//  15 selected item out (int64: the item in the pickup actor's hand, from 1; 0 none), 16 unclaimed fire out
-//  (AdmittedFire: a pull of the pickup actor's that fired nothing, for the tool in the hand).
+//  15 hands out (ActorHand: each actor's at the start, and one when it changes), 16 unclaimed fire out
+//  (AdmittedFire: a pull that fired nothing, for the tool in that actor's hand),
+//  17 whose slots are watched in (int64: the actor from 1; 0 nobody), 18 those slots out (HotbarSlots: when asked for, and
+//  each time they change; nothing while nobody watches),
+//  19 belongings out (int64 tensor, every actor's slots and what they carry, at the start and when it changes; layout at
+//  inventory_belongings).
 // State layout: items, actors, width, then held_by, installed, output_released, tool, requires_tool, tool_wear
 // (one per item each), selected (one per actor), slots (actors × width), workbench (one).
 #include "row_settings.h"
@@ -25,6 +29,24 @@ struct ITool;
 namespace studio::machines {
 struct InventoryOrder { std::int64_t ticket{}, actor{}, action{}, target{}; };
 struct InventoryReceipt { std::int64_t ticket{}, result{}; };
+// The orders that others than the table's own shell send: a slot chosen (target: the slot, from 0), and everything the
+// actor carries put back where it is kept (a visitor who leaves).
+// A carried item taken into the hand (target: the item, from 0) comes into a slot if it has none.
+inline constexpr std::int64_t inventory_choose = 2, inventory_hold = 5, inventory_put_back = 10,
+                              inventory_tell = 11;   // the belongings record told again, to a reader that has just come
+// The belongings record: actors, width, carried; the chosen slot of each actor, from 1; the item in each slot (actors x
+// width), from 1; then for each carried item its actor, its number and the authored item it looks like, all from 1.
+inline constexpr std::size_t inventory_belongings = 3;
+// What one actor has in the hand: the item, from 1; 0 nothing. `here` is 1 for the player at this house's own window, whose
+// uses arrive without an actor (InventoryPickupRay); every other actor's name theirs (ActorUseRay).
+struct ActorHand { std::uint64_t actor{}; std::int64_t item{}; std::uint64_t here{}; };
+// One actor's slots, for a picture of them: the actor and the chosen slot from 1, and in each slot the authored item it
+// looks like, from 1 (a manufactured unit looks like the item it was made as); 0 nothing.
+struct HotbarSlots {
+    std::int64_t actor{}, selected{};
+    std::array<std::int64_t,10> shown{};
+    bool operator==(const HotbarSlots&) const = default;
+};
 enum class InventoryField : std::uint32_t {
     held_by, installed, output_released, tool, requires_tool, tool_wear, selected, slots, workbench, count
 };
@@ -56,6 +78,23 @@ struct InventoryPickupRay {
 struct ActorUseRay {
     InventoryPickupRay ray{};
     std::uint64_t actor{};
+};
+// Every actor's hand, as a machine that works by the tool held has heard of it.
+class ActorHands {
+public:
+    void hear(const ActorHand& hand) {
+        if (hand.here) here_ = hand.actor;
+        items_[hand.actor] = hand.item;
+    }
+    std::int64_t of(std::uint64_t actor) const {
+        const auto found = items_.find(actor);
+        return found == items_.end() ? 0 : found->second;
+    }
+    std::optional<std::uint64_t> here() const { return here_; }
+    std::int64_t mine() const { return here_ ? of(*here_) : 0; }
+private:
+    std::map<std::uint64_t,std::int64_t> items_;
+    std::optional<std::uint64_t> here_;
 };
 struct InventoryPickupTarget {
     std::int32_t pose{-1};

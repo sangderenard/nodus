@@ -131,6 +131,14 @@ struct BufferValue {
     std::vector<std::string> shape_source;
     std::vector<uint32_t> shape_source_axis;
     std::string column;   // the request's column this value is (a COLUMN record), empty when none was given
+    int32_t port_dtype = 0;      // a PORT record: the row's port is this dtype and the program's buffer is nodus_dtype
+    std::string passed_from;     // a PASS record: this output is that input's value; the program has no buffer for it
+    bool bytes = false;          // PORT "bytes": the port is a uint8 tensor or a field's memory; the program has an i64 for each byte
+    std::string length;          // LENGTH, OWNED: the cell that says how long a bytes output is
+    std::string capacity;        // OWNED: the program made the output's memory, this long, and its buffer holds the address
+    bool unused = false;         // UNUSED: an input the program has no buffer for
+    int32_t port() const { return port_dtype ? port_dtype : nodus_dtype; }
+    bool carried() const { return port_dtype != 0 || !passed_from.empty(); }   // taken to its port after the call
 };
 
 struct BufferExtent {
@@ -150,6 +158,7 @@ struct BufferAbiDoc {
     std::vector<BufferValue> values;
     std::vector<std::string> buffer_order;
     std::vector<BufferExtent> extent_order;
+    std::string release;         // gives the memory of OWNED outputs back to the program
 };
 
 std::string lowercase(std::string value) {
@@ -173,6 +182,12 @@ int32_t buffer_dtype_id(const std::string& spelling) {
     if (dtype == "u64" || dtype == "uint64") return 14;
     if (dtype == "bool") return 15;
     return 0;
+}
+
+// Whether a port of one dtype can be given a program's value of another (a PORT record).
+bool port_takes(int32_t port, int32_t value) {
+    const auto real = [](int32_t d) { return d == 1 || d == 2; };
+    return port != 0 && value != 0 && port != 15 && (real(port) || !real(value));
 }
 
 const BufferValue* find_buffer_value(const BufferAbiDoc& doc, const std::string& ssa_id) {
@@ -299,6 +314,71 @@ bool parse_buffer_abi(const fs::path& path, BufferAbiDoc* out, std::string* err)
                 return false;
             }
             value->column = column;
+        } else if (tag == "PORT") {
+            // PORT "<ssa id>" "<dtype>": an OUTPUT whose port has another dtype than the program's buffer, taken there as
+            // a Python row's result is (python_row_tool.cpp from_python): any number to a float, an integer to an
+            // integer that can hold it, and nothing else. PORT "<ssa id>" "bytes": an INPUT or OUTPUT of i64 that is bytes.
+            std::string id, dtype, trailing;
+            ss >> std::quoted(id) >> std::quoted(dtype);
+            BufferValue* value = find_buffer_value(doc, id);
+            if (doc.version >= 2 && ss && dtype == "bytes" && value && !value->bytes && !value->port_dtype &&
+                value->role != BufferValue::Role::Workspace && value->nodus_dtype == 6 && value->shape.size() == 1 && !(ss >> trailing)) {
+                value->bytes = true;
+                continue;
+            }
+            const int32_t port = buffer_dtype_id(dtype);
+            if (doc.version < 2 || !ss || !value || value->role != BufferValue::Role::Output || value->port_dtype ||
+                !port_takes(port, value->nodus_dtype) || (ss >> trailing)) {
+                *err = "line " + std::to_string(line_no) + ": malformed PORT (an OUTPUT's port dtype, once, that can take its value)";
+                return false;
+            }
+            value->port_dtype = port;
+        } else if (tag == "PASS") {
+            // PASS "<output id>" FROM "<id>": the row gives an input back, or one result twice, and the program has one
+            // buffer for both.
+            std::string id, from, source, trailing;
+            ss >> std::quoted(id) >> from >> std::quoted(source);
+            BufferValue* value = find_buffer_value(doc, id);
+            const BufferValue* input = find_buffer_value(doc, source);
+            if (doc.version < 2 || !ss || from != "FROM" || !value || !input || value->role != BufferValue::Role::Output ||
+                input->role == BufferValue::Role::Workspace || !input->passed_from.empty() || !value->passed_from.empty() ||
+                value->nodus_dtype != input->nodus_dtype || value->shape != input->shape ||
+                (!input->bytes && std::count(input->dynamic_shape.begin(), input->dynamic_shape.end(), true)) || (ss >> trailing)) {
+                *err = "line " + std::to_string(line_no) + ": malformed PASS (an OUTPUT and the value of its dtype and fixed shape)";
+                return false;
+            }
+            value->passed_from = source;
+        } else if (tag == "LENGTH" || tag == "OWNED") {
+            // LENGTH "<output id>" FROM "<cell id>": how long a bytes output is, of the room its shape gives it.
+            // OWNED "<output id>" LENGTH "<cell id>" CAPACITY "<cell id>": its buffer is the address of the program's own memory.
+            std::string id, word, length, capacity, trailing;
+            ss >> std::quoted(id) >> word >> std::quoted(length);
+            bool good = static_cast<bool>(ss) && word == (tag == "LENGTH" ? "FROM" : "LENGTH");
+            if (tag == "OWNED") { ss >> word >> std::quoted(capacity); good = good && ss && word == "CAPACITY"; }
+            BufferValue* value = find_buffer_value(doc, id);
+            const auto cell = [&](const std::string& name) {
+                const BufferValue* c = find_buffer_value(doc, name);
+                return c && c->role == BufferValue::Role::Workspace && c->nodus_dtype == 6 &&
+                       std::all_of(c->shape.begin(), c->shape.end(), [](uint64_t n) { return n == 1; });
+            };
+            if (doc.version < 2 || !good || !value || value->role != BufferValue::Role::Output || !value->bytes || !value->passed_from.empty() ||
+                !value->length.empty() || !cell(length) || (tag == "OWNED" && !cell(capacity)) || (ss >> trailing)) {
+                *err = "line " + std::to_string(line_no) + ": malformed " + tag + " (a bytes OUTPUT, after its PORT, once, and i64 cells of the program)";
+                return false;
+            }
+            value->length = length;
+            value->capacity = capacity;
+        } else if (tag == "UNUSED") {
+            std::string id, trailing;
+            ss >> std::quoted(id);
+            BufferValue* value = find_buffer_value(doc, id);
+            if (doc.version < 2 || !ss || !value || value->role != BufferValue::Role::Input || (ss >> trailing)) {
+                *err = "line " + std::to_string(line_no) + ": malformed UNUSED (an INPUT the program does not take)";
+                return false;
+            }
+            value->unused = true;
+        } else if (tag == "RELEASE") {
+            ss >> std::quoted(doc.release);
         } else if (tag == "BUFFER") {
             std::string id;
             ss >> std::quoted(id);
@@ -408,13 +488,14 @@ bool parse_buffer_abi(const fs::path& path, BufferAbiDoc* out, std::string* err)
         *err = "descriptor requires at least one OUTPUT value";
         return false;
     }
-    if (doc.buffer_order.size() != doc.values.size()) {
-        *err = "BUFFER order must name every VALUE exactly once";
+    const auto apart = std::count_if(doc.values.begin(), doc.values.end(), [](const BufferValue& v) { return v.unused || !v.passed_from.empty(); });
+    if (doc.buffer_order.size() + static_cast<size_t>(apart) != doc.values.size()) {
+        *err = "BUFFER order must name every VALUE that is not passed or unused exactly once";
         return false;
     }
     std::vector<std::string> seen;
     for (const auto& id : doc.buffer_order) {
-        if (!find_buffer_value(doc, id)) {
+        if (const auto* value = find_buffer_value(doc, id); !value || value->unused || !value->passed_from.empty()) {
             *err = "BUFFER names unknown SSA value '" + id + "'";
             return false;
         }
@@ -435,7 +516,7 @@ bool parse_buffer_abi(const fs::path& path, BufferAbiDoc* out, std::string* err)
     }
     for (auto& value : doc.values) {
         for (size_t axis = 0; axis < value.shape.size(); ++axis) {
-            if (!value.dynamic_shape[axis]) continue;
+            if (!value.dynamic_shape[axis] || !value.capacity.empty() || !value.passed_from.empty()) continue;
             if (value.role == BufferValue::Role::Input &&
                 value.shape_source[axis].empty()) {
                 value.shape_source[axis] = value.ssa_id;
@@ -451,6 +532,21 @@ bool parse_buffer_abi(const fs::path& path, BufferAbiDoc* out, std::string* err)
         }
     }
     (void)input_count;
+    if (std::any_of(doc.values.begin(), doc.values.end(), [](const BufferValue& v) { return v.bytes; })) {
+        for (const auto& value : doc.values) {           // the rows of compiled_payloads.h: numbers and bytes, and the program's cells
+            const bool whole = value.role == BufferValue::Role::Workspace || value.bytes || value.shape.empty();
+            const BufferValue* from = value.passed_from.empty() ? nullptr : find_buffer_value(doc, value.passed_from);
+            if (!whole || value.nodus_dtype == 0 || (value.role == BufferValue::Role::Workspace && std::count(value.dynamic_shape.begin(), value.dynamic_shape.end(), true)) ||
+                (from && from->bytes != value.bytes)) {
+                *err = "'" + value.ssa_id + "' is no number, bytes or cell of a row with a bytes port";
+                return false;
+            }
+        }
+    }
+    if (doc.release.empty() != std::none_of(doc.values.begin(), doc.values.end(), [](const BufferValue& v) { return !v.capacity.empty(); })) {
+        *err = "RELEASE goes with an OWNED output, and an OWNED output with a RELEASE";
+        return false;
+    }
     *out = std::move(doc);
     return true;
 }
@@ -1051,6 +1147,28 @@ const char* object_storage(int32_t nodus_dtype, uint64_t* itemsize) {
     }
 }
 
+// The C++ type of a buffer dtype's element, as port_value reads and writes it.
+const char* element_type(int32_t nodus_dtype) {
+    switch (nodus_dtype) {
+        case 1: return "float";
+        case 2: return "double";
+        case 3: return "int8_t";
+        case 4: return "int16_t";
+        case 5: return "int32_t";
+        case 6: return "int64_t";
+        case 12: return "uint16_t";
+        case 13: return "uint32_t";
+        case 14: return "uint64_t";
+        default: return "uint8_t";
+    }
+}
+
+// An output the wrapper takes to its port after the call (PORT, PASS): the statement's condition, true when it fits.
+std::string carry(const BufferAbiDoc& doc, size_t i, const std::string& to, const std::string& from, const std::string& count) {
+    const auto& value = doc.values[i];
+    return "port_value<" + std::string(element_type(value.port())) + ", " + element_type(value.nodus_dtype) + ">(" + to + ", " + from + ", " + count + ")";
+}
+
 // Object mode (owner design 2026-12-10, table_object.h): every row of a table with a representative class reads and
 // writes the object's fields by name. A compiled row whose every value is a named column of fixed shape (and needs
 // no workspace) can run on those fields in place: value i is the field named by its column, or by the name the
@@ -1064,7 +1182,7 @@ void emit_object_mode(std::ostringstream& ss, const BufferAbiDoc& doc, const std
     for (const auto& value : doc.values) {
         uint64_t itemsize = 0;
         eligible = eligible && !value.column.empty() && value.role != BufferValue::Role::Workspace &&
-                   object_storage(value.nodus_dtype, &itemsize) != nullptr;
+                   object_storage(value.port(), &itemsize) != nullptr;
         for (bool dynamic : value.dynamic_shape) eligible = eligible && !dynamic;
     }
     if (!eligible) {
@@ -1101,17 +1219,16 @@ void emit_object_mode(std::ostringstream& ss, const BufferAbiDoc& doc, const std
           "        for (uint32_t k = 0; k < count; ++k) {\n"
           "            std::string column, field;\n"
           "            if (!str(column) || !str(field)) return false;\n"
-          "            size_t i = 0;\n"
-          "            while (i < fields.size() && column != kColumns[i]) ++i;\n"
-          "            if (i == fields.size()) return false;   // not a column of this row\n"
-          "            fields[i] = field;\n        }\n"
+          "            bool known = false;   // an input and an output may be one column\n"
+          "            for (size_t i = 0; i < fields.size(); ++i) if (column == kColumns[i]) { fields[i] = field; known = true; }\n"
+          "            if (!known) return false;   // not a column of this row\n        }\n"
           "        fields_ = fields;\n        return true;\n    }\n";
     ss << "    int run_on_object(ToolStackContext& ctx) {\n";
     ss << "        const ToolTableObject& object = *ctx.object;\n";
     ss << "        static constexpr std::array<const char*, " << n << "> kStorage = {";
     for (size_t i = 0; i < n; ++i) {
         uint64_t itemsize = 0;
-        ss << (i ? ", " : "") << "\"" << object_storage(doc.values[i].nodus_dtype, &itemsize) << "\"";
+        ss << (i ? ", " : "") << "\"" << object_storage(doc.values[i].port(), &itemsize) << "\"";
     }
     ss << "};\n";
     ss << "        static constexpr std::array<uint64_t, " << n << "> kCount = {";
@@ -1124,13 +1241,17 @@ void emit_object_mode(std::ostringstream& ss, const BufferAbiDoc& doc, const std
     ss << "        static constexpr std::array<uint64_t, " << n << "> kItem = {";
     for (size_t i = 0; i < n; ++i) {
         uint64_t itemsize = 0;
-        object_storage(doc.values[i].nodus_dtype, &itemsize);
+        object_storage(doc.values[i].port(), &itemsize);
         ss << (i ? ", " : "") << itemsize << "ull";
     }
     ss << "};\n";
     ss << "        static constexpr std::array<bool, " << n << "> kOutput = {";
     for (size_t i = 0; i < n; ++i) ss << (i ? ", " : "") << (doc.values[i].role == BufferValue::Role::Output ? "true" : "false");
     ss << "};\n";
+    // A result that does not fit its port refuses the whole turn, as a Python row's does, so with one to carry there
+    // every output waits in scratch until all of them fit.
+    const bool carried = std::any_of(doc.values.begin(), doc.values.end(), [](const BufferValue& v) { return v.carried(); });
+    ss << "        static constexpr bool kCarried = " << (carried ? "true" : "false") << ";\n";
     ss << "        std::array<void*, " << n << "> data{};\n"
           "        size_t found = 0;\n"
           "        for (size_t i = 0; i < data.size(); ++i) {\n"
@@ -1152,9 +1273,14 @@ void emit_object_mode(std::ostringstream& ss, const BufferAbiDoc& doc, const std
           "        std::array<std::vector<unsigned char>, " << n << "> scratch;\n"
           "        for (size_t i = 0; i < data.size(); ++i) {\n"
           "            if (!kOutput[i]) continue;\n"
+          "            if (kCarried) { scratch[i].resize(static_cast<size_t>(kCount[i] * kItem[i])); data[i] = scratch[i].data(); continue; }\n"
           "            for (size_t j = 0; j < data.size(); ++j) if (!kOutput[j] && data[j] == target[i]) {\n"
           "                scratch[i].resize(static_cast<size_t>(kCount[i] * kItem[i])); data[i] = scratch[i].data(); break; }\n"
           "        }\n";
+    const auto count_of = [&](size_t i) { uint64_t c = 1; for (auto e : doc.values[i].shape) c *= e; return std::to_string(c) + "ull"; };
+    for (size_t i = 0; i < n; ++i)
+        if (doc.values[i].port_dtype && doc.values[i].passed_from.empty())
+            ss << "        std::vector<" << element_type(doc.values[i].nodus_dtype) << "> native_" << i << "(" << count_of(i) << "); data[" << i << "] = native_" << i << ".data();\n";
     ss << "        std::array<void*, " << buffer_indices.size() << "> buffers = {";
     for (size_t i = 0; i < buffer_indices.size(); ++i) ss << (i ? ", " : "") << "data[" << buffer_indices[i] << "]";
     ss << "};\n";
@@ -1175,9 +1301,60 @@ void emit_object_mode(std::ostringstream& ss, const BufferAbiDoc& doc, const std
           "        entry_(buffers.data(), extents.empty() ? nullptr : extents.data());\n"
           "        if (validation_take_) { const uint32_t code = validation_take_(); if (code != 0) {\n"
           "            fprintf(stderr, \"[imported-buffer:" << sym << "] runtime validation failed with code %u\\n\", code); return -1; } }\n"
-          "        for (size_t i = 0; i < data.size(); ++i)\n"
+          ;
+    for (size_t i = 0; i < n; ++i) {
+        const auto& value = doc.values[i];
+        if (!value.carried()) continue;
+        const size_t from = value.passed_from.empty() ? i : buffer_value_index(doc, value.passed_from);
+        ss << "        if (!" << carry(doc, i, "scratch[" + std::to_string(i) + "].data()", "data[" + std::to_string(from) + "]", count_of(i))
+           << ") { fprintf(stderr, \"[imported-buffer:" << sym << "] output %s does not fit its port\\n\", fields_[" << i << "].c_str()); return -1; }\n";
+    }
+    ss << "        for (size_t i = 0; i < data.size(); ++i)\n"
           "            if (!scratch[i].empty()) std::memcpy(target[i], scratch[i].data(), scratch[i].size());\n"
           "        return 1;\n    }\n";
+}
+
+// The turn of a row with a bytes port: what its program's buffers are, for compiled_payloads.h.
+void emit_payload_turn(std::ostringstream& ss, const BufferAbiDoc& doc, const std::vector<size_t>& inputs,
+                       const std::vector<size_t>& outputs, const std::vector<size_t>& buffers) {
+    const auto input_of = [&](size_t value) { return static_cast<int>(std::find(inputs.begin(), inputs.end(), value) - inputs.begin()); };
+    const auto count_of = [](const BufferValue& v) { uint64_t n = 1; for (const auto e : v.shape) n *= e; return n; };
+    const auto place_of = [&](const std::string& id) { return id.empty() ? -1 : static_cast<int>(buffer_value_index(doc, id)); };
+    ss << "    void execute_stack(ToolStackContext& ctx) override {\n        namespace row = nodus::row_payloads;\n";
+    for (const auto& [name, ports] : {std::pair{"kIn", &inputs}, std::pair{"kOut", &outputs}}) {
+        ss << "        static const std::vector<row::Port> " << name << " = {";
+        for (const size_t i : *ports) {
+            const auto& v = doc.values[i];
+            ss << "{\"" << escape_cpp_string(v.column.empty() ? v.ssa_id : v.column) << "\", " << (v.bytes ? 7 : v.port()) << ", " << (v.bytes ? "true" : "false") << "}, ";
+        }
+        ss << "};\n";
+    }
+    ss << "        static const std::vector<row::Value> kValues = {";
+    for (size_t i = 0; i < doc.values.size(); ++i) {
+        const auto& v = doc.values[i];
+        const bool own = !v.capacity.empty(), apart = v.unused || !v.passed_from.empty();      // of no buffer: nothing is laid out for it
+        const bool runs = !own && !apart && v.bytes && v.dynamic_shape[0];
+        ss << "{" << (own ? 14 : v.nodus_dtype) << ", " << (runs ? 0 : own || apart ? 1 : count_of(v)) << "ull, "
+           << (runs ? input_of(buffer_value_index(doc, v.shape_source[0])) : -1) << ", " << (v.role == BufferValue::Role::Input && !v.unused ? input_of(i) : -1) << "}, ";
+    }
+    ss << "};\n        static const std::vector<int> kBuffers = {";
+    for (const size_t i : buffers) ss << i << ", ";
+    ss << "};\n        static const std::vector<row::Extent> kExtents = {";
+    for (const auto& extent : doc.extent_order) {
+        const size_t i = buffer_value_index(doc, extent.ssa_id);
+        const auto& v = doc.values[i];
+        if (extent.kind == BufferExtent::Kind::Rank) ss << "{-1, " << v.shape.size() << "ull}, ";
+        else if (v.bytes) ss << "{" << i << ", 0ull}, ";
+        else ss << "{-1, " << (extent.kind == BufferExtent::Kind::Axis ? v.shape[extent.axis] : count_of(v)) << "ull}, ";
+    }
+    ss << "};\n        static const std::vector<row::Result> kResults = {";
+    for (const size_t i : outputs) {
+        const std::string& from = doc.values[i].passed_from;
+        const size_t at = from.empty() ? i : buffer_value_index(doc, from);
+        ss << "{" << at << ", " << place_of(doc.values[at].length) << ", " << place_of(doc.values[at].capacity) << "}, ";
+    }
+    ss << "};\n        const row::Program<Extent> program{entry_, release_, validation_reset_, validation_take_, kIn, kOut, kValues, kBuffers, kExtents, kResults};\n"
+          "        row::take_turn(ctx, program, id_cstr());\n    }\n";
 }
 
 std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
@@ -1201,6 +1378,7 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
         }
     }
 
+    const bool payloads = std::any_of(doc.values.begin(), doc.values.end(), [](const BufferValue& v) { return v.bytes; });
     const std::string sym = backend_qualified_stem(doc.tool_id, doc.backend);
     std::ostringstream ss;
     ss << "// Generated by artifact_importer -- DO NOT EDIT.\n";
@@ -1212,14 +1390,27 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
     ss << "#include \"common/tensors/abstraction/abstract_tensor_handle.h\"\n";
     ss << "#include \"common/tensors/abstraction/tensor_abi.h\"\n";
     ss << "#include <array>\n#include <cstdint>\n#include <cstdio>\n#include <cstring>\n#include <vector>\n\n";
-    ss << "#include <string>\n";
+    ss << "#include <string>\n#include <type_traits>\n#include <utility>\n";
     ss << "#if defined(_WIN32)\n#ifndef WIN32_LEAN_AND_MEAN\n#define WIN32_LEAN_AND_MEAN\n#endif\n#include <windows.h>\n#else\n#include <dlfcn.h>\n#endif\n\n";
+    if (payloads) ss << "#include \"compiled_payloads.h\"\n";
     ss << "namespace {\n";
+    if (!payloads && std::any_of(doc.values.begin(), doc.values.end(), [](const BufferValue& v) { return v.carried(); }))
+        ss << "// A program's results as the row's ports hold them; false when an integer does not fit.\n"
+              "template <class To, class From>\n"
+              "bool port_value(void* to, const void* from, uint64_t count) {\n"
+              "    for (uint64_t i = 0; i < count; ++i) {\n"
+              "        From value;\n"
+              "        std::memcpy(&value, static_cast<const unsigned char*>(from) + i * sizeof(From), sizeof(From));\n"
+              "        if constexpr (std::is_integral_v<To>) { if (!std::in_range<To>(value)) return false; }\n"
+              "        const To port = static_cast<To>(value);\n"
+              "        std::memcpy(static_cast<unsigned char*>(to) + i * sizeof(To), &port, sizeof(To));\n"
+              "    }\n    return true;\n}\n";
     emit_buffer_loader_region(ss, sym, doc, artifact_path, library_relative);
     const char* extent_type = doc.extent_dtype == "i32" ? "int32_t" : "int64_t";
     ss << "using Extent = " << extent_type << ";\n";
     ss << "using EntryFn = void (*)(void**, Extent*);\n";
     ss << "using ValidationResetFn = void (*)();\n";
+    if (payloads) ss << "using ReleaseFn = void (*)(void**);\n";
     ss << "using ValidationTakeFn = uint32_t (*)();\n";
     ss << "class ImportedBufferTool_" << sym << " final : public ITool {\npublic:\n";
     ss << "    const char* id_cstr() const noexcept override { return \""
@@ -1237,6 +1428,9 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
        << "] entry symbol not found: " << escape_cpp_string(doc.entry) << "\\n\");\n";
     ss << "                validation_reset_ = reinterpret_cast<ValidationResetFn>(ImportedLib_" << sym << "_symbol(module_, \"turing_validation_error_reset\"));\n";
     ss << "                validation_take_ = reinterpret_cast<ValidationTakeFn>(ImportedLib_" << sym << "_symbol(module_, \"turing_validation_error_take\"));\n";
+    if (payloads && !doc.release.empty())
+        ss << "                release_ = reinterpret_cast<ReleaseFn>(ImportedLib_" << sym << "_symbol(module_, \"" << escape_cpp_string(doc.release) << "\"));\n"
+              "                if (!release_) { fprintf(stderr, \"[imported-buffer:" << sym << "] release symbol not found\\n\"); entry_ = nullptr; }\n";
     ss << "                if ((validation_reset_ == nullptr) != (validation_take_ == nullptr)) {\n"
           "                    fprintf(stderr, \"[imported-buffer:" << sym
        << "] incomplete validation-error ABI; disabling it\\n\");\n"
@@ -1253,6 +1447,10 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
     ss << "        if (idx == 0) return ToolPortSpec{ToolPortKind::Argument, " << input_indices.size() << "};\n";
     ss << "        if (idx == 1) return ToolPortSpec{ToolPortKind::Return, " << output_indices.size() << "};\n";
     ss << "        return ToolPortSpec{};\n    }\n";
+    if (payloads) {
+        ss << "    ToolTensorRole tensor_role() const override { return ToolTensorRole::Borrower; }\n";
+        emit_payload_turn(ss, doc, input_indices, output_indices, buffer_indices);
+    } else {
     // The mint table (research case 6393486c): a compiled row only reads its inputs, so the host may return them to the
     // mint once no stack entry names them; each output is taken from the row's own port "blank" (blank1, ... for
     // further outputs) when the mint has lent one of the right size, and created here otherwise.
@@ -1373,14 +1571,14 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
                       "            if (ctx.row_ports->consume(ctx.row_ports->host, "
                    << (out_pos - output_indices.begin()) << ", &blank, sizeof(blank), &got) && got == sizeof(blank) && blank) {\n"
                       "              NodusTensorDesc bd{}; bool fits = nodus_tensor_describe(blank, &bd) == NODUS_OK && bd.dtype == "
-                   << value.nodus_dtype << " && bd.rank == " << rank << "u;\n"
+                   << value.port() << " && bd.rank == " << rank << "u;\n"
                       "              for (uint32_t a = 0; fits && a < " << rank << "u; ++a) fits = bd.shape[a] == shape[a];\n"
                       "              if (fits) handles[" << i << "].id = blank;\n"
                       "              else { fprintf(stderr, \"[imported-buffer:" << sym
                    << "] lent blank does not fit output " << i << "; destroyed\\n\"); nodus_tensor_destroy(blank); }\n"
                       "            } }\n";
             }
-            ss << "          if (!handles[" << i << "].id) handles[" << i << "].id = nodus_tensor_create(" << value.nodus_dtype
+            ss << "          if (!handles[" << i << "].id) handles[" << i << "].id = nodus_tensor_create(" << value.port()
                << ", " << rank << ", " << (rank == 0 ? "nullptr" : "shape.data()") << "); }\n";
             ss << "        if (!handles[" << i << "].id) { fail(); return; }\n";
             ss << "        if (nodus_tensor_describe(handles[" << i << "].id, &descs[" << i
@@ -1396,6 +1594,10 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
            << i << "] = true; }\n";
     }
 
+    for (size_t i = 0; i < doc.values.size(); ++i)
+        if (doc.values[i].port_dtype && doc.values[i].passed_from.empty())
+            ss << "        std::vector<" << element_type(doc.values[i].nodus_dtype) << "> native_" << i << "(static_cast<size_t>(descs[" << i
+               << "].element_count)); void* const port_" << i << " = data[" << i << "]; data[" << i << "] = native_" << i << ".data();\n";
     ss << "        std::array<void*, " << buffer_indices.size() << "> buffers = {";
     for (size_t i = 0; i < buffer_indices.size(); ++i) {
         if (i) ss << ", ";
@@ -1422,6 +1624,15 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
     ss << "        entry_(buffers.data(), extents.empty() ? nullptr : extents.data());\n";
     ss << "        if (validation_take_) { const uint32_t validation_code = validation_take_(); if (validation_code != 0) { fprintf(stderr, \"[imported-buffer:"
        << sym << "] runtime validation failed with code %u\\n\", validation_code); fail(); return; } }\n";
+    for (size_t i = 0; i < doc.values.size(); ++i) {
+        const auto& value = doc.values[i];
+        if (!value.carried()) continue;
+        const std::string at = std::to_string(i);
+        const bool passed = !value.passed_from.empty();
+        ss << "        if (!" << carry(doc, i, passed ? "data[" + at + "]" : "port_" + at,
+                                         "data[" + (passed ? std::to_string(buffer_value_index(doc, value.passed_from)) : at) + "]",
+                                         "descs[" + at + "].element_count") << ") { fail(); return; }\n";
+    }
     ss << "        for (size_t i = 0; i < handles.size(); ++i) { if (mapped[i]) { nodus_tensor_unmap(handles[i].id); mapped[i] = false; } }\n";
     ss << "        for (int idx : kWorkspaces) { nodus_tensor_destroy(handles[static_cast<size_t>(idx)].id); handles[static_cast<size_t>(idx)].id = 0; }\n";
     ss << "        int pushed = 0;\n"
@@ -1436,6 +1647,8 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
           "        ctx.succeeded = true;\n"
           "    }\n";
     emit_object_mode(ss, doc, buffer_indices, sym);
+    }
+    if (payloads) ss << "private:\n    ReleaseFn release_ = nullptr;\n";
     ss << "private:\n    void* module_ = nullptr;\n    EntryFn entry_ = nullptr;\n"
           "    ValidationResetFn validation_reset_ = nullptr;\n"
           "    ValidationTakeFn validation_take_ = nullptr;\n};\n} // namespace\n\n";

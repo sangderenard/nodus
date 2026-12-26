@@ -846,7 +846,7 @@ void lay_walk_ai(HouseBuild& h) {
         }
         const int t = h.table(canvas, name);
         h.table_class(canvas, t, std::string("nodus.table-class.v1\nclass ") + class_name + "\n" + kPowerBoardFields);
-        h.power_board(canvas, t, always_on(), {});
+        h.machine_power_board(canvas, t, name, always_on(), {});
         return t;
     };
 

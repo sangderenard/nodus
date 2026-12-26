@@ -258,6 +258,38 @@ struct Target {
     GLenum format{};
 };
 
+void release_target(Gl& gl, Target& t) {
+    if (t.fbo) gl.DeleteFramebuffers(1,&t.fbo);
+    if (t.color) gl.DeleteTextures(1,&t.color);
+    if (t.depth) gl.DeleteTextures(1,&t.depth);
+    t = {};
+}
+void ensure_target(Gl& gl, Target& t, int width, int height, GLenum format) {
+    if (t.fbo && t.width == width && t.height == height && t.format == format) return;
+    release_target(gl,t);
+    gl.GenTextures(1,&t.color);
+    gl.BindTexture(GL_TEXTURE_2D,t.color);
+    gl.TexImage2D(GL_TEXTURE_2D,0,GLint(format),width,height,0,GL_RGBA,GL_FLOAT,nullptr);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    gl.GenTextures(1,&t.depth);
+    gl.BindTexture(GL_TEXTURE_2D,t.depth);
+    gl.TexImage2D(GL_TEXTURE_2D,0,GLint(GL_DEPTH_COMPONENT24),width,height,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,nullptr);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    gl.GenFramebuffers(1,&t.fbo);
+    gl.BindFramebuffer(GL_FRAMEBUFFER,t.fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,t.color,0);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,t.depth,0);
+    t.width = width;
+    t.height = height;
+    t.format = format;
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        release_target(gl,t);
+        throw std::runtime_error("The Phong raster framebuffer is incomplete");
+    }
+}
+
 // ---- the Studio draw: the old Renderer's scene, shadows and materials, on this row's context ---------------------------
 GLuint compile_shader(Gl& gl, GLenum kind, const char* text) {
     const auto shader = gl.CreateShader(kind);
@@ -877,6 +909,16 @@ private:
     int width_{}, height_{};
 };
 
+// What a lamp's shadow picture is of: the counts of the real changes to what casts, the meshes' detail, and whether the
+// occupants are left out.
+struct Casting {
+    std::uint64_t casters{}, avatars{};
+    bool high_detail{}, background{};
+    bool operator==(const Casting&) const = default;
+    // Nothing moved between the two; the detail or the occupants' place in the picture may differ.
+    bool moved_like(const Casting& other) const { return casters == other.casters && avatars == other.avatars; }
+};
+
 // A 24- or 32-bit uncompressed BMP as 8-bit RGBA, top row first (the package's map-screen and slide images).
 // The live shaders (spectral-analyzer live_*.glsl, carried in the package beside studio.*.glsl): the base and the
 // cartoon scene programs, the lamp block's fill, the cartoon's ink pass and the screens, with the tables and targets
@@ -906,7 +948,7 @@ struct LiveShaders {
     std::size_t shadowed{};                // how many of the order have shadow pictures
     std::size_t shadow_face{};             // the next picture to draw, of 6 a lamp
     bool shadows_drawing{};                // a set of pictures is being drawn
-    std::uint64_t shadow_casters{~std::uint64_t{}};   // the casters' revision the pictures being drawn are of
+    std::optional<Casting> shadow_casters;   // what the pictures being drawn, or drawn last, are of
     std::uint64_t shadow_sets{};           // how many whole sets have been drawn
     std::uint64_t filled_shadows{};        // the set the lamp block was filled from, 0 none
 
@@ -1045,7 +1087,7 @@ struct DrawRequest {
     bool static_background{};     // an archive exposure excludes current occupants
     int shader{};                 // a PhongShader a direct view asks for (phong_raster_draw_one); a feed's is its lane's
     int marks{};                  // and a position of phong_mark_mixes, likewise
-    std::uint64_t level{};        // a live feed's: how many of phong_level_drops it leaves out
+    std::uint64_t level{};        // a live feed's: how many of phong_level_steps it is stripped by
     std::optional<std::array<V3,2>> lamp_room;   // a still's: the light of the lamps in this box only (PhotoOrder::studio)
 };
 
@@ -1441,6 +1483,7 @@ public:
     }
     ~Studio() {
         if (sign_texture_) gl_.DeleteTextures(1,&sign_texture_);
+        release_target(gl_,small_);
         if (queries_[0]) gl_.DeleteQueries(GLsizei(queries_.size()),queries_.data());
         for (const GLuint buffer : {instances_buffer_,draws_,visible_draws_,glass_draws_,shadow_draws_,subject_draws_})
             if (buffer) gl_.DeleteBuffers(1,&buffer);
@@ -1612,6 +1655,7 @@ public:
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,subject_draws_);
         gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(subject_opaque_.size()*sizeof(Draw)),subject_opaque_.data(),GL_DYNAMIC_DRAW);
         dirty_ = true;  // other casters: the next draw makes the shadows again, once
+        ++casters_;
     }
     // An instance as the buffer shows it: the transfer blades and key lamps are written there, not in instances_.
     Instance shown_instance(std::size_t at) const {
@@ -1792,9 +1836,19 @@ void main() {
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,visible_draws_);
         gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(visible_.size()*sizeof(Draw)),visible_.data(),GL_DYNAMIC_DRAW);
     }
+    // The picture a smaller frame is drawn into. Making one leaves the texture units as they were.
+    void prepare_small(int width, int height, GLenum format) {
+        if (small_.fbo && small_.width == width && small_.height == height && small_.format == format) return;
+        GLint previous{};
+        gl_.GetIntegerv(0x8069,&previous); // GL_TEXTURE_BINDING_2D
+        ensure_target(gl_,small_,width,height,format);
+        gl_.BindTexture(GL_TEXTURE_2D,GLuint(previous));
+    }
     static bool strips(const DrawRequest& request) {
         return request.level && request.feed >= 0 && !request.panorama && !request.linear;
     }
+    // How many shadow pictures the live feeds' lamps have had drawn.
+    std::uint64_t lamp_shadow_passes() const { return lamp_shadow_passes_; }
     void draw(const DrawRequest& request) {
         if(bound_geometry_ && bound_cpu_poses_.empty())
             throw std::runtime_error("Archive draw requires its exact borrowed pose and mesh metadata");
@@ -1822,8 +1876,13 @@ void main() {
             if (!queries_[0]) gl_.GenQueries(GLsizei(queries_.size()),queries_.data());
             stamp(0);
         }
-        auto& target = *request.target;
-        const int width = request.width, height = request.height;
+        // A level may draw the frame smaller, into a picture of its own that is enlarged into the target at the end.
+        drawn_size_ = strips(request) ? phong_level_steps[std::min(request.level,phong_levels)-1].size : 1.;
+        const bool smaller = drawn_size_ < 1.;
+        const auto part = [&](int whole) { return smaller ? std::max(1,int(std::lround(whole*drawn_size_))) : whole; };
+        const int width = part(request.width), height = part(request.height);
+        if (smaller) prepare_small(width,height,request.target->format);
+        auto& target = smaller ? small_ : *request.target;
         gl_.BindVertexArray(vao_);
         gl_.Enable(GL_DEPTH_TEST);
         gl_.DepthFunc(GL_LESS);
@@ -1849,7 +1908,7 @@ void main() {
         if (panel_.shader >= int(phong_shader_auto)) panel_.shader = int(phong_shader_studio);
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         if (strips(request))
-            for (std::uint64_t k = 0; k < std::min(request.level,phong_levels); ++k) passes_.off_all(phong_level_drops[k]);
+            for (std::uint64_t k = 0; k < std::min(request.level,phong_levels); ++k) passes_.off_all(phong_level_steps[k].drops);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
         if (request.feed != last_feed_) { last_feed_ = request.feed; filter_revision_ = -1.; }
@@ -1857,12 +1916,19 @@ void main() {
         prepare_visible_draws(plan);
         gl_.UseProgram(phong_);
         prepare_displays();
-        const PhongView active{request.eye,unit(request.direction),request.fov,double(width)/std::max(1,height),ev,
+        const PhongView active{request.eye,unit(request.direction),request.fov,double(request.width)/std::max(1,request.height),ev,
                                request.up,request.panorama};
         shadow_passes_ = masked_passes_ = 0;
         stamp(1);
         const auto shadows = prepare_live_shadows(request.changed || dirty_,active,plan,request.feed);
         draw_frame(target,width,height,shadows,plan,active,request.blur,request.linear,request.signs);
+        if (smaller) {
+            gl_.BindFramebuffer(GL_READ_FRAMEBUFFER,small_.fbo);
+            gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER,request.target->fbo);
+            gl_.BlitFramebuffer(0,0,width,height,0,0,request.width,request.height,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+            gl_.BindFramebuffer(GL_FRAMEBUFFER,request.target->fbo);
+            drawn_size_ = 1.;
+        }
         dirty_ = false;
         stamp(6);
         gl_.Finish();
@@ -2271,6 +2337,7 @@ private:
         const std::vector<StudioLight>* lights{};
         std::vector<M4> views;
         std::vector<std::uint32_t> masks;   // each view's casters, one bit a placement (empty: every opaque caster)
+        Casting casting;                    // what casts in them
     };
     struct ScreenTexture { GLuint id{}; int unit{}, width{}, height{}; GLenum internal{}; bool live{}, uploaded{}; };
     struct Blade { std::string panel; std::size_t instance; float center; int last{}; };
@@ -2468,6 +2535,10 @@ private:
     void sync_lights() {
         pose_lights(scene_,pose_table());
     }
+    // What a lamp's shadow picture is of, as it stands now.
+    Casting casting() const {
+        return {casters_,avatar_casters_,high_detail_,avatar_visibility_ == AvatarVisibility::background};
+    }
     double point_shadow_far() const {
         const V3 extent{scene_.maximum[0]-scene_.minimum[0],scene_.maximum[1]-scene_.minimum[1],scene_.maximum[2]-scene_.minimum[2]};
         return std::sqrt(extent[0]*extent[0]+extent[1]*extent[1]+extent[2]*extent[2])+1.;
@@ -2513,8 +2584,12 @@ private:
         // A frame drawn without shadows leaves the sun's map as it was; the next one with them draws it again.
         frame.sun = changed || hull_changed || density_changed || direction_changed || sun_owed_;
         sun_owed_ = frame.sun && !passes_.shadows;
-        // What casts changed (the sun turning is not that): the lamp block's shadow pictures are of the casters.
-        if (changed || hull_changed || density_changed) ++caster_revision_, caster_changed_ = std::chrono::steady_clock::now();
+        // What casts changed (the sun turning, or a photograph drawn between two frames, is not that): the lamps' shadow
+        // pictures are of the casters.
+        const auto now = std::chrono::steady_clock::now();
+        frame.casting = casting();
+        if (!frame.casting.moved_like(casting_seen_)) caster_changed_ = now;
+        casting_seen_ = frame.casting;
         whole_at_once_ = feed < 0;
         frame.wall = frame.projector && (frame.sun || !wall_shadow_ready_);
         const auto& lit = in_.lighting;
@@ -2602,24 +2677,21 @@ private:
                 passes_.shadows && panel_.full_shadows && loc(phong_,"uLiveFirstPoint")>=0 && preview_lights_.size()>fixed ?
                     6*(preview_lights_.size()-fixed):size_t(0));
         if (!passes_.shadows) {
-            if (density_changed) live_sources_valid_ = false;
             frame.sun = frame.wall = false;
             return frame;
         }
         if (frame.sun) frame.views.push_back(sun_);
         if (frame.wall) frame.views.push_back(*wall_);
-        const auto now = std::chrono::steady_clock::now();
-        if (frame.sun) live_shadow_dirty_ = now, live_dirty_ = true;
         const auto first = std::size_t(wall_ ? 2 : 1);
         const auto points = preview_lights_.size() > first ? std::span(preview_lights_).subspan(first) : std::span<const StudioLight>{};
         // Marble Studio Phong reads these pictures and a live shader does not: while one draws the feed they are not
-        // drawn, and what would have redrawn them is kept for the next Studio frame.
+        // drawn, and the next Studio frame finds them of other casters if anything moved meanwhile.
         const bool studio_draws = !live_ || panel_.shader == phong_shader_studio;
-        if (!studio_draws && density_changed) live_sources_valid_ = false;
-        // Keep the complete map during motion and refresh it when casters settle.
+        // Keep the complete map during motion and refresh it when casters settle; another detail of the same casters is
+        // drawn at once.
         if (studio_draws && panel_.full_shadows && !points.empty() && loc(phong_,"uLiveFirstPoint") >= 0 &&
-            (!live_sources_valid_ || density_changed ||
-             (live_dirty_ && now-live_shadow_dirty_ >= std::chrono::milliseconds(150))))
+            (!live_sources_valid_ || (live_casting_ != frame.casting &&
+             (live_casting_.moved_like(frame.casting) || now-caster_changed_ >= std::chrono::milliseconds(150)))))
             append_point_shadow_views(frame.views,points);
         frame.masks = shadow_masks(frame.views);
         return frame;
@@ -2720,7 +2792,8 @@ private:
             if (first_view < frame.views.size()) {
                 for (std::size_t i = first_view; i < frame.views.size(); ++i)
                     shadow_pass(frame.views[i],int(i-first_view),caster_mask(frame.masks,i),live_shadow_texture_,mesh_shadow_size);
-                live_dirty_ = false;
+                live_casting_ = frame.casting;
+                lamp_shadow_passes_ += frame.views.size()-first_view;
             } else for (const auto lamp : live_moved_) {
                 // Only the lamps that moved, every caster, while the rest keep their pictures.
                 if (lamp >= points.size()) continue;
@@ -2728,6 +2801,7 @@ private:
                 append_point_shadow_views(views,points.subspan(lamp,1));
                 for (std::size_t face = 0; face < views.size(); ++face)
                     shadow_pass(views[face],int(6*lamp+face),{},live_shadow_texture_,mesh_shadow_size);
+                lamp_shadow_passes_ += views.size();
             }
             live_moved_.clear();
             gl_.UseProgram(phong_);
@@ -3069,7 +3143,8 @@ void main(){
             auto project=[&](int k){return m[k]*p[0]+m[k+4]*(p[1]+1.73)+m[k+8]*p[2]+m[k+12];};
             const double z=project(3);
             if (z<.21 || z>15.) continue;
-            const int scale=height>=640 && z<4. ? 2 : 1;
+            // Whole pixels for each of the sign's, so a frame drawn smaller has signs as large or larger, and legible.
+            const int scale=int(std::ceil((height>=640*drawn_size_ && z<4. ? 2 : 1)*drawn_size_));
             const int x=int(std::round((1.+project(0)/z)*width*.5))-w*scale/2;
             const int y=int(std::round((1.+project(1)/z)*height*.5))-h*scale/2;
             if (x+w*scale<=0 || y+h*scale<=0 || x>=width || y>=height) continue;
@@ -3241,7 +3316,7 @@ void main(){
         double left = all;
         live.shadowed = 0;
         while (live.shadowed < most && left > all*live_lamp_shadow_rest) left -= power(live.lamp_order[live.shadowed++]);
-        live.shadow_casters = ~std::uint64_t{};
+        live.shadow_casters.reset();
         live.shadows_drawing = false;
         live.shadow_sets = live.filled_shadows = 0;
         live.filled = false;
@@ -3259,10 +3334,10 @@ void main(){
             shadow_atlas(live.lamp_shadows,live_lamp_shadow_unit,mesh_shadow_size,int(faces));
             if (gl_.GetError() != GL_NO_ERROR) throw std::runtime_error("Cannot allocate the lamp block's shadow pictures");
         }
-        if (live.shadow_casters != caster_revision_ &&
+        if (live.shadow_casters != casting_seen_ &&
             (whole_at_once_ || !live.shadow_sets ||
              std::chrono::steady_clock::now()-caster_changed_ >= std::chrono::milliseconds(150))) {
-            live.shadow_casters = caster_revision_;
+            live.shadow_casters = casting_seen_;
             live.shadow_face = 0;
             live.shadows_drawing = true;
         }
@@ -3275,6 +3350,7 @@ void main(){
                 append_point_shadow_views(views,std::span<const StudioLight>(&scene_.lights[live.lamp_order[live.shadow_face/6]],1));
             }
             shadow_pass(views[live.shadow_face%6],int(live.shadow_face),{},live.lamp_shadows,mesh_shadow_size);
+            ++lamp_shadow_passes_;
         }
         if (live.shadow_face == faces) {
             live.shadows_drawing = false;
@@ -4031,9 +4107,10 @@ void main() {
     std::unique_ptr<CameraLensPass> lens_;
     std::unique_ptr<LiveShaders> live_;       // the base and cartoon shaders, when the package carries them
     std::uint64_t sky_shadow_draws_{};        // how many times the sky's depth picture has been drawn
-    std::uint64_t caster_revision_{};         // counts the changes to what casts a shadow
     std::uint64_t casters_{1}, avatar_casters_{1};   // counts the real changes to what casts: the house's, the occupants'
     std::vector<CaptureShadows> capture_shadows_;
+    Casting casting_seen_, live_casting_;     // what cast at the last frame, and in the live point lights' pictures
+    std::uint64_t lamp_shadow_passes_{};      // how many shadow pictures the live lamps have had drawn
     std::chrono::steady_clock::time_point caster_changed_{};
     bool whole_at_once_{};                    // a direct view: there is no next frame to finish work in
     std::unique_ptr<Prog> sky_program_, sign_program_;
@@ -4061,9 +4138,10 @@ void main() {
     std::size_t preview_light_limit_{};
     double filter_revision_{-1.}, sky_revision_{-1.}, cloud_revision_{-1.};
     AvatarVisibility avatar_visibility_{AvatarVisibility::all};
-    std::chrono::steady_clock::time_point live_shadow_dirty_{};
+    Target small_;             // a level's smaller picture, before it is enlarged
+    double drawn_size_{1.};    // the share of the picture's width and height this frame is drawn at
     bool dirty_{true}, mesh_changed_{}, high_detail_{}, preview_empty_{true}, live_sources_valid_{},
-         live_dirty_{}, sky_shadow_ready_{}, wall_shadow_ready_{}, sun_owed_{};
+         sky_shadow_ready_{}, wall_shadow_ready_{}, sun_owed_{};
     bool slime_ready_{};
     std::array<GLuint,2> slime_vaos_{};
     std::array<GLuint,4> slime_buffers_{};
@@ -4384,37 +4462,8 @@ private:
         }
         return id;
     }
-    void release(Target& t) {
-        if (t.fbo) gl_.DeleteFramebuffers(1,&t.fbo);
-        if (t.color) gl_.DeleteTextures(1,&t.color);
-        if (t.depth) gl_.DeleteTextures(1,&t.depth);
-        t = {};
-    }
-    void ensure(Target& t, int width, int height, GLenum format) {
-        if (t.fbo && t.width == width && t.height == height && t.format == format) return;
-        release(t);
-        gl_.GenTextures(1,&t.color);
-        gl_.BindTexture(GL_TEXTURE_2D,t.color);
-        gl_.TexImage2D(GL_TEXTURE_2D,0,GLint(format),width,height,0,GL_RGBA,GL_FLOAT,nullptr);
-        gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-        gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-        gl_.GenTextures(1,&t.depth);
-        gl_.BindTexture(GL_TEXTURE_2D,t.depth);
-        gl_.TexImage2D(GL_TEXTURE_2D,0,GLint(GL_DEPTH_COMPONENT24),width,height,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,nullptr);
-        gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
-        gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
-        gl_.GenFramebuffers(1,&t.fbo);
-        gl_.BindFramebuffer(GL_FRAMEBUFFER,t.fbo);
-        gl_.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,t.color,0);
-        gl_.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,t.depth,0);
-        t.width = width;
-        t.height = height;
-        t.format = format;
-        if (gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            release(t);
-            throw std::runtime_error("The Phong raster framebuffer is incomplete");
-        }
-    }
+    void release(Target& t) { release_target(gl_,t); }
+    void ensure(Target& t, int width, int height, GLenum format) { ensure_target(gl_,t,width,height,format); }
 
     Gl gl_;
     std::uintptr_t context_{};

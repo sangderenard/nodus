@@ -40,7 +40,7 @@ if(NODUS_CANVAS_SOURCES)
   # each got their own registry/backend instance, so a tensor handle created
   # on one side silently failed to resolve on the other. See
   # research/12_substrate_blocker.md for the diagnosis.
-  list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]common[/\\\\]tensors[/\\\\]abstraction[/\\\\](tensor_registry|in_memory_backend|tensor_abi|abstract_tensor|abstract_tensor_pool|tensor_math|tensor_calculator_bridge)\\.cpp$")
+  list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]common[/\\\\]tensors[/\\\\]abstraction[/\\\\](tensor_registry|in_memory_backend|tensor_abi|abstract_tensor|abstract_tensor_pool|tensor_math|tensor_math_eigen|tensor_calculator_bridge)\\.cpp$")
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]common[/\\\\]thread_pool\\.cpp$")
   # The tool registry likewise lives once, in nodus_tensor_core.
   list(FILTER NODUS_CANVAS_SOURCES EXCLUDE REGEX "[/\\\\]src[/\\\\]tool_registry\\.cpp$")
