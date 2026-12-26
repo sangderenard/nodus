@@ -215,6 +215,7 @@ void build_timing(HouseBuild&);         // room, desk and render timing cards, s
 void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, the curtain cards
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
 void build_device_peer(HouseBuild&,const std::filesystem::path&); // independent local input/display/audio endpoint
+void build_benches(HouseBuild&);        // map_bench, map_phosphor: a bench of instruments, each its own table, and its tube's screen
 void build_plants(HouseBuild&);         // map_plants: object tables of growing plants, cabled to the walker
 void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
 void build_play_boundary(HouseBuild&);  // the map's native player controls and video transport

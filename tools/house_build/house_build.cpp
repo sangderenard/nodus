@@ -726,8 +726,8 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination) {
 int main(int argc, char** argv) {
     using namespace house_build;
     const std::string_view mode = argc == 6 ? argv[5] : "";
-    if (argc != 5 && !(argc == 6 && (mode == "--network-head" || mode == "--blank-map"))) {
-        std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas> [--network-head | --blank-map]\n");
+    if (argc != 5 && !(argc == 6 && (mode == "--network-head" || mode == "--blank-map" || mode == "--bench"))) {
+        std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas> [--network-head | --blank-map | --bench]\n");
         return 2;
     }
     try {
@@ -749,6 +749,16 @@ int main(int argc, char** argv) {
         if (mode == "--blank-map") {
             save_blank_map(h, argv[4]);
             std::printf("blank map saved: %s\n", argv[4]);
+            return 0;
+        }
+        if (mode == "--bench") {
+            // Its benches alone: no map, no walker, a canvas for an instance of its own.
+            const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)> root(nodus_headless_create(), nodus_headless_destroy);
+            if (!root || !h.has("map_bench")) throw std::runtime_error("No bench to lay");
+            h.top = h.house = root.get();
+            build_benches(h);
+            if (!nodus_headless_save_file(root.get(), argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
+            std::printf("bench saved: %s\n", argv[4]);
             return 0;
         }
         // The machine tables' row products are built under the module library too, not in the package.
@@ -792,6 +802,7 @@ int main(int argc, char** argv) {
             {"timing", build_timing, "build_timing.cpp"},         {"walk", build_walk, "build_walk.cpp"},
             {"offices", build_offices, "build_offices.cpp"},      {"objects", build_objects, "build_objects.cpp"},
             {"fabricators", build_fabricators, "build_fabricators.cpp"}, {"records", build_records, "build_records.cpp"},
+            {"benches", build_benches, "build_compute.cpp"},
             {"plants", build_plants, "build_compute.cpp"},
             {"outdoor cards", build_outdoors_cards, "build_outdoors.cpp"}, {"cables", build_cables, "build_cables.cpp"},
         };

@@ -218,6 +218,7 @@ private:
     int mending_{};                         // looks at a graph that still refuses what it did not before
     Usual first_usual_;                     // before any trial
     int fresh_{};                           // taken since the baseline began
+    int unsettled_{};                       // how often the copy was read again because it was still starting
     int same_{};                            // trials in a row that failed over the same thing,
     std::string failed_;                    // and what it was
     std::vector<graph_view::Table> tables_; // the graph's, from its first reading
@@ -242,7 +243,7 @@ private:
         send(kind, policy::request(tag_, change));
     }
     // ---- the child ---------------------------------------------------------------------------------------------------
-    static constexpr int settling = 8, burst_ticks = 36, copies_usual = 5, pairs = 4, spoilt = 3;
+    static constexpr int settling = 8, burst_ticks = 36, copies_usual = 5, settlings = 4, pairs = 4, spoilt = 3;
     static constexpr double worth = .05, rests_for = 2;     // the least gain that is put on the running graph; a burst's rest, in its own lengths,
     static constexpr double matters = .01;                  // and the least part of the time a tick has: a graph with next to nothing to do is left alone
     static constexpr double held_rests_for = .1;            // and while the graph stands still
@@ -331,7 +332,7 @@ private:
         case Step::list: return kit(1, Kind::pieces);
         case Step::take: return kit(2, Kind::part, int(piece_), part_);
         case Step::thank: return kit(3, Kind::taken);
-        case Step::lay: phase_ = Phase::baseline; fresh_ = 0; before_.clear(); hold_next_ = {}; return;
+        case Step::lay: phase_ = Phase::baseline; fresh_ = unsettled_ = 0; before_.clear(); hold_next_ = {}; return;
         }
     }
     void assembled(Kind kind, const hook::Result& result, const std::vector<std::uint8_t>& b) {
@@ -487,7 +488,14 @@ private:
             before_.push_back(r);
             if (++fresh_ < copies_usual) return;
             usual_ = usual(before_);
-            if (const auto why = unlike(here_, usual_.all); !why.empty()) { end("the copy is not like the graph: " + why); return; }
+            if (const auto why = unlike(here_, usual_.all); !why.empty()) {
+                // A copy begins with what its rows tell each other once at a start: it may settle and be read again, a few times.
+                if (++unsettled_ > settlings) { end("the copy is not like the graph: " + why); return; }
+                say("{\"kind\":\"settling\"}");
+                before_.clear();
+                fresh_ = 0;
+                return;
+            }
             const auto may = candidates(usual_.all);
             auto from = starts();
             for (auto& s : first_to_try(usual_.all, may)) from.push_back(std::move(s));

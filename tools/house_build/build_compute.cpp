@@ -27,6 +27,7 @@
 #include "house/avatar_policy.h"
 #include "house/chicken_flock.h"
 #include "house/plants.h"
+#include "house/phosphor_screen.h"
 #include "house/walk_world.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"
@@ -2897,6 +2898,131 @@ void lay_tones(HouseBuild& h, Kinds& kinds) {
                 "bytes 8 slots 4 type abstract-tensor");
 }
 
+// A bench of instruments (map_bench "<machine>" "<bench file>"; Turing tools/build_machine_bench.py): every instrument is a table on
+// the machine's canvas with its power board and its settings put in as it comes on, every lead a cable, and one crystal sends each
+// socket that nothing is plugged into a silent block every block of the bench's own time. A tube's screen (map_phosphor "<machine>"
+// "<instrument>" <settings>) is a table beside it: the instrument's landings in, its light out as a picture.
+void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, Kinds& kinds) {
+    using namespace nodus::machine;
+    MachineBench bench;
+    std::string error;
+    if (!read_machine_bench(h.packaged(file).string(), bench, &error)) throw std::runtime_error(name + ": " + error);
+    if (!bench.places.empty()) throw std::runtime_error(name + ": its instruments stand on one bench, not in places");
+    auto* canvas = h.machine(h.house, name);
+    const NodusHeadlessFifoConfig fifo{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
+    std::map<std::string, int> table;
+    std::map<std::string, const MachineTable*> design;
+    for (const auto& m : bench.machines) {
+        auto& kind = bench.kinds.at(m.kind);
+        kind.class_text = with_power(kind.class_text);
+        register_kind(kinds, m.table_path, kind, name);
+        const auto identity = name + "/" + m.placement;
+        const int t = add_table_machine(h.top, canvas, kind, identity);
+        table[m.placement] = t;
+        design[m.placement] = &kind;
+        // What it is set to: a saved canvas keeps no field, so its BIOS puts them in each time it comes on.
+        FieldInitSettings start;
+        auto values = kind.values;
+        for (const auto& [field, value] : m.values) values[field] = value;
+        const auto width = [&](const std::string& field) {
+            std::uint64_t count = 0;
+            return nodus_headless_module_object_field(canvas, t, field.c_str(), &count, nullptr) ? std::size_t(count) : 0u;
+        };
+        for (const auto& [field, value] : values)
+            if (const auto count = width(field)) start.set(field, std::vector<double>(count, value));
+        for (const auto& [field, list] : kind.vectors)
+            if (const auto count = width(field)) start.set(field, std::vector<double>(list.begin(), list.begin() + std::ptrdiff_t(std::min(count, list.size()))));
+        std::vector<Row> board{{"power_latch", board_latch()}, flow(h, "flow_break", "powered", 0), flow(h, "flow_if", "boot", 1),
+                               row_of("field_init", start), flow(h, "flow_end")};
+        int at = 0;    // at the head of the table, before its Input rows: what these leave is not under the law's own results
+        for (const auto& r : board) {
+            load_tool(h, r.tool);
+            char why[256]{};
+            if (nodus_headless_insert_row(canvas, t, at, h.tool_ids[r.tool].c_str(), why, sizeof(why)) != at ||
+                (!r.settings.empty() && !nodus_headless_set_row_state(canvas, t, at, r.settings.data(), r.settings.size())))
+                throw std::runtime_error(identity + ": its power board's " + r.tool + ": " + why);
+            ++at;
+        }
+        if (!nodus_headless_set_module_exec_mode(canvas, t, 3)) throw std::runtime_error(identity + ": cannot run on its own");
+    }
+    std::set<std::pair<std::string, std::string>> fed, led;    // sockets with a lead in them
+    for (const auto& c : bench.cables) {
+        const int from = machine_contact(*design.at(c.from), c.from_socket), to = machine_contact(*design.at(c.to), c.to_socket);
+        if (from < 0 || to < 0) throw std::runtime_error(name + ": a lead without its sockets: " + c.from + "/" + c.from_socket + " > " + c.to + "/" + c.to_socket);
+        edge(canvas, table.at(c.from), from, table.at(c.to), to, fifo);
+        fed.insert({c.to, c.to_socket});
+        led.insert({c.from, c.from_socket});
+    }
+    std::vector<std::pair<int, int>> open;    // sockets with nothing in them
+    for (const auto& m : bench.machines)
+        for (const auto& [socket, field] : design.at(m.placement)->inputs) {
+            (void)field;
+            const int contact = machine_contact(*design.at(m.placement), socket);
+            if (!nodus_headless_set_port_empty(canvas, table.at(m.placement), contact, nodus::kPortEmptyWait)) throw std::runtime_error(name + ": " + socket + " does not wait for its block");
+            if (!fed.contains({m.placement, socket})) open.push_back({table.at(m.placement), contact});
+        }
+    if (open.empty() || open.size() > 64 || !(bench.rate > 0.)) throw std::runtime_error(name + ": no open socket to keep the bench's time");
+    Layout clock, crystal, mint_rows;
+    clock.work.push_back({"timing_system_clock", {}});
+    crystal.work.push_back(row_of("tone_sample_clock", ToneSampleClockSettings{double(bench.frame) / bench.rate, std::int32_t(open.size())}));
+    int clock_row = 0, crystal_row = 0;
+    const int clock_table = board(h, canvas, name + "/clock", cls("BenchClock"), clock, &clock_row);
+    const int crystal_table = board(h, canvas, name + "/crystal", cls("BenchCrystal"), crystal, &crystal_row);
+    edge(canvas, clock_table, pin(clock_row, 0), crystal_table, pin(crystal_row, 0), bytes_fifo(sizeof(double), 2));
+    // A mint lends the blocks, eight wires to a mint.
+    constexpr std::size_t mint_wires = 8;
+    for (std::size_t first = 0; first < open.size(); first += mint_wires) {
+        MintSettings mint;
+        mint.dtype = NODUS_DTYPE_F64;
+        mint.rank = 1;
+        mint.shape = {bench.frame, 0, 0, 0};
+        mint.depth = 4;
+        Layout rows;
+        rows.work.push_back(row_of("tensor_mint", mint));
+        int mint_row = 0;
+        const int mint_table = board(h, canvas, name + "/silence " + std::to_string(first / mint_wires + 1), cls("BenchSilence"), rows, &mint_row);
+        for (std::size_t k = first; k < std::min(open.size(), first + mint_wires); ++k) {
+            edge(canvas, crystal_table, pin(crystal_row, 1 + int(k)), open[k].first, open[k].second, fifo);
+            edge(canvas, mint_table, pin(mint_row, 1 + int(k - first)), crystal_table, pin(crystal_row, 1 + int(open.size() + k)), fifo);
+        }
+    }
+    for (auto& s : h.lines_of("map_phosphor")) {
+        const auto owner = q(s), instrument = q(s), glsl = q(s);
+        if (owner != name) continue;
+        PhosphorScreenSettings screen;
+        s >> screen.span >> screen.texels >> screen.frames >> screen.exposure >> screen.sweep_limit >> screen.graticule >> screen.round;
+        screen.texel_call = q(s);
+        screen.phosphor_call = q(s);
+        std::size_t count = 0;
+        s >> count;
+        for (std::size_t k = 0; s && k < count && k < 64; ++k) { const auto field = q(s); double value{}; s >> value; screen.parameters.emplace_back(field, value); }
+        screen.functions = read_text(h.packaged(glsl));
+        screen.sample_s = 1. / bench.rate;
+        if (!s || !screen.valid() || !table.contains(instrument)) throw std::runtime_error(name + ": an invalid screen for " + instrument);
+        Layout rows;
+        rows.work.push_back(row_of("phosphor_screen", screen));
+        int row = 0;
+        const auto identity = name + "/" + instrument + " screen";
+        const int t = board(h, canvas, identity, cls("PhosphorScreen"), rows, &row);
+        if (!nodus_headless_set_module_exec_mode(canvas, t, 3)) throw std::runtime_error(identity + ": cannot run on its own");
+        for (int k = 0; k < PhosphorScreenSettings::landings; ++k) {
+            const int contact = machine_contact(*design.at(instrument), std::string("screen.") + PhosphorScreenSettings::landing[k]);
+            if (contact < 0) throw std::runtime_error(instrument + " lands no " + PhosphorScreenSettings::landing[k]);
+            edge(canvas, table.at(instrument), contact, t, pin(row, k), fifo);
+            led.insert({instrument, std::string("screen.") + PhosphorScreenSettings::landing[k]});
+        }
+        port_out(canvas, t, pin(row, PhosphorScreenSettings::picture_pin), "screen", tensor_fifo(2, true));   // a face is seen as it is now
+    }
+    // An outlet with nothing in it still gives its signal: a port of the bench, the newest kept. (An Output row without a cable takes
+    // nothing, and the next outlet would send what was meant for it.)
+    for (const auto& m : bench.machines)
+        for (const auto& [socket, field] : design.at(m.placement)->outputs) {
+            (void)field;
+            if (!led.contains({m.placement, socket}))
+                port_out(canvas, table.at(m.placement), machine_contact(*design.at(m.placement), socket), m.placement + "/" + socket, tensor_fifo(2, true));
+        }
+}
+
 // ---- the Resident rack and the SpeakToMe Bridge --------------------------------------------------------------------------------
 void lay_resident(HouseBuild& h) {
     std::string resident_board, projector_board, bridge_card;
@@ -3002,6 +3128,15 @@ void build_compute(HouseBuild& h) {
 
 // Each planting (map_plants) is an object table whose lanes are its plants' segments: gather, the compiled law, bodies. It stands
 // beside the table whose stock its plants follow, or on the map's own canvas.
+void build_benches(HouseBuild& h) {
+    Kinds kinds;
+    for (auto& s : h.lines_of("map_bench")) {
+        const auto name = q(s), file = q(s);
+        if (!s || name.empty() || file.empty()) throw std::runtime_error("A bench needs its machine's name and its file");
+        lay_bench(h, name, file, kinds);
+    }
+}
+
 void build_plants(HouseBuild& h) {
     std::string dll, entry, walker;
     std::vector<std::string> inputs, outputs;

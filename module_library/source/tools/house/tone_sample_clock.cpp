@@ -53,11 +53,12 @@ public:
         const auto& ports = *context.row_ports;
         std::size_t used{};
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);) {
-            if (used != sizeof(sample) || !std::isfinite(sample.seconds)) continue;
+            if (used < sizeof(sample.seconds) || !std::isfinite(sample.seconds)) continue;   // a system clock's reading is its seconds alone
             if (have_last_) owed_ += std::max(0., sample.seconds - last_);
             last_ = sample.seconds;
             have_last_ = true;
         }
+        owed_ = std::min(owed_, late_blocks * period_);
         while (owed_ >= period_) {
             for (; next_ < outputs_; ++next_) {
                 auto& block = held_[static_cast<std::size_t>(next_)];
@@ -74,6 +75,7 @@ public:
         }
     }
 private:
+    static constexpr double late_blocks = 8.;   // time a rest or a full wire cost beyond these is gone, not played faster later
     double period_ = 1.;
     std::int32_t outputs_ = 1;
     std::vector<std::uint64_t> held_ = std::vector<std::uint64_t>(1, 0);
