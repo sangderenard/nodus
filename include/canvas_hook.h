@@ -144,6 +144,14 @@ enum class Op : uint32_t {
     // on for a while, as MeterEdges does. data = the version it has, 8 bytes. value = 1 with a newer one after: its version,
     // 8 bytes, and the entry as JSON; 0 when there is none newer.
     GraphPage = 25,
+    // Root hook. What the cables carry right now (edge_samples.h): the start of the newest packet on each, copied once for each
+    // time this is asked, while the edge meter is on. Costly beside a reading, and it shows what the packets say.
+    // a = columns (16 to 512), b = 0: this tree's own; after the result, the bytes edge_samples.h describes; value = the cables
+    // in them, their numbers those of the graph's readings.
+    // b = 1 is the same with those of the instances this one looks at, and asks them for more for the next six seconds.
+    // b = 2: text = the name this instance gives a linked one, data = that one's answer. b = 3: nothing but the result.
+    // For both, value = the columns wanted of linked instances now, 0 when nobody is looking.
+    EdgeSamples = 26,
     // Root hook: this whole instance as a kit another one lays as a child of its own (graph_tuning.h).
     //   a = 0  text: a folder of this instance's to write its state in on the way. value 1: it is being written.
     //   a = 1  value = how many pieces it has, 0 while it is not ready. After the result, UTF-8 lines: the machine it is

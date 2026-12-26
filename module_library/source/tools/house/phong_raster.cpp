@@ -11,6 +11,7 @@
 #endif
 #include "panorama_projection.h"
 #include "hdr_board.h"
+#include "display_curve.h"
 #include "vcr_capture.h"
 #include "stb_easy_font.h"
 #include "phong_view_packet.h"
@@ -4519,13 +4520,24 @@ std::vector<std::uint8_t> bmp_of(const std::vector<float>& rgba, int width, int 
     file[0] = 'B'; file[1] = 'M';
     u32(2,std::uint32_t(file.size())); u32(10,54); u32(14,40); u32(18,std::uint32_t(width)); u32(22,std::uint32_t(height));
     file[26] = 1; file[28] = 24; u32(34,std::uint32_t(image));
+    std::vector<float> shown(std::size_t(width)*std::size_t(height)*3);
+    for (std::size_t i = 0; i < shown.size(); ++i) shown[i] = std::clamp(rgba[i/3*4+i%3],0.f,1.f);
+    hdr_display::raise(shown,1./2.2);
     for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
-        const float* p = &rgba[(std::size_t(y)*std::size_t(width)+std::size_t(x))*4];
+        const float* p = &shown[(std::size_t(y)*std::size_t(width)+std::size_t(x))*3];
         auto* out = &file[54+std::size_t(y)*pitch+std::size_t(x)*3];
-        for (int c = 0; c < 3; ++c)
-            out[2-c] = std::uint8_t(std::lround(255.*std::pow(std::clamp(double(p[c]),0.,1.),1./2.2)));
+        for (int c = 0; c < 3; ++c) out[2-c] = hdr_display::byte_of(p[c]);
     }
     return file;
+}
+// The screen bytes of a scene-linear RGBA picture (bottom row first, as OpenGL reads it): RGB, top row first.
+std::vector<std::uint8_t> screen_bytes(std::span<const float> rgba, int width, int height, double scale) {
+    std::vector<float> scene(std::size_t(width)*height*3);
+    for (int y=0;y<height;++y) for (int x=0;x<width;++x) for (int c=0;c<3;++c)
+        scene[(std::size_t(y)*width+x)*3+c]=rgba[(std::size_t(height-1-y)*width+x)*4+c];
+    std::vector<std::uint8_t> out(scene.size());
+    hdr_display::sample_all(scene,scale,out);
+    return out;
 }
 // A 24-bit BMP of display-referred 8-bit RGBA pixels, top row first.
 std::vector<std::uint8_t> bmp_of8(const std::vector<std::uint8_t>& rgba, int width, int height) {
@@ -4573,11 +4585,8 @@ std::vector<std::uint8_t> exposed_bytes(std::span<const float> linear,int width,
     }
     const double scale=std::exp2(exposure-.5)/white;
     std::vector<std::uint8_t> pixels(std::size_t(width)*height*channels,255);
-    for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
-        const auto source=(std::size_t(height-1-y)*width+x)*4;
-        const auto target=(std::size_t(y)*width+x)*channels;
-        for (int c=0;c<3;++c) pixels[target+c]=hdr_display::sample(linear[source+c],scale);
-    }
+    const std::vector<std::uint8_t> shown=screen_bytes(linear,width,height,scale);
+    for (std::size_t i=0;i<std::size_t(width)*height;++i) for (int c=0;c<3;++c) pixels[i*channels+c]=shown[i*3+c];
     return pixels;
 }
 
@@ -5929,11 +5938,10 @@ private:
                 const auto& radiance=linear.front();
                 const double scale=std::exp2(draw->ev);
                 captured.resize(radiance.size());
-                for (int y=0;y<height;++y) for (int x=0;x<width;++x) {
-                    const auto source=(std::size_t(height-1-y)*width+x)*4;
-                    const auto pixel=(std::size_t(y)*width+x)*4;
-                    for (int c=0;c<3;++c) captured[pixel+c]=hdr_display::sample(radiance[source+c],scale);
-                    captured[pixel+3]=255;
+                const std::vector<std::uint8_t> shown=screen_bytes(radiance,width,height,scale);
+                for (std::size_t i=0;i<std::size_t(width)*height;++i) {
+                    for (int c=0;c<3;++c) captured[i*4+c]=shown[i*3+c];
+                    captured[i*4+3]=255;
                 }
             } else if(draw->player_focal_mm>0. && draw->player_projection!=panorama::Projection::rectilinear) {
                 const bool sphere=!panorama::perspective_field(draw->player_projection,draw->player_focal_mm,double(width)/height);

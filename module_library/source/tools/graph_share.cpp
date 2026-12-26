@@ -32,6 +32,17 @@ public:
             default: return {};
         }
     }
+    // Saved: whether it may also give what its cables carry. A row without a state gives the graph and its readings only.
+    bool serialize(OutputArchive& out) const override {
+        const uint32_t state[2] = {kMagic, gives_samples_ ? 1u : 0u};
+        return out.write(state, sizeof(state));
+    }
+    bool deserialize(InputArchive& in) override {
+        uint32_t state[2]{};
+        if (!in.read(state, sizeof(state)) || state[0] != kMagic || state[1] > 1) return false;
+        gives_samples_ = state[1] != 0;
+        return true;
+    }
     void execute_stack(ToolStackContext& ctx) override {
         ctx.succeeded = true;
         const auto* ports = ctx.row_ports;
@@ -40,8 +51,14 @@ public:
         size_t got = 0;
         while (ports->consume(ports->host, 0, &h, sizeof(h), &got) && got == sizeof(h)) {
             peer::Look look;
-            if (peer::read_look(h, look)) { look_ = look; wanted_ = true; }
+            if (!peer::read_look(h, look)) {}
+            else if (look.columns) { columns_ = gives_samples_ ? int32_t(look.columns) : 0; sample_tag_ = look.tag; }
+            else { look_ = look; wanted_ = true; }
             nodus_tensor_destroy(h);
+        }
+        if (columns_ && !sampling_ && ports->can_publish(ports->host, 1, 1)) {
+            sampling_ = ask(ports, hook::request(hook::Op::EdgeSamples, sample_tag_, -1, -1, columns_, 0, "", nullptr, 0));
+            if (sampling_) columns_ = 0;
         }
         // One snapshot at a time, and two places free, so a request is never half made.
         if (passing_ >= 0 && !asked_ && ports->can_publish(ports->host, 1, 1))
@@ -63,6 +80,12 @@ public:
             const bool read = nodus_tensor_read(h, 0, &head, sizeof(head)) == int64_t(sizeof(head));
             const bool snapshot = read && head.op == uint32_t(hook::Op::TimingSnapshot);
             const bool passed = read && head.op == uint32_t(hook::Op::PeerGraph) && passing_ >= 0;
+            if (read && head.op == uint32_t(hook::Op::EdgeSamples)) {
+                sampling_ = false;
+                if (head.status == 1 && raw_stack_push_abstract_tensor(stack, {h})) return;
+                nodus_tensor_destroy(h);
+                continue;
+            }
             NodusTensorDesc d{};
             const bool full = passed && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes > sizeof(head);
             if (snapshot || passed) asked_ = false;
@@ -79,7 +102,11 @@ private:
         if (t) nodus_tensor_destroy(t);
         return false;
     }
+    static constexpr uint32_t kMagic = 0x3153474Eu;            // "NGS1"
     const char* id_;
+    bool gives_samples_ = false, sampling_ = false;
+    int32_t columns_ = 0;                                       // asked for and not yet passed on
+    uint64_t sample_tag_ = 0;
     peer::Look look_{};
     bool wanted_ = false, asked_ = false;
     int32_t passing_ = -1;                                      // which of the others is next; -1: none

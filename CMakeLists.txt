@@ -625,6 +625,12 @@ add_executable(tensor_engine_compare_test tests/tensor_engine_compare_test.cpp)
 target_link_libraries(tensor_engine_compare_test PRIVATE nodus_tensor_core)
 add_test(NAME tensor_engine_compare_test COMMAND tensor_engine_compare_test)
 
+# A whole picture's screen bytes through the shared math, against the curve for one value.
+add_executable(display_curve_test tests/display_curve_test.cpp)
+target_include_directories(display_curve_test PRIVATE include module_library/source/tools module_library/source/tools/house)
+target_link_libraries(display_curve_test PRIVATE nodus_tensor_core)
+add_test(NAME display_curve_test COMMAND display_curve_test)
+
 add_executable(tensor_calculator_bridge_test
   tests/tensor_calculator_bridge_test.cpp
 )
@@ -1101,6 +1107,13 @@ target_include_directories(sound_network_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_link_libraries(sound_network_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(sound_network_test PUBLIC cxx_std_20)
 target_compile_definitions(sound_network_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+# Lays a row program that Turing wrote (tables of tensor rows), saves it as a canvas or checks it against its answers.
+add_executable(nodus_tensor_program tools/tensor_program/tensor_program.cpp)
+target_include_directories(nodus_tensor_program PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(nodus_tensor_program PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(nodus_tensor_program PUBLIC cxx_std_20)
+target_compile_definitions(nodus_tensor_program PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
 add_executable(graph_run_report_test tests/graph_run_report_test.cpp)
 target_include_directories(graph_run_report_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_features(graph_run_report_test PUBLIC cxx_std_20)

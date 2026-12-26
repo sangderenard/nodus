@@ -5,6 +5,9 @@
 //   GET /graph       the page. It is in this library, so it loads whatever the graph is doing.
 //   GET /api/graph   the graph's latest reading as JSON; ?every=<seconds> between readings, ?have=<version> gives 204 while
 //                    that is the latest. Any path before these two is ignored, so a front may put the page where it likes.
+//   GET /graph-data  what the cables carry right now (edge_samples.h) as JSON; ?columns=<16 to 512>, ?have=<version> as above. This
+//                    slows the graph and shows its packets, so it is for this machine only: whatever a front passed on is
+//                    refused, and a front that checks who asks (Meowdoku, for signed-in people) asks for it itself.
 //
 // Ports: "answers" in and "requests" out, cabled to a hook port of the top canvas (canvas_hook.h GraphPage). While somebody
 // looks it asks for the next reading; when nobody has for a while it asks for nothing, and the meter's lease runs out.
@@ -12,11 +15,14 @@
 // own. No call here waits.
 #include "canvas_hook.h"
 #include "contract_listener.h"
+#include "edge_samples.h"
 #include "nodus_graph_dump.h"
+#include "nodus_graph_samples_page.h"
 #include "nodus_link.h"
 #include "nodus_work_records.h"
 #include "tool_registry.h"
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -29,6 +35,12 @@
 
 namespace nodus::work {
 
+// The page's end with the samples' script (nodus_graph_samples_page.h) as the last of it.
+inline std::string with_samples(std::string tail) {
+    const auto end = tail.rfind("</script>");
+    return end == std::string::npos ? tail : tail.insert(end, house_load::graph_samples_page);
+}
+
 class GraphPageTool final : public ITool {
     using Clock = std::chrono::steady_clock;
     using Wire = contracts::WireSocket;
@@ -36,7 +48,7 @@ class GraphPageTool final : public ITool {
 public:
     GraphPageTool() {
         const std::string before = std::string(house_load::GraphDump::page_head), after = std::string(house_load::GraphDump::pages_end) +
-            house_load::graph_edges_page + house_load::graph_buds_page + house_load::GraphDump::page_tail;
+            house_load::graph_edges_page + house_load::graph_buds_page + with_samples(house_load::GraphDump::page_tail);
         uint64_t name = 1469598103934665603ull;     // the page's own script, named by what it is: a page open since another build loads itself again
         for (const auto* s : {&before, &after}) for (const char c : *s) name = (name ^ uint8_t(c)) * 1099511628211ull;
         char hex[24];
@@ -87,6 +99,7 @@ public:
         listen_here();
         serve();
         ask(*ports);
+        ask_samples(*ports);
     }
 
 private:
@@ -105,6 +118,11 @@ private:
     uint64_t version_ = 0, tag_ = 0, held_ = 0;
     bool asked_ = false;
     Clock::time_point asked_at_{}, answered_{};
+    Bytes samples_;                                 // what the cables carry, while somebody looks at that
+    int columns_ = 0;
+    uint64_t sample_version_ = 0, sample_tag_ = 0;
+    bool sampling_ = false;
+    Clock::time_point sampled_at_{}, sampled_for_{};
 
     void close() {
         for (auto& v : visits_) contracts::platform::close_socket(v.s);
@@ -124,6 +142,15 @@ private:
             canvas_hook::Result r;
             if (given.dtype != NODUS_DTYPE_U8 || given.bytes.size() < sizeof(r)) continue;
             std::memcpy(&r, given.bytes.data(), sizeof(r));
+            if (r.op == uint32_t(canvas_hook::Op::EdgeSamples)) {
+                if (r.tag != sample_tag_ || !sampling_) continue;
+                sampling_ = false;
+                std::vector<edge_samples::Feed> feeds;
+                if (r.status != 1 || !edge_samples::decode(given.bytes.data() + sizeof(r), given.bytes.size() - sizeof(r), feeds)) continue;
+                samples_ = std::make_shared<const std::string>(edge_samples::to_json(feeds));
+                ++sample_version_;
+                continue;
+            }
             if (r.tag != tag_ || !asked_) continue;
             asked_ = false;
             answered_ = Clock::now();
@@ -142,6 +169,18 @@ private:
         held_ = link::handle_of(bytes_tensor(bytes));
         asked_ = held_ != 0; asked_at_ = now;
         if (held_ && ports.publish(ports.host, 1, &held_, sizeof(held_))) held_ = 0;
+    }
+    // Asked for only while somebody has just asked here, and one at a time, however many they are.
+    void ask_samples(const ToolRowPortAccess& ports) {
+        const auto now = Clock::now();
+        if (!columns_) return;
+        if (now - sampled_for_ > std::chrono::seconds(3)) { columns_ = 0; samples_.reset(); return; }
+        if (held_ || (sampling_ && now - sampled_at_ < std::chrono::seconds(3)) || now - sampled_at_ < std::chrono::milliseconds(200)) return;
+        const auto bytes = canvas_hook::request(canvas_hook::Op::EdgeSamples, ++sample_tag_, -1, -1, columns_, 1, {}, nullptr, 0);
+        const uint64_t h = link::handle_of(bytes_tensor(bytes));
+        sampled_at_ = now;
+        sampling_ = h && ports.publish(ports.host, 1, &h, sizeof(h));
+        if (h && !sampling_) nodus_tensor_destroy(h);
     }
 
     // ---- the visitors ------------------------------------------------------------------------------------------------
@@ -218,16 +257,36 @@ private:
         if (const auto q = target.find('?'); q != std::string::npos) { query = "&" + target.substr(q + 1); target.resize(q); }
         const auto ends = [&](const std::string& end) { return target.size() >= end.size() && !target.compare(target.size() - end.size(), end.size(), end); };
         if (ends("/api/graph")) return reading(v, query);
+        if (target == "/graph-data") return samples(v, query);
         if (ends("/graph") || target == "/") return say(v, "200 OK", "text/html; charset=utf-8", page_);
         say(v, "404 Not Found", "application/json", text("{\"error\":\"Not here\"}"));
     }
+    static std::string asked_for(const std::string& query, const char* name) {
+        const auto at = query.find(std::string("&") + name + "=");
+        if (at == std::string::npos) return {};
+        const auto from = at + std::strlen(name) + 2;
+        return query.substr(from, query.find('&', from) - from);
+    }
+    void samples(Visit& v, const std::string& query) {
+        const auto text = [](const char* s) { return std::make_shared<const std::string>(s); };
+        std::string head = v.head;
+        for (char& c : head) c = char(std::tolower(uint8_t(c)));
+        for (const char* passed : {"\r\nx-forwarded-", "\r\nforwarded:", "\r\nvia:", "\r\norigin:"})
+            if (head.find(passed) != std::string::npos) return say(v, "403 Forbidden", "application/json", text("{\"error\":\"Only on this machine\"}"));
+        const auto wide = asked_for(query, "columns");
+        const int columns = wide.empty() ? 256 : std::atoi(wide.c_str());
+        if (columns < edge_samples::kLeast || columns > edge_samples::kMost) return say(v, "400 Bad Request", "application/json", text("{\"error\":\"16 to 512 columns\"}"));
+        columns_ = columns_ ? std::max(columns_, columns) : columns;
+        sampled_for_ = Clock::now();
+        const auto now = sampled_for_;
+        if (wanted_.empty()) wanted_[2] = now;                               // the meter it is copied by goes on with a reader
+        if (!samples_) return say(v, "202 Accepted", "application/json", text("{\"state\":\"starting\"}"));
+        const auto version = std::to_string(sample_version_);
+        if (asked_for(query, "have") == version) return say(v, "204 No Content", "", {});
+        say(v, "200 OK", "application/json", samples_, "X-Graph-Version: " + version + "\r\n");
+    }
     void reading(Visit& v, const std::string& query) {
-        const auto asked = [&](const char* name) {
-            const auto at = query.find(std::string("&") + name + "=");
-            if (at == std::string::npos) return std::string();
-            const auto from = at + std::strlen(name) + 2;
-            return query.substr(from, query.find('&', from) - from);
-        };
+        const auto asked = [&](const char* name) { return asked_for(query, name); };
         const auto every = asked("every");
         const int seconds = every.empty() ? 2 : std::atoi(every.c_str());
         if (seconds < 1 || seconds > 300)

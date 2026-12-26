@@ -433,6 +433,9 @@ NODUS_HEADLESS_API int32_t nodus_headless_hand_kit(NodusHeadlessGraph* g, const 
 // nothing. Without it nothing is answered. Both are ordinary rows and cables, saved with the canvas; asking again is
 // harmless. `name` is what this instance calls the other in its graph report; period_ms 500 to 600000. 1, or 0 refused.
 NODUS_HEADLESS_API int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char* link_id);
+// The same, and whether that peer may also see what this graph's cables carry (edge_samples.h): the start of their newest packets,
+// copied while it looks. That slows this graph and shows its data, so sharing alone does not allow it.
+NODUS_HEADLESS_API int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on);
 NODUS_HEADLESS_API int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms);
 // Lets the peer of that link tune this graph (include/graph_tuning.h), on a link that is for this alone: one row on a table of its
 // own, "link <id> tuning", which hands on only what tuning needs. folder: where this instance writes its state on the way to the
