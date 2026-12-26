@@ -2526,6 +2526,12 @@ target_link_libraries(library_levels_test PRIVATE canvas_tables_static nodus_run
 target_compile_features(library_levels_test PRIVATE cxx_std_20)
 add_dependencies(library_levels_test level_law)
 add_test(NAME library_levels_test COMMAND library_levels_test $<TARGET_FILE:level_law>)
+# The level and budget set on the library's table, seen by the jobs it hands out in a running graph.
+add_executable(library_stress_test tests/library_stress_test.cpp src/headless/nodus_headless_abi.cpp)
+target_compile_definitions(library_stress_test PRIVATE NODUS_HEADLESS_BUILD=1 NOMINMAX)
+target_link_libraries(library_stress_test PRIVATE canvas_tables_static nodus_runtime ${NODUS_LINK_LIBS})
+target_compile_features(library_stress_test PRIVATE cxx_std_20)
+add_test(NAME library_stress_test COMMAND library_stress_test)
 # Archive replay issues the same bounded library request and settlement packets.
 add_executable(archive_replay_test tests/archive_replay_test.cpp module_library/source/tools/archive_replay.cpp)
 target_include_directories(archive_replay_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)

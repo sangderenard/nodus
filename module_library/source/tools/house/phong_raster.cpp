@@ -258,6 +258,38 @@ struct Target {
     GLenum format{};
 };
 
+void release_target(Gl& gl, Target& t) {
+    if (t.fbo) gl.DeleteFramebuffers(1,&t.fbo);
+    if (t.color) gl.DeleteTextures(1,&t.color);
+    if (t.depth) gl.DeleteTextures(1,&t.depth);
+    t = {};
+}
+void ensure_target(Gl& gl, Target& t, int width, int height, GLenum format) {
+    if (t.fbo && t.width == width && t.height == height && t.format == format) return;
+    release_target(gl,t);
+    gl.GenTextures(1,&t.color);
+    gl.BindTexture(GL_TEXTURE_2D,t.color);
+    gl.TexImage2D(GL_TEXTURE_2D,0,GLint(format),width,height,0,GL_RGBA,GL_FLOAT,nullptr);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    gl.GenTextures(1,&t.depth);
+    gl.BindTexture(GL_TEXTURE_2D,t.depth);
+    gl.TexImage2D(GL_TEXTURE_2D,0,GLint(GL_DEPTH_COMPONENT24),width,height,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,nullptr);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    gl.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    gl.GenFramebuffers(1,&t.fbo);
+    gl.BindFramebuffer(GL_FRAMEBUFFER,t.fbo);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,t.color,0);
+    gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,t.depth,0);
+    t.width = width;
+    t.height = height;
+    t.format = format;
+    if (gl.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        release_target(gl,t);
+        throw std::runtime_error("The Phong raster framebuffer is incomplete");
+    }
+}
+
 // ---- the Studio draw: the old Renderer's scene, shadows and materials, on this row's context ---------------------------
 GLuint compile_shader(Gl& gl, GLenum kind, const char* text) {
     const auto shader = gl.CreateShader(kind);
@@ -1055,7 +1087,7 @@ struct DrawRequest {
     bool static_background{};     // an archive exposure excludes current occupants
     int shader{};                 // a PhongShader a direct view asks for (phong_raster_draw_one); a feed's is its lane's
     int marks{};                  // and a position of phong_mark_mixes, likewise
-    std::uint64_t level{};        // a live feed's: how many of phong_level_drops it leaves out
+    std::uint64_t level{};        // a live feed's: how many of phong_level_steps it is stripped by
     std::optional<std::array<V3,2>> lamp_room;   // a still's: the light of the lamps in this box only (PhotoOrder::studio)
 };
 
@@ -1451,6 +1483,7 @@ public:
     }
     ~Studio() {
         if (sign_texture_) gl_.DeleteTextures(1,&sign_texture_);
+        release_target(gl_,small_);
         if (queries_[0]) gl_.DeleteQueries(GLsizei(queries_.size()),queries_.data());
         for (const GLuint buffer : {instances_buffer_,draws_,visible_draws_,glass_draws_,shadow_draws_,subject_draws_})
             if (buffer) gl_.DeleteBuffers(1,&buffer);
@@ -1803,6 +1836,14 @@ void main() {
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,visible_draws_);
         gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(visible_.size()*sizeof(Draw)),visible_.data(),GL_DYNAMIC_DRAW);
     }
+    // The picture a smaller frame is drawn into. Making one leaves the texture units as they were.
+    void prepare_small(int width, int height, GLenum format) {
+        if (small_.fbo && small_.width == width && small_.height == height && small_.format == format) return;
+        GLint previous{};
+        gl_.GetIntegerv(0x8069,&previous); // GL_TEXTURE_BINDING_2D
+        ensure_target(gl_,small_,width,height,format);
+        gl_.BindTexture(GL_TEXTURE_2D,GLuint(previous));
+    }
     static bool strips(const DrawRequest& request) {
         return request.level && request.feed >= 0 && !request.panorama && !request.linear;
     }
@@ -1835,8 +1876,13 @@ void main() {
             if (!queries_[0]) gl_.GenQueries(GLsizei(queries_.size()),queries_.data());
             stamp(0);
         }
-        auto& target = *request.target;
-        const int width = request.width, height = request.height;
+        // A level may draw the frame smaller, into a picture of its own that is enlarged into the target at the end.
+        drawn_size_ = strips(request) ? phong_level_steps[std::min(request.level,phong_levels)-1].size : 1.;
+        const bool smaller = drawn_size_ < 1.;
+        const auto part = [&](int whole) { return smaller ? std::max(1,int(std::lround(whole*drawn_size_))) : whole; };
+        const int width = part(request.width), height = part(request.height);
+        if (smaller) prepare_small(width,height,request.target->format);
+        auto& target = smaller ? small_ : *request.target;
         gl_.BindVertexArray(vao_);
         gl_.Enable(GL_DEPTH_TEST);
         gl_.DepthFunc(GL_LESS);
@@ -1862,7 +1908,7 @@ void main() {
         if (panel_.shader >= int(phong_shader_auto)) panel_.shader = int(phong_shader_studio);
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         if (strips(request))
-            for (std::uint64_t k = 0; k < std::min(request.level,phong_levels); ++k) passes_.off_all(phong_level_drops[k]);
+            for (std::uint64_t k = 0; k < std::min(request.level,phong_levels); ++k) passes_.off_all(phong_level_steps[k].drops);
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
         if (request.feed != last_feed_) { last_feed_ = request.feed; filter_revision_ = -1.; }
@@ -1870,12 +1916,19 @@ void main() {
         prepare_visible_draws(plan);
         gl_.UseProgram(phong_);
         prepare_displays();
-        const PhongView active{request.eye,unit(request.direction),request.fov,double(width)/std::max(1,height),ev,
+        const PhongView active{request.eye,unit(request.direction),request.fov,double(request.width)/std::max(1,request.height),ev,
                                request.up,request.panorama};
         shadow_passes_ = masked_passes_ = 0;
         stamp(1);
         const auto shadows = prepare_live_shadows(request.changed || dirty_,active,plan,request.feed);
         draw_frame(target,width,height,shadows,plan,active,request.blur,request.linear,request.signs);
+        if (smaller) {
+            gl_.BindFramebuffer(GL_READ_FRAMEBUFFER,small_.fbo);
+            gl_.BindFramebuffer(GL_DRAW_FRAMEBUFFER,request.target->fbo);
+            gl_.BlitFramebuffer(0,0,width,height,0,0,request.width,request.height,GL_COLOR_BUFFER_BIT,GL_LINEAR);
+            gl_.BindFramebuffer(GL_FRAMEBUFFER,request.target->fbo);
+            drawn_size_ = 1.;
+        }
         dirty_ = false;
         stamp(6);
         gl_.Finish();
@@ -3090,7 +3143,8 @@ void main(){
             auto project=[&](int k){return m[k]*p[0]+m[k+4]*(p[1]+1.73)+m[k+8]*p[2]+m[k+12];};
             const double z=project(3);
             if (z<.21 || z>15.) continue;
-            const int scale=height>=640 && z<4. ? 2 : 1;
+            // Whole pixels for each of the sign's, so a frame drawn smaller has signs as large or larger, and legible.
+            const int scale=int(std::ceil((height>=640*drawn_size_ && z<4. ? 2 : 1)*drawn_size_));
             const int x=int(std::round((1.+project(0)/z)*width*.5))-w*scale/2;
             const int y=int(std::round((1.+project(1)/z)*height*.5))-h*scale/2;
             if (x+w*scale<=0 || y+h*scale<=0 || x>=width || y>=height) continue;
@@ -4084,6 +4138,8 @@ void main() {
     std::size_t preview_light_limit_{};
     double filter_revision_{-1.}, sky_revision_{-1.}, cloud_revision_{-1.};
     AvatarVisibility avatar_visibility_{AvatarVisibility::all};
+    Target small_;             // a level's smaller picture, before it is enlarged
+    double drawn_size_{1.};    // the share of the picture's width and height this frame is drawn at
     bool dirty_{true}, mesh_changed_{}, high_detail_{}, preview_empty_{true}, live_sources_valid_{},
          sky_shadow_ready_{}, wall_shadow_ready_{}, sun_owed_{};
     bool slime_ready_{};
@@ -4406,37 +4462,8 @@ private:
         }
         return id;
     }
-    void release(Target& t) {
-        if (t.fbo) gl_.DeleteFramebuffers(1,&t.fbo);
-        if (t.color) gl_.DeleteTextures(1,&t.color);
-        if (t.depth) gl_.DeleteTextures(1,&t.depth);
-        t = {};
-    }
-    void ensure(Target& t, int width, int height, GLenum format) {
-        if (t.fbo && t.width == width && t.height == height && t.format == format) return;
-        release(t);
-        gl_.GenTextures(1,&t.color);
-        gl_.BindTexture(GL_TEXTURE_2D,t.color);
-        gl_.TexImage2D(GL_TEXTURE_2D,0,GLint(format),width,height,0,GL_RGBA,GL_FLOAT,nullptr);
-        gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_LINEAR);
-        gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
-        gl_.GenTextures(1,&t.depth);
-        gl_.BindTexture(GL_TEXTURE_2D,t.depth);
-        gl_.TexImage2D(GL_TEXTURE_2D,0,GLint(GL_DEPTH_COMPONENT24),width,height,0,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,nullptr);
-        gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
-        gl_.TexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
-        gl_.GenFramebuffers(1,&t.fbo);
-        gl_.BindFramebuffer(GL_FRAMEBUFFER,t.fbo);
-        gl_.FramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,t.color,0);
-        gl_.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,t.depth,0);
-        t.width = width;
-        t.height = height;
-        t.format = format;
-        if (gl_.CheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
-            release(t);
-            throw std::runtime_error("The Phong raster framebuffer is incomplete");
-        }
-    }
+    void release(Target& t) { release_target(gl_,t); }
+    void ensure(Target& t, int width, int height, GLenum format) { ensure_target(gl_,t,width,height,format); }
 
     Gl gl_;
     std::uintptr_t context_{};

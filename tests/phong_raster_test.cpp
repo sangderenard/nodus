@@ -960,9 +960,10 @@ int main(int argc, char** argv) {
                     full ? "ok  " : "FAIL",sky_top,w,changed);
         if (!full) return 1;
 
-        // The frame's levels (phong_level_drops), at the size a feed has: how long each draws, and what of the picture it
+        // The frame's levels (phong_level_steps), at the size a feed has: how long each draws, and what of the picture it
         // changes. A stripped frame must be quicker at the last level, the whole one after it must be the picture it was,
-        // and the sun's shadow of what moved while shadows were dropped must be in the next whole frame.
+        // and the sun's shadow of what moved while shadows were dropped must be in the next whole frame. One drawn smaller must
+        // lie where the one before it did: moved four pixels any way, it fits worse.
         {
             constexpr int lw = 1280, lh = 720, rounds = 24;
             auto& wide = raster.prepare(raster.feed_target(0,3),lw,lh,GL_RGBA8);
@@ -998,14 +999,29 @@ int main(int argc, char** argv) {
                     other += most > 2;
                     worst = std::max(worst,most);
                 }
-                std::printf("     phong_raster level %d (drops %s%s): median %.3f ms of %d draws, least %.3f; %.2f%% of pixels differ from "
+                std::printf("     phong_raster level %d (drops %s%s; %d x %d drawn): median %.3f ms of %d draws, least %.3f; %.2f%% of pixels differ from "
                             "the whole frame by more than 2 of 255, mean %.3f, most %zu\n",int(k),k > 1 ? "also " : "",
-                            k ? phong_level_drops[k-1] : "nothing",ms[k][ms[k].size()/2],rounds,ms[k].front(),
+                            !k ? "nothing" : *phong_level_steps[k-1].drops ? phong_level_steps[k-1].drops : "pixels",
+                            int(std::lround(lw*(k ? phong_level_steps[k-1].size : 1.))),
+                            int(std::lround(lh*(k ? phong_level_steps[k-1].size : 1.))),ms[k][ms[k].size()/2],rounds,ms[k].front(),
                             100.*double(other)/double(lw*lh),apart/double(3*lw*lh),worst);
                 if (argc > 2) {
                     const auto bmp = bmp_of8(shown[k],lw,lh);
                     std::ofstream picture_file(std::string(argv[2])+".level"+std::to_string(k)+".bmp",std::ios::binary);
                     picture_file.write(reinterpret_cast<const char*>(bmp.data()),std::streamsize(bmp.size()));
+                }
+                if (k && phong_level_steps[k-1].size < 1.) {
+                    const auto fit = [&](int dx, int dy) {
+                        double sum = 0.;
+                        for (int y = 4; y < lh-4; ++y)
+                            for (int x = 4; x < lw-4; ++x)
+                                for (std::size_t c = 0; c < 3; ++c)
+                                    sum += std::abs(int(shown[k][std::size_t(y*lw+x)*4+c])-int(shown[k-1][std::size_t((y+dy)*lw+x+dx)*4+c]));
+                        return sum/(3.*(lw-8)*(lh-8));
+                    };
+                    const double in_place = fit(0,0), moved = std::min({fit(4,0),fit(-4,0),fit(0,4),fit(0,-4)});
+                    std::printf("     it is %.3f from the level before it, and %.3f moved four pixels\n",in_place,moved);
+                    if (!(in_place < moved)) { std::printf("FAIL phong_raster level %d is not where the level before it is\n",int(k)); good = false; }
                 }
                 if (k && !other) { std::printf("FAIL phong_raster level %d changed nothing: it drops nothing\n",int(k)); good = false; }
             }
