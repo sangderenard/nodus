@@ -1241,7 +1241,15 @@ void lay_player_controls(HouseBuild& h) {
 // Local native device peers retain the same system port records. Video and audio use the
 // existing tensor packet codec so neither a tensor handle nor a process address crosses the wire.
 constexpr std::uint16_t head_input_port=18810,head_display_info_port=18811,head_display_port=18812,
-                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815,head_hotbar_port=18816,head_aim_port=18817;
+                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815,head_aim_port=18817,head_hotbar_port=18818;
+// Two rows on one port leave one of them without a listener, and nothing says so until somebody plays: refuse to build.
+constexpr bool distinct_ports(std::initializer_list<std::uint16_t> ports) {
+    for(auto a=ports.begin();a!=ports.end();++a)for(auto b=a+1;b!=ports.end();++b)if(*a==*b)return false;
+    return true;
+}
+static_assert(distinct_ports({head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
+                              head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
+              "two of the head's streams share a port");
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 
 struct HeadRow {int table, row;};
