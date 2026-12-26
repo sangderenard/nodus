@@ -28,8 +28,8 @@ if (-not (Test-Path $key)) {
     $bytes = [byte[]]::new(32); [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes); [IO.File]::WriteAllBytes($key, $bytes)
 }
 $arguments = @('--canvas', $canvas, '--offscreen', '--rate', $Rate, '--serve-graph', 47656,
-               '--keep-link', "signal:ws:127.0.0.1:47655:signal:$($key.Replace('\','/'))", '--share-samples', 'signal')
+               '--keep-link', "signal:ws:127.0.0.1:47659:signal:$($key.Replace('\','/'))", '--share-samples', 'signal')
 $p = Start-Process "$bin\frontend_shell.exe" -ArgumentList $arguments -WindowStyle Hidden -PassThru -WorkingDirectory $home_ `
      -RedirectStandardOutput "$home_\out.log" -RedirectStandardError "$home_\err.log"
-Set-Content -NoNewline $pidFile $p.Id
+[IO.File]::WriteAllText($pidFile, [string]$p.Id)
 "running as $($p.Id): http://127.0.0.1:47656/graph"
