@@ -1272,6 +1272,13 @@ void lay_photo_desk(HouseBuild& h) {
     } else {
         h.cable("@" + camera + ".rack_camera:29 > " + at + "player pose",
                 "bytes " + std::to_string(sizeof(PlayerPhotoPose)) + " slots 1 empty skip");
+        if (auto readers = h.lines_of("map_joystick_reader"); !readers.empty()) {
+            std::string reader, controller;
+            if (!(readers.front() >> std::quoted(reader) >> std::quoted(controller)) || controller.empty())
+                throw invalid("player shutter controller");
+            h.cable("@" + controller + ".game_controller:player shutter > " + at + "commands",
+                    "bytes " + std::to_string(sizeof(PhotoCommand)) + " slots 4 empty skip");
+        }
         std::string descriptor, retouch_descriptor, filament_descriptor;
         if (spectral.size() != 1 || !(spectral.front() >> std::quoted(descriptor)) || lamps.lamps.empty())
             throw invalid("Spectral exposure card");

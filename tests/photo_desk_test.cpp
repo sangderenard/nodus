@@ -3,6 +3,7 @@
 #include "house/studio_lights.cpp"
 #include "house/photo_sync.cpp"
 #include "house/photo_album.cpp"
+#include "house/game_io_rows.cpp"
 #include "house_row_test_ports.h"
 
 #ifdef NDEBUG
@@ -386,6 +387,44 @@ void sync_rack() {
 }
 }  // namespace
 
+static void player_shutter() {
+    auto input = std::unique_ptr<ITool>(make_sdl_input());
+    auto controller = std::unique_ptr<ITool>(make_game_controller());
+    auto desk = std::unique_ptr<ITool>(make_photo_desk());
+    Ports device, game, photo;
+    device.available[1] = game.available[9] = photo.available[3] = photo.available[6] = true;
+    NodusShellInput pressed{}, released{};
+    pressed.keys[1] = std::uint64_t{1} << (studio::signals::key_f7 - 64);
+    device.send(0, pressed);
+    device.send(0, released);
+    device.run(*input);
+    while (!device.outputs[1].empty()) game.send(0, device.take<studio::signals::KeySet>(1));
+    game.run(*controller);
+    const auto shutter = game.take<PhotoCommand>(9);
+    assert(game.outputs[9].empty());
+
+    PlayerPhotoPose pose{{1., 2., 3.}, {0., 0., -1.}, 60., 2.};
+    photo.send(7, pose);
+    photo.send(0, shutter);
+    photo.run(*desk);
+    const auto order = decode_photo_order(doubles(photo, 3));
+    assert(order && order->player_view && order->eye == pose.eye && order->direction == pose.direction);
+    assert(order->vertical_fov == 60. && order->width == 4096 && order->height == 2048);
+    assert(photo.outputs[1].empty() && photo.outputs[2].empty() && photo.outputs[6].empty());
+
+    pose.eye[0] += 1.;
+    photo.send(7, pose);
+    photo.send(0, shutter);
+    photo.run(*desk);
+    assert(photo.outputs[3].empty());
+    const auto pixels = picture(32, 16);
+    photo.send(4, PhotoTaken{order->ticket, pixels});
+    photo.run(*desk);
+    const auto printed = photo.take<PhotoPrint>(6);
+    assert(printed.image == pixels && printed.middle == order->eye);
+    nodus_tensor_destroy(pixels);
+}
+
 int main() {
     cords();
     lamps();
@@ -393,5 +432,6 @@ int main() {
     pictures();
     one_picture();
     every_machine();
+    player_shutter();
     std::puts("photo desk ok");
 }
