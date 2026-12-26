@@ -187,6 +187,20 @@ int main(int argc, char** argv) {
     const auto from = newest.find("X-Graph-Version: ") + 17;
     CHECK(from > 17 && ask("GET /api/graph?have=" + newest.substr(from, newest.find("\r", from) - from)).rfind("HTTP/1.1 20", 0) == 0);
 
+    // What the cables carry: this graph's own at once, a linked one's only when it allows that, and never through a front.
+    CHECK(ask("GET /graph-data HTTP/1.1\r\nX-Forwarded-For: 1.2.3.4").rfind("HTTP/1.1 403", 0) == 0 && ask("GET /anywhere/graph-data").rfind("HTTP/1.1 404", 0) == 0);
+    std::string carried;
+    const auto carries = [&](const char* name) {
+        carried = ask("GET /graph-data?columns=64");
+        const auto feed = carried.find("{\"name\":\"" + std::string(name) + "\"");
+        return feed != std::string::npos && carried.find("\"samples\":[[", feed) < carried.find("]}", feed);
+    };
+    CHECK(run(20, [&] { return carries(""); }));
+    CHECK(!run(6, [&] { return carries("Second"); }) && carried.find("Second") == std::string::npos);
+    CHECK(nodus_headless_share_samples(b, "up", 1) && run(20, [&] { return carries("Second"); }));
+    CHECK(nodus_headless_share_samples(b, "up", 0) && run(20, [&] { return !carries("Second"); }));
+    CHECK(nodus_headless_share_samples(b, "up", 1));
+
     CHECK(nodus_headless_save_file(b, (work / "b.nodus.txt").string().c_str()));
     const std::string saved = text(work / "b.nodus.txt");
     CHECK(saved.find("nodus.graph.share") != std::string::npos && saved.find("nodus.graph.view") != std::string::npos &&
