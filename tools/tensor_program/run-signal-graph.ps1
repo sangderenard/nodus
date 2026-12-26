@@ -11,7 +11,7 @@ $canvas = "$home_\signal-graph.canvas"; $key = "$root\srv\state\secrets\nodus-li
 New-Item -ItemType Directory -Force $home_ | Out-Null
 if (Test-Path $pidFile) {
     $was = Get-Process -Id (Get-Content $pidFile) -ErrorAction SilentlyContinue
-    if ($was -and $was.ProcessName -eq 'frontend_shell') { $was | Stop-Process -Force; $was.WaitForExit(10000) | Out-Null }
+    if ($was -and $was.ProcessName -like 'frontend_shell*') { $was | Stop-Process -Force; $was.WaitForExit(10000) | Out-Null }
     Remove-Item $pidFile
 }
 if ($Stop) { 'stopped'; return }

@@ -215,6 +215,7 @@ void build_timing(HouseBuild&);         // room, desk and render timing cards, s
 void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, the curtain cards
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
 void build_device_peer(HouseBuild&,const std::filesystem::path&); // independent local input/display/audio endpoint
+void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
 void build_play_boundary(HouseBuild&);  // the map's native player controls and video transport
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
 void build_fabricators(HouseBuild&);    // each fabricator's output row: finished jobs become units, cabled to the register and inventory

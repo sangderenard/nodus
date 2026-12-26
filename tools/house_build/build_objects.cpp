@@ -28,6 +28,7 @@
 #include "house/light_board.h"
 #include "house/camera_rack.h"
 #include "house/card_asker.h"
+#include "house/creature_eyes.h"
 #include "house/heavens_atmosphere.h"
 #include "house/heavens_clouds.h"
 #include "house/heavens_ephemeris.h"
@@ -1558,6 +1559,16 @@ void lay_control_desk(HouseBuild& h) {
             const std::string pin=action=="shell_source"?"shell_selector":action=="projector_source"?"projector_selector":action=="tv_source"?"tv_selector":"";
             if(pin.empty())continue;
             route(face,"@"+matrix+"/Video matrix board.video_switch:"+pin,std::int64_t(0));
+        } else if (machine=="creature_view" && h.has("map_creature_view") && !drag) {
+            // The menu's buttons: "automatic", "eyes", "face", "next", "kind <k>" for the next of the k-th kind, "choose <k>" for the k-th.
+            const std::array<std::string,4> menu{"automatic","eyes","face","next"};
+            std::string rack,board;
+            h.lines_of("map_creature_view").front()>>std::quoted(rack)>>std::quoted(board);
+            std::int64_t press=action_index(menu,action);
+            if(action.starts_with("kind "))press=std::int64_t(CreatureMenu::kind)+std::stoi(action.substr(5));
+            if(action.starts_with("choose "))press=std::int64_t(CreatureMenu::choose)+std::stoi(action.substr(7));
+            if(press<0)throw std::runtime_error("The creature view has no control "+action);
+            route(face,"@"+board+".creature_eyes:menu",press);
         } else if (machine=="nodus.studio.light.panel" && compute.contains("nodus.studio.light.panel")) {
             const int code=action_index(light_source_actions,action);
             if(code<0)continue;
@@ -1668,6 +1679,51 @@ void lay_control_desk(HouseBuild& h) {
     }
 }
 
+// The creature view's machine (map_creature_view): its board looks through the eyes of the living things the map names (map_living),
+// as the Player Camera's own head. The walker's cable tells it where every body is; the video matrix tells it what is on screen.
+void lay_creature_view(HouseBuild& h) {
+    for (auto& line : h.lines_of("map_creature_view")) {
+        using namespace studio::machines;
+        std::string rack, board, medium, camera, walker, matrix;
+        CreatureEyesSettings eyes;
+        line >> std::quoted(rack) >> std::quoted(board) >> std::quoted(medium) >> eyes.idle_s >> eyes.stay_least_s >> eyes.stay_most_s >> eyes.head >> eyes.screen;
+        for (auto& body : h.lines_of("map_living")) {
+            LivingThing a;
+            body >> std::quoted(a.name) >> a.kind >> a.pose;
+            for (auto* v : {&a.eye, &a.forward}) for (double& x : *v) body >> x;
+            body >> a.face_distance;
+            if (!body) throw std::runtime_error("Invalid living thing " + a.name);
+            eyes.living.push_back(std::move(a));
+        }
+        if (auto l = h.lines_of("map_view_rack"); !l.empty()) l.front() >> std::quoted(camera);
+        if (auto l = h.lines_of("map_walk_board"); !l.empty()) l.front() >> std::quoted(walker);
+        if (auto l = h.lines_of("map_video_matrix"); !l.empty()) l.front() >> std::quoted(matrix);
+        if (!line || !eyes.valid() || camera.empty() || walker.empty() || matrix.empty())
+            throw std::runtime_error("The creature view " + board + " is incomplete");
+        auto* canvas = h.machine(h.top, rack);
+        const int table = h.table(canvas, board);
+        h.table_class(canvas, table, std::string("nodus.table-class.v1\nclass CreatureView\n") + kPowerBoardFields);
+        // Its rack's battery is on the switch's line side, so the switch is the only thing that turns it off.
+        auto contact = switch_settings(true);
+        const double battery_volts = 120.;
+        std::memcpy(contact.data() + contact.size() - sizeof(double), &battery_volts, sizeof(double));
+        h.row(canvas, table, "power_switch", contact);
+        h.power_board(canvas, table, on_mains(), {});
+        h.cable("@" + board + ".power_switch:load > @" + board + ".power_latch:supply", "bytes 8 slots 2 keep 2 empty skip");
+        h.row(canvas, table, "board_controls");
+        h.row(canvas, table, "creature_eyes", saved(eyes));
+        const std::string at = "@" + board + ".creature_eyes:", tensor = "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip";
+        const auto by = medium.empty() ? std::string{} : " medium " + medium;
+        h.split(walker, "walk_collide", {"walker"}, 8, true, true);
+        h.cable("@" + walker + ".walk_collide:walker > " + at + "walker", tensor + by);
+        h.cable("@" + matrix + ".*:video_status > " + at + "screens",
+                "bytes " + std::to_string(sizeof(VideoSwitchStatus)) + " slots 1 keep 1 empty skip" + by);
+        h.cable(at + "eyes > @" + camera + ".rack_camera:4", tensor + by);
+        h.split(board, "creature_eyes", {"faces"}, 8, true, true);   // every face's telemetry, for whoever wants it
+        h.cable(at + "shell selector > @" + matrix + ".*:shell_selector", "bytes 8 slots 4 empty skip" + by);
+    }
+}
+
 void lay_edit_asker(HouseBuild& h) {
     if (!h.has("map_edit_clearance")) return;
     std::string clearance;
@@ -1736,6 +1792,12 @@ void lay_edit_asker(HouseBuild& h) {
 }
 
 }  // namespace
+
+void build_creature_view(HouseBuild& h) {
+    if (!h.has("map_creature_view")) return;
+    lay_creature_view(h);
+    lay_control_desk(h);
+}
 
 void restore_raster_job_rows(HouseBuild& h) {
     // Checkpoint restores have the saved GPU work rows but no in-process

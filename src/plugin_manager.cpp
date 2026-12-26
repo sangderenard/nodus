@@ -595,7 +595,8 @@ int gp_plugin_build_module_and_load(const char* module_src,
         fs::create_directories(dest, ec);
         std::string id = g_plugin_loader.loaded_id_for_path(keyed.string());
         if (id.empty()) {
-            if (!in_library && !fs::copy_file(row.cached, keyed, fs::copy_options::overwrite_existing, ec)) return 0;
+            // One key is one build: when the library has it already (this build only told its key), it stays, for a host may hold it.
+            if (!fs::is_regular_file(keyed, ec) && !fs::copy_file(row.cached, keyed, fs::copy_options::overwrite_existing, ec)) return 0;
             // The plain <module> file too, for whoever looks for the row by its module name; in use, it stays.
             fs::copy_file(keyed, dest / (row.name + keyed.extension().string()), fs::copy_options::overwrite_existing, ec);
             id = g_plugin_loader.load_module(keyed.string(), host);

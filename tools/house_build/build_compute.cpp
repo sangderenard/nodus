@@ -2143,7 +2143,15 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         h.cable(from + "22 > " + to + "32", frames);
         h.cable(to + "35 > " + from + "13", "bytes 8 slots 64 type abstract-tensor dtype 16");
     }
+    // A creature view is a head of the camera whose own board says where it looks (build_creature_view).
+    std::set<std::string> steered;
+    for (auto& line : h.lines_of("map_creature_view")) {
+        std::string rack, name;
+        line >> std::quoted(rack) >> std::quoted(name);
+        steered.insert(name);
+    }
     for (std::size_t i = 0; i < setup.camera.heads.size(); ++i) {
+        if (steered.contains(setup.head_boards[i])) continue;
         // A head's placed pose is its table's starting field (the BIOS's field_init): eye, forward, its index.
         const auto& p = setup.camera.heads[i];
         const std::vector<double> pose{p[0], p[1], p[2], p[3], p[4], p[5], double(i)};

@@ -136,8 +136,10 @@ const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]]
 // One path's curve: up its branch to where the two meet, down the other, pulled toward the straight line a little.
 const STEPS=40;
 // Inside a unit a table is asleep: drawn in toward the middle of its sphere.
-const SLEEP=.26, ORIGIN={c:[0,0,0],r:1}, inward=(x,k)=>{ const c=(x.on||ORIGIN).c; return x.p.map((v,d)=>v+(c[d]-v)*SLEEP*k); };
+const SLEEP=.26, ORIGIN={c:[0,0,0],r:1}, inward=(x,k)=>{ if(x.core) return x.p; const c=(x.on||ORIGIN).c; return x.p.map((v,d)=>v+(c[d]-v)*SLEEP*k); };
 function curve(a,b,lane){ const S=STEPS, pts=[];
+  if(a===b&&a.core){ const d=unitOf(a.out), t=unitOf(cross(d,[.31,.2,.93])), r=a.core*(1.5+Math.abs(lane)*.6);
+    for(let i=0;i<=S;i++){ const q=i/S*2*Math.PI; pts.push(a.p.map((v,k)=>v+d[k]*r*(1-Math.cos(q))+t[k]*r*Math.sin(q))); } return pts; }
   if(a===b){ const u=a.p, c=cross([0,0,1],u), l=len(c), r=.022+Math.abs(lane)*.01;
     for(let i=0;i<=S;i++){ const q=i/S*2*Math.PI; pts.push(u.map((v,k)=>v*(1+r*(1-Math.cos(q)))+c[k]/l*r*Math.sin(q))); } return pts; }
   const up=[],down=[]; let x=a,y=b; while(x.depth>y.depth){ up.push(x); x=x.up; } while(y.depth>x.depth){ down.push(y); y=y.up; }
@@ -208,13 +210,21 @@ const NAMES=(()=>{ const on={leaves:true,branches:true,roots:true,buds:true}; fo
 function nameSwitches(bar,before){ const box=document.createElement('span'); box.append('Names: '); const about={leaves:'tables',branches:'the canvases that hold them',roots:'instances, and the links between them',buds:'kits and units'};
   Object.keys(NAMES).forEach(k=>{ const l=document.createElement('label'), c=document.createElement('input'); c.type='checkbox'; c.checked=NAMES[k]; l.title=about[k]; l.style.marginRight='8px'; l.append(c,' '+k); box.append(l);
     c.addEventListener('change',()=>{ NAMES[k]=c.checked; try{ localStorage.setItem('graph names '+k,c.checked?'on':'off'); }catch(e){} show(); }); }); bar.insertBefore(box,before); }
+// The roots, each canvas's one way in and out, packed at the middle of their instance as the nucleus of an atom: the top canvas's own in
+// the middle and the others around it, on a close-packed lattice. `through`: its canvas only hands what comes in straight out again.
+const isRoot=t=>t.name==='ROOT'||t.name.endsWith('/ROOT');
+function nucleus(p,lay){ const cells=[]; for(let x=-6;x<=6;x++) for(let y=-6;y<=6;y++) for(let z=-6;z<=6;z++) if(!((x+y+z)&1)) cells.push([x,y,z].map(v=>v*Math.SQRT2));
+  cells.sort((a,b)=>Math.hypot(...a)-Math.hypot(...b)||a[2]-b[2]||a[1]-b[1]||a[0]-b[0]); const by=new Map();
+  p.canvases.forEach((c,i)=>c.tables.forEach((t,m)=>{ const x=isRoot(t)&&lay.leaf.get(t.key); if(!x) return; const ball=x.on||ORIGIN; if(!by.has(ball)) by.set(ball,[]);
+    x.through=c.edges.some(e=>e[0]===m&&e[1]===m)&&!c.edges.some(e=>(e[0]===m)!==(e[1]===m)); by.get(ball).push(x); }));
+  by.forEach((xs,ball)=>{ const s=ball.r*Math.min(.034,.13/Math.cbrt(xs.length)); xs.slice(0,cells.length).forEach((x,i)=>{ x.core=s; x.out=i?cells[i]:[.6,.5,.62]; x.p=cells[i].map((v,k)=>ball.c[k]+v*s*.96); }); }); }
 // The curves of this graph: made once, and again only when its tables or cables change.
 // Which tables and cables are asleep inside a unit, and which have only just gone in or come out, is kept from one shape to
 // the next, so those move and the rest stay where they are.
 function shapeOf(p,paths,scene){ const gold=goldOf(p), asleep=asleepOf(p), key=p.all.length+'\n'+paths.map(e=>e.key).join('\n')+'\n'+[...gold].map(t=>t.key).join('\n')+'\n'+[...asleep].map(t=>t.key).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
   const was=kept.shape?kept.shape.sleepers:null, sleepers=new Set([...asleep].map(t=>t.key)), home=p.instances?p.instances[0].at:Infinity; kept.sleep=performance.now();
   const deep=t=>{ const now=sleepers.has(t.key), then=was?was.has(t.key):now; return now?(then?2:3):then?4:0; }, own=t=>t.canvas<home;
-  const lay=place(bitree(p)), N=STEPS+1, v=new Float32Array(paths.length*N*18), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
+  const lay=place(bitree(p)); nucleus(p,lay); const N=STEPS+1, v=new Float32Array(paths.length*N*18), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
   paths.forEach((e,i)=>{ const pair=[e.a.key,e.b.key].sort().join('|'), j=lanes[pair]=(lanes[pair]||0)+1;
     const A=lay.leaf.get(e.a.key), B=lay.leaf.get(e.b.key), da=deep(e.a), db=deep(e.b), inside=da&&db&&own(e.a);
     // A unit's cable runs from the opening in its shell; one from a sleeping table elsewhere from where that is drawn.
@@ -280,7 +290,10 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
       const taken=()=>used.some(u=>Math.abs(u[1]-y)<15&&x<u[0]+u[2]+5&&u[0]<x+tw+5);
       if(keep) for(let up=0;up<32&&taken();up++) y-=17; if(taken()) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(placed(t,x)); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
-    dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const v=dotsTo.get(t.key), r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
+    dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const v=dotsTo.get(t.key), n=lay.leaf.get(t.key);
+      if(n.core){ const s=Math.max(2,n.core*cam.r*EYE/(EYE-q[2])), k=n.through?[96,150,235]:[232,92,70], hot=v[1]+(v[3]-v[1])*share, a=focus&&!near.has(t)?.2:.96, g=n2.createRadialGradient(q[0]-s*.36,q[1]-s*.4,s*.05,q[0],q[1],s), tone=(f,w)=>'rgba('+k.map(c=>Math.round(Math.min(255,c*f+(255-c*f)*w))).join(',')+','+a+')';
+        g.addColorStop(0,tone(1,.72)); g.addColorStop(.35,tone(1+.3*hot,.1)); g.addColorStop(1,tone(.34,0)); n2.fillStyle=g; n2.beginPath(); n2.arc(q[0],q[1],s,0,7); n2.fill(); return; }
+      const r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
       n2.fillStyle='rgba('+(grad?grad.of.has(t)?mix(grad.of.get(t).x,RAINBOW):IDLE:mix(v[0]+(v[2]-v[0])*share,COST)).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     if(!focus&&NAMES.roots) cores.forEach(o=>{ if(cam.r>150) { label(o.name,o.seen[0],o.seen[1]+12,true,false); if(o.stack.all) label(o.stack.name,o.seen[0],o.seen[1]+29,true,false); } });
     // Mirrored tables, and each bud's own words.
@@ -436,6 +449,6 @@ function gradLegend(p){ const g=gradient(p), even=gradeBy()==='even'; return 'Wo
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+
-    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake. The ring around it is one tick\'s sixtieth of a second: what its tables hold the tick for is stacked along it, the largest first; past once round, in red, it cannot keep 60. Tables on their own clock are not on it.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them; a <span style="color:'+css(GOLD)+'">gold shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+lookingText(p); }
+    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake. The ring around it is one tick\'s sixtieth of a second: what its tables hold the tick for is stacked along it, the largest first; past once round, in red, it cannot keep 60. Tables on their own clock are not on it. The nucleus inside it is the roots, each canvas\'s one way in and out; a <span style="color:#6096eb">blue</span> one belongs to a canvas that only hands on what it is given.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them; a <span style="color:'+css(GOLD)+'">gold shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+lookingText(p); }
 )JS";
 }  // namespace house_load

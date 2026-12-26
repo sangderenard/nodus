@@ -370,6 +370,11 @@ std::string rocker_board(const HouseBuild& h, const std::string& owner) {
             if (slash != std::string::npos && board.compare(0, slash, owner) == 0 && slash == owner.size())
                 return std::string_view(key) == "map_resident_rack" ? board + ".nn_input" : board;
         }
+    // The creature view's switch: behind it is its own rack's battery (build_creature_view).
+    for (auto& line : h.lines_of("map_creature_view")) {
+        std::string rack, board;
+        if (line >> std::quoted(rack) >> std::quoted(board) && board == owner + "/card") return board;
+    }
     // A network player's rocker is on the board that plays: without it the network has nothing to answer.
     for (auto& line : h.lines_of("map_avatar_learning")) {
         std::string identity, carrier;
@@ -605,7 +610,29 @@ void HouseBuild::report_doubled_cables() const {
 
 namespace {
 
+// The saved coop's cables were cut for the hens alone: every cable of whole poses out of the flock holds one round of all the bodies.
+void hold_poses(NodusHeadlessGraph* canvas, int flock, std::uint64_t bodies) {
+    const auto slots = static_cast<std::int32_t>(std::bit_ceil(bodies) * 2);
+    for (int e = 0; e < nodus_headless_get_edge_count(canvas); ++e) {
+        GP_CanvasEdgeDesc ends{};
+        std::int32_t type{};
+        NodusCableContract cable{};
+        if (!nodus_headless_get_edge(canvas, e, &ends, &type) || ends.a_module != flock || !nodus_headless_get_edge_contract(canvas, e, &cable) ||
+            cable.fifo.token_bytes != sizeof(studio::machines::WalkEdit) || (cable.fifo.slots >= slots && !cable.fifo.top_k)) continue;
+        cable.fifo.slots = std::max<int>(cable.fifo.slots, slots);
+        cable.fifo.top_k = 0;
+        if (!nodus_headless_set_edge_contract(canvas, e, &cable)) throw std::runtime_error("Cannot widen the mounted flock's poses");
+    }
+}
+
 void place_flock(house_build::HouseBuild& build) {
+    // map_flock_bodies <first pose> <numbers in the world> <yard z> <yard drop>, then <count> <grown kg> <least kg> of each kind.
+    studio::machines::ChickenFlockSettings life;
+    for (auto& line : build.lines_of("map_flock_bodies")) {
+        line >> life.others_pose >> life.world >> life.yard_z >> life.yard_drop;
+        for (studio::machines::ChickenFlockSettings::Kind kind; line >> kind.count >> kind.stock >> kind.least;) life.others.push_back(kind);
+        if (life.others.empty()) throw std::runtime_error("Invalid mounted flock bodies");
+    }
     for (auto& placement : build.lines_of("map_flock_placement")) {
         std::string table;
         std::array<double, 3> origin{};
@@ -629,9 +656,18 @@ void place_flock(house_build::HouseBuild& build) {
             studio::machines::ChickenFlockSettings settings;
             if (!settings.deserialize(data)) throw std::runtime_error("Invalid mounted flock settings");
             settings.origin = origin;
+            if (std::string_view(tool) == "chicken_flock_out" && !life.others.empty()) {
+                settings.others = life.others;
+                settings.others_pose = life.others_pose;
+                settings.world = life.world;
+                settings.yard_z = life.yard_z;
+                settings.yard_drop = life.yard_drop;
+                if (!settings.valid()) throw std::runtime_error("The mounted flock's bodies are not its agents");
+            }
             const auto state = house_build::saved(settings);
             if (!nodus_headless_set_row_state(canvas, module, row, state.data(), state.size()))
                 throw std::runtime_error("Cannot place the mounted flock");
+            if (std::string_view(tool) == "chicken_flock_out" && !life.others.empty()) hold_poses(canvas, module, settings.agents);
         }
     }
 }
@@ -641,9 +677,10 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination) {
     static const std::set<std::string> keys{
         "map_machine", "map_walk_board", "physics", "input", "output", "surface",
         "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
-        "map_flock_placement", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
+        "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber",
-        "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun",
+        "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living",
+        "face_control", "door", "hinge", "cabinet_leaf",
     };
     for (const auto& [key, value] : build.ordered)
         if (!keys.contains(key)) throw std::runtime_error("Unexpected blank map declaration " + key);
@@ -673,6 +710,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination) {
     place_flock(build);
     if (playable) {
         house_build::build_play_boundary(build);
+        house_build::build_creature_view(build);
         house_build::build_cables(build);
         auto peer = std::filesystem::path(destination);
         peer.replace_extension(".head.canvas");
