@@ -24,6 +24,7 @@ inline bool key_held(const KeySet& keys, int code) {
 inline constexpr int key_a=4, key_c=6, key_d=7, key_e=8, key_n=17, key_s=22, key_w=26, key_space=44,
                      key_lctrl=224, key_lshift=225, key_rctrl=228, key_rshift=229;
 // The camera's keys, as the old desktop window had them: V the finder, [ ] its focus, comma and period its iris.
+inline constexpr int key_1=30, key_0=39;   // the number row in order: 1 to 9, then 0
 inline constexpr int key_p=19, key_v=25, key_leftbracket=47, key_rightbracket=48, key_comma=54, key_period=55;
 // What the player's hand did to the camera since the last packet: the wheel, P, the focus and iris keys, and how often
 // the finder was pressed. With the finder open the steps turn the Player Camera's own dials.

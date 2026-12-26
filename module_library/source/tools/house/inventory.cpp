@@ -147,7 +147,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 17; }
+    int32_t row_port_count() const override { return 19; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -167,6 +167,8 @@ public:
         case 13: return {ToolPortKind::Argument,0.f,.95f,"reload",sizeof(std::uint64_t)};
         case 15: return {ToolPortKind::Return,1.f,.3f,"selected item",sizeof(std::int64_t)};
         case 16: return {ToolPortKind::Return,1.f,.97f,"unclaimed fire",sizeof(AdmittedFire)};
+        case 17: return {ToolPortKind::Argument,0.f,.99f,"slots watched",sizeof(std::int64_t)};
+        case 18: return {ToolPortKind::Return,1.f,.99f,"slots",sizeof(HotbarSlots)};
         default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
     }
@@ -227,8 +229,25 @@ public:
             if ((!item_sent_ || *item_sent_ != held) && ports.can_publish(ports.host,15,1) &&
                 ports.publish(ports.host,15,&held,sizeof(held))) item_sent_ = held;
         }
+        for (std::int64_t watched{}; ports.consume(ports.host,17,&watched,sizeof(watched),&size);)
+            if (size == sizeof(watched)) {
+                watched_ = watched > 0 && std::uint64_t(watched) <= c_.actors ? watched : 0;
+                slots_sent_.reset();
+            }
+        if (watched_) {
+            const auto now = slots_of(watched_);
+            if (slots_sent_ != now && ports.can_publish(ports.host,18,1) &&
+                ports.publish(ports.host,18,&now,sizeof(now))) slots_sent_ = now;
+        }
     }
 private:
+    HotbarSlots slots_of(std::int64_t actor) {
+        HotbarSlots s{actor,field(Field::selected)[std::size_t(actor-1)],{}};
+        const auto slots=field(Field::slots).subspan(std::size_t(actor-1)*c_.width,c_.width);
+        for (std::size_t i=0;i<std::min(s.shown.size(),slots.size());++i)
+            if (slots[i]>0 && std::size_t(slots[i])<=items()) s.shown[i]=std::int64_t(profile_of(std::size_t(slots[i]-1))+1);
+        return s;
+    }
     // The item (from 1) in the actor's selected slot while the actor holds it; 0 with an empty hand.
     std::int64_t selected_item(std::uint64_t actor) {
         if (actor>=c_.actors || !c_.width) return 0;
@@ -757,6 +776,8 @@ private:
     std::deque<ActorUseRay> actor_unclaimed_;
     std::optional<std::uint8_t> key_sent_;
     std::optional<std::int64_t> item_sent_;
+    std::int64_t watched_{};
+    std::optional<HotbarSlots> slots_sent_;
     bool state_dirty_{true}, poses_dirty_{true}, sockets_dirty_{true};
 };
 } // namespace

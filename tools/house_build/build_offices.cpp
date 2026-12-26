@@ -39,6 +39,7 @@
 #include "python_row_workflow.h"
 #include "house/freight_lift.h"
 #include "house/work_view.h"
+#include "item_pictures.h"
 #include "stack_fan_settings.h"
 #include "tcp_byte_stream_tool.h"
 #include "policy_port.h"
@@ -1162,7 +1163,15 @@ void lay_player_controls(HouseBuild& h) {
             h.table_class(canvas, io, classed("GameIo"));
             h.power_board(canvas, io, always_on(), {});
         }
-        const int controller_row=h.row(canvas, io, "game_controller");
+        studio::machines::GameControllerSettings controller;
+        std::uint64_t occupant{};
+        for(auto& line:h.lines_of("map_occupant")) {
+            std::string identity,room;
+            bool local{};
+            if(line>>std::quoted(identity)>>std::quoted(room)>>local&&local)controller.player=occupant;
+            ++occupant;
+        }
+        const int controller_row=h.row(canvas, io, "game_controller", saved(controller));
         auto camera=h.lines_of("map_view_rack");
         if(!camera.empty()) {
             if(!h.has("map_native_head_peer"))port_in(canvas,nodus_shell_wheel,io,contact(controller_row,5),fifo(sizeof(double),8));
@@ -1232,19 +1241,19 @@ void lay_player_controls(HouseBuild& h) {
 // Local native device peers retain the same system port records. Video and audio use the
 // existing tensor packet codec so neither a tensor handle nor a process address crosses the wire.
 constexpr std::uint16_t head_input_port=18810,head_display_info_port=18811,head_display_port=18812,
-                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815,head_aim_port=18817;
+                        head_pointer_port=18813,head_audio_port=18814,head_wheel_port=18815,head_hotbar_port=18816,head_aim_port=18817;
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 
 struct HeadRow {int table, row;};
 HeadRow head_stream(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& name,std::uint16_t port,
-                    int bytes,bool outgoing,bool dial,bool broadcast=false,bool release=false) {
+                    int bytes,bool outgoing,bool dial,bool broadcast=false,bool release=false,int back=0) {   // back: bytes of a record the other way
     nodus::net::TcpByteStreamConfig config;
     config.id="tcp_byte_stream";config.port=port;config.dial=dial;config.reconnectable=true;
     config.maximum_frame_bytes=bytes<0?head_packet_limit:std::uint64_t(bytes);
     config.pending_frames=!outgoing&&bytes>0?16:2;   // small records from the head: a late tick catches up at once
     config.broadcast_readers=broadcast?4:0;
     config.zero_on_disconnect=release;
-    if(outgoing)config.send_bytes=bytes;else config.receive_bytes=bytes;
+    config.send_bytes=outgoing?bytes:back;config.receive_bytes=outgoing?back:bytes;
     const int table=h.table(canvas,name);
     h.table_class(canvas,table,classed("DevicePeerStream"));
     h.power_board(canvas,table,always_on(),{});
@@ -1292,6 +1301,10 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         h.cable("@"+walker+".walk_collide:control aim > @Native head aim.tcp_byte_stream:send",
                 "bytes "+std::to_string(sizeof(studio::machines::InventoryPickupRay))+" slots 1 keep 1 empty skip");
     }
+    // The head's hotbar (house/hotbar.h) says whose slots it watches, and gets them; a head that goes watches nobody (0).
+    // The inventory, laid later, cables it (build_objects).
+    if(h.has("map_inventory_board"))
+        head_stream(h,canvas,"Native head hotbar",head_hotbar_port,sizeof(studio::machines::HotbarSlots),true,false,false,true,sizeof(std::int64_t));
     const char* tensor="bytes 8 slots 2 type abstract-tensor";
     head_codec(h,canvas,"Native head display packet",false,true);
     head_stream(h,canvas,"Native head display",head_display_port,-1,true,false,true);
@@ -1505,6 +1518,23 @@ void lay_data_dish(HouseBuild& h) {
     }
 }
 
+// The player's hotbar over the head's picture, under the views that take the whole head: laid before them.
+void lay_hotbar(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
+    using namespace studio::machines;
+    const auto tool=peer.tool_id("hotbar");
+    if(tool.empty()||!house.has("map_inventory_board"))return;
+    const auto link=head_stream(peer,canvas,"Device hotbar",head_hotbar_port,sizeof(HotbarSlots),false,true,false,false,sizeof(std::int64_t));
+    const auto [bar,row]=lay_row(canvas,"Hotbar",tool.c_str(),saved(hotbar_settings(house)));
+    lay_between(canvas,bar,row,{{nodus_shell_display,0,3,false}});
+    lay_cable(canvas,{link.table,contact(link.row,1),bar,row_contact(row,1)},fifo(sizeof(HotbarSlots),2));
+    lay_cable(canvas,{link.table,contact(link.row,2),bar,row_contact(row,2)},fifo(sizeof(std::int32_t),4));
+    lay_cable(canvas,{bar,row_contact(row,4),link.table,contact(link.row,0)},fifo(sizeof(std::int64_t),2));
+    for(int pin=0;pin<3;++pin)
+        if(!nodus_headless_set_port_empty(canvas,bar,row_contact(row,pin),nodus::kPortEmptySkip))throw std::runtime_error("Cannot clock the hotbar");
+    if(!nodus_headless_set_port_empty(canvas,link.table,contact(link.row,0),nodus::kPortEmptySkip)||!nodus_headless_set_module_empty_input(canvas,bar,1))
+        throw std::runtime_error("Cannot clock the hotbar");
+}
+
 // The head's work view, its shelf of photographs, and the stream that says where the player stands (house/work_view.h).
 void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
     using namespace studio::machines;
@@ -1572,6 +1602,7 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
             port_out(canvas,nodus_shell_audio,unpack.table,contact(unpack.row,1),tensors);
         }
         lay_shell_link(canvas);
+        lay_hotbar(house,peer,canvas);
         lay_work_view(house,peer,canvas);
         if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");

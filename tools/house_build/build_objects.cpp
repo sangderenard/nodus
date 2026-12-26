@@ -929,6 +929,7 @@ void lay_inventory(HouseBuild& h) {
     using F = studio::machines::InventoryField;
     for (int f = 0; f < int(F::count); ++f)
         start[f].assign(F(f) == F::selected ? actors : F(f) == F::slots ? actors * width : F(f) == F::workbench ? 1 : items, 0);
+    std::ranges::fill(start[std::size_t(F::selected)], 1);   // the first slot is in the hand: so is the first tool taken
     auto& kind = start[std::size_t(F::tool)];
     auto& requires_tool = start[std::size_t(F::requires_tool)];
     auto& installed = start[std::size_t(F::installed)];
@@ -977,7 +978,21 @@ void lay_inventory(HouseBuild& h) {
     }
     const int row = h.row(server, table, "inventory", settings);
     port_in(server, "inventory_order", table, row, 0, packets(sizeof(studio::machines::InventoryOrder), 64));
-    port_out(server, "inventory_receipt", table, row, 1, packets(sizeof(studio::machines::InventoryReceipt), 64));
+    // The number keys: the player's Game I/O chip (build_offices, laid before) chooses the slot.
+    for (auto& reader : h.lines_of("map_joystick_reader")) {
+        std::string stick, io;
+        if (!(reader >> std::quoted(stick) >> std::quoted(io))) throw std::runtime_error("Invalid Joystick Reader");
+        h.cable("@" + io + ".game_controller:inventory order > @" + board + ".inventory:inventory_order",
+                "bytes " + std::to_string(sizeof(studio::machines::InventoryOrder)) + " slots 8 empty skip");
+    }
+    // The head's hotbar, on its stream (build_offices, laid before): whose slots it watches in, those slots out.
+    if (h.has("map_native_head_peer")) {
+        h.cable("@Native head hotbar.tcp_byte_stream:receive > @" + board + ".inventory:slots watched", "bytes 8 slots 4 empty skip");
+        h.cable("@" + board + ".inventory:slots > @Native head hotbar.tcp_byte_stream:send",
+                "bytes " + std::to_string(sizeof(studio::machines::HotbarSlots)) + " slots 1 keep 1 empty skip");
+    }
+    // The newest receipt is kept: orders wait while a receipt has no room, and nobody has to read this port.
+    port_out(server, "inventory_receipt", table, row, 1, {sizeof(studio::machines::InventoryReceipt), 1, 1, -1, 2, 0, 0});
     // The shell's changes to the table as edits, a whole restored table as a load; the table back on its state wire.
     port_in(server, "inventory_edit", table, row, 2, packets(sizeof(studio::machines::InventoryEdit), 256));
     port_in(server, "inventory_load", table, row, 3, tensors(4));
