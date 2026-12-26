@@ -1285,12 +1285,16 @@ struct TensorMathImpl {
             const uint32_t n = ctx->n;
             const uint32_t k = ctx->k;
             for (uint32_t r = r0; r < r1; ++r) {
-                for (uint32_t c = 0; c < k; ++c) {
-                    Scalar acc = static_cast<Scalar>(0);
-                    for (uint32_t i = 0; i < n; ++i) {
-                        acc += A[r * n + i] * B[i * k + c];
-                    }
-                    C[r * k + c] = acc;
+                // One row of B at a time into the row of C: each element's
+                // terms are added in the same order as one column at a time
+                // would, so the answer is the same to the bit, and the inner
+                // loop is contiguous, which the compiler makes a vector loop.
+                Scalar* const row = C + static_cast<size_t>(r) * k;
+                std::fill_n(row, k, static_cast<Scalar>(0));
+                for (uint32_t i = 0; i < n; ++i) {
+                    const Scalar by = A[static_cast<size_t>(r) * n + i];
+                    const Scalar* const from = B + static_cast<size_t>(i) * k;
+                    for (uint32_t c = 0; c < k; ++c) row[c] += by * from[c];
                 }
             }
         };
@@ -1303,7 +1307,10 @@ struct TensorMathImpl {
         ctx.n = n;
         ctx.k = k;
 
-        submit_row_jobs(tensor_op_pool(), matmul_rows, &ctx, 0, m);
+        // A product done in about a tenth of a millisecond is not worth handing
+        // to the pool, whose workers every caller shares.
+        if (static_cast<uint64_t>(m) * n * k < (1u << 20)) matmul_rows(&ctx, 0, m);
+        else submit_row_jobs(tensor_op_pool(), matmul_rows, &ctx, 0, m);
 
         amap.unmap();
         bmap.unmap();
@@ -7814,6 +7821,46 @@ static bool canonical_is_binary(nodus::ops::CanonicalOp op) {
            (op >= Op::LESS && op <= Op::MINIMUM);
 }
 
+// One inner run of an operation known when compiled, contiguous or one value
+// repeated: a plain loop over arrays, which the compiler makes a vector loop.
+// The value of each element is canonical_*_value's own.
+template <nodus::ops::CanonicalOp Op, class Scalar>
+static void elementwise_run(Scalar* out, const Scalar* left, bool left_many,
+                            const Scalar* right, bool right_many, uint64_t n) {
+    if constexpr (Op == nodus::ops::CanonicalOp::SQRT) {
+        for (uint64_t i = 0; i < n; ++i) out[i] = canonical_unary_value(Op, left[i]);
+    } else if (left_many && right_many) {
+        for (uint64_t i = 0; i < n; ++i) out[i] = canonical_binary_value(Op, left[i], right[i]);
+    } else if (left_many) {
+        const Scalar r = *right;
+        for (uint64_t i = 0; i < n; ++i) out[i] = canonical_binary_value(Op, left[i], r);
+    } else {
+        const Scalar l = *left;
+        for (uint64_t i = 0; i < n; ++i) out[i] = canonical_binary_value(Op, l, right[i]);
+    }
+}
+// Runs it that way if it is one of these operations; false leaves it to the
+// loop that takes any operation and any stride.
+template <class Scalar>
+static bool elementwise_run_of(nodus::ops::CanonicalOp op, Scalar* out,
+                               const Scalar* left, bool left_many,
+                               const Scalar* right, bool right_many, uint64_t n) {
+    using Op = nodus::ops::CanonicalOp;
+    switch (op) {
+        case Op::ADD: elementwise_run<Op::ADD>(out, left, left_many, right, right_many, n); return true;
+        case Op::SUB: elementwise_run<Op::SUB>(out, left, left_many, right, right_many, n); return true;
+        case Op::MUL: elementwise_run<Op::MUL>(out, left, left_many, right, right_many, n); return true;
+        case Op::MAXIMUM: elementwise_run<Op::MAXIMUM>(out, left, left_many, right, right_many, n); return true;
+        case Op::MINIMUM: elementwise_run<Op::MINIMUM>(out, left, left_many, right, right_many, n); return true;
+        default: break;
+    }
+    if constexpr (std::is_floating_point_v<Scalar>) {
+        if (op == Op::TRUEDIV) { elementwise_run<Op::TRUEDIV>(out, left, left_many, right, right_many, n); return true; }
+        if (op == Op::SQRT && left_many) { elementwise_run<Op::SQRT>(out, left, left_many, right, right_many, n); return true; }
+    }
+    return false;
+}
+
 template <class Scalar>
 static void elementwise_range(
     const TensorOpPlan& plan,
@@ -7859,6 +7906,14 @@ static void elementwise_range(
                 : plan.b.byte_strides.back() / sizeof(Scalar);
         const uint64_t output_step =
             rank == 0 ? 0 : plan.out.byte_strides.back() / sizeof(Scalar);
+
+        if (output_step == 1 && left_step <= 1 && right_step <= 1 && (left_step || right_step)) {
+            const Scalar* const second = has_right_tensor ? right : &right_scalar;
+            const bool done = scalar_on_left
+                ? elementwise_run_of(op, output, second, right_step == 1, left, left_step == 1, inner)
+                : elementwise_run_of(op, output, left, left_step == 1, second, right_step == 1, inner);
+            if (done) continue;
+        }
 
         uint64_t li = 0;
         uint64_t ri = 0;
