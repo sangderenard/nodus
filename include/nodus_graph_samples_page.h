@@ -58,7 +58,7 @@ const realNumber=v=>!isFinite(v)?'-':Math.abs(v)>=1e5||v&&Math.abs(v)<1e-3?v.toE
 function realPaint(w,s){ const c=w.canvas, W=c.width, H=c.height, g=c.getContext('2d'), n=s.rows*s.cols; g.fillStyle='#0b0b10'; g.fillRect(0,0,W,H);
   if(s.rows>2||s.ch>1){ const k=document.createElement('canvas'); k.width=s.cols; k.height=s.rows; const q=k.getContext('2d'), d=q.createImageData(s.cols,s.rows), top=s.plain?1:255/s.peak;
     for(let i=0;i<n;i++){ const x=s.ch>=3?[0,1,2].map(j=>Math.max(0,s.v[i*s.ch+j]*top)):realShade(s.v[i*s.ch]/s.peak,!s.plain&&s.lo<0); d.data.set([x[0],x[1],x[2],255],i*4); }
-    q.putImageData(d,0,0); g.imageSmoothingEnabled=false; const z=Math.min(W/s.allCols,H/s.allRows)||1, a=Math.max(8,s.allCols*z), b=Math.max(8,s.allRows*z); g.drawImage(k,(W-a)/2,(H-b)/2,a,b); return; }
+    q.putImageData(d,0,0); g.imageSmoothingEnabled=s.ch===3&&s.rows>24; const z=Math.min(W/s.allCols,H/s.allRows)||1, a=Math.max(8,s.allCols*z), b=Math.max(8,s.allRows*z); g.drawImage(k,(W-a)/2,(H-b)/2,a,b); return; }
   if(!s.wave){ const top=s.peak, zero=!s.plain&&s.lo<0?H/2:H-3; for(let i=0;i<n;i++){ const x=s.v[i]/top, y=x*(zero-4); g.fillStyle='rgb('+realShade(x,s.lo<0).map(Math.round)+')'; g.fillRect(i*W/n+.5,Math.min(zero,zero-y),Math.max(1,W/n-1.5),Math.max(1.5,Math.abs(y))); } return; }
   g.strokeStyle='#2a2a34'; g.beginPath(); g.moveTo(0,H/2); g.lineTo(W,H/2); g.stroke();
   for(let r=s.rows-1;r>=0;r--){ g.strokeStyle=r?'#ffb054':'#58e2d6'; g.lineWidth=2; g.beginPath(); for(let i=0;i<s.cols;i++){ const y=H/2-s.v[r*s.cols+i]/s.peak*(H/2-6); i?g.lineTo(i*W/(s.cols-1),y):g.moveTo(0,y); } g.stroke(); } }
@@ -74,15 +74,19 @@ function realWindow(p,e){ if(!realOf(p,e)||REAL.panels.some(w=>w.key===e.key)) r
   REAL.panels.push(w); if(REAL.panels.length>6){ REAL.panels[0].box.remove(); REAL.panels.shift(); } realWindows(p); }
 function realWindows(p){ if(!p) return; REAL.panels.forEach(w=>{ const e=pathsOf(p)&&p.pathBy[w.key], s=e&&realOf(p,e); if(!s||s===w.shown) return; w.shown=s; realPaint(w,s);
   w.foot.textContent=(s.plain&&!s.dtype?s.allCols+' bytes a packet':(s.allRows>1||s.ch>1?s.allRows+' \u00d7 ':'')+s.allCols+(s.ch>1?' \u00d7 '+s.ch:'')+' '+(REAL_KIND[s.dtype]||'')+(s.cols<s.allCols||s.rows<s.allRows?(s.wave?', its first '+s.cols:', '+s.rows+' \u00d7 '+s.cols+' of it'):''))+'   '+(s.plain?'':realNumber(s.lo)+' to '+realNumber(s.hi))+(s.lost?'   '+s.lost+' not finite':'')+(s.wave&&s.rows>1?'   blue in phase, amber quadrature':''); }); }
+// A feed with a picture in it shows it without being asked, once; closed, it stays closed until real data is turned on again.
+function realPictures(p){ if(!p||!pathsOf(p)) return; REAL.shownFor=REAL.shownFor||new Set(); const e=Object.values(p.pathBy||{}).find(e=>{ const s=realOf(p,e); return s&&s.ch===3&&s.rows>24; }); const id=p.label;
+  if(!e||REAL.shownFor.has(id)) return; REAL.shownFor.add(id); realWindow(p,e); const w=REAL.panels.find(w=>w.key===e.key); if(!w) return; const s=realOf(p,e), wide=Math.min(innerWidth-24,480);
+  w.box.style.width=wide+'px'; w.canvas.width=Math.max(480,s.cols); w.canvas.height=Math.round(w.canvas.width*s.allRows/s.allCols); w.canvas.style.height=Math.round(wide*s.allRows/s.allCols)+'px'; w.shown=null; }
 // ---- on and off ----
 function realTold(text,bad){ REAL.note=text; const n=document.getElementById('real-note'); if(n){ n.textContent=text; n.style.color=bad?'#ff9a8a':'#aaa'; } }
 async function realTurn(){ if(!REAL.on) return; let wait=250; try{ if(document.hidden) wait=1000; else { const r=await fetch(realURL+'?columns=256&have='+REAL.version,{cache:'no-store',credentials:'same-origin'});
       if(r.status===401||r.status===403){ realSwitch(false); return realTold(r.status===401?'Sign in to SpeakToMe first, then turn this on here.':'Your account has no right to see Nodus data.',true); }
       if(r.status===200){ const all=await r.json(); REAL.version=r.headers.get('X-Graph-Version')||String(Date.now()); let n=0; REAL.cut=0; all.feeds.forEach(f=>{ const kept_=REAL.feeds.get(f.name)||new Map(); f.samples.forEach(s=>kept_.set(s[0]+'.'+s[1],realSample(s))); REAL.feeds.set(f.name,kept_); n+=kept_.size; REAL.cut+=f.left_out; });
-        if(kept.light&&REAL.lit!==n){ REAL.lit=n; kept.light(); } realWindows(kept.page); realTold('Real packets on '+n+' cables. Click a cable for its window.'+(REAL.cut?' '+REAL.cut+' did not fit.':'')); }
+        if(kept.light&&REAL.lit!==n){ REAL.lit=n; kept.light(); } realPictures(kept.page); realWindows(kept.page); realTold('Real packets on '+n+' cables. Click a cable for its window.'+(REAL.cut?' '+REAL.cut+' did not fit.':'')); }
       else if(r.status!==204&&r.status!==202){ realTold('No data just now ('+r.status+').',true); wait=2000; } } }catch(e){ realTold('No data just now.',true); wait=2000; }
   if(REAL.on) REAL.timer=setTimeout(realTurn,wait); }
-function realSwitch(on){ REAL.on=on; clearTimeout(REAL.timer); REAL.feeds.clear(); REAL.version=''; REAL.lit=0; REAL.shape=null; REAL.texture=null; const b=document.getElementById('real-switch'); if(b){ b.textContent=on?'Turn real data off':'Real data\u2026'; b.style.background=on?'#6b2a22':''; b.style.color=on?'#fff':''; }
+function realSwitch(on){ REAL.on=on; REAL.shownFor=null; clearTimeout(REAL.timer); REAL.feeds.clear(); REAL.version=''; REAL.lit=0; REAL.shape=null; REAL.texture=null; const b=document.getElementById('real-switch'); if(b){ b.textContent=on?'Turn real data off':'Real data\u2026'; b.style.background=on?'#6b2a22':''; b.style.color=on?'#fff':''; }
   if(!on){ REAL.panels.forEach(w=>w.box.remove()); REAL.panels=[]; realTold(''); if(kept.light) kept.light(); } else { realTold('Asking for packets\u2026'); realTurn(); } }
 if(typeof LIVE!=='undefined'){ const hold=document.getElementById('hold')||[...document.querySelectorAll('button')].find(b=>/reading as A/.test(b.textContent)), b=document.createElement('button'), note=document.createElement('span'), ask=document.createElement('dialog');
   b.id='real-switch'; b.type='button'; b.textContent='Real data\u2026'; if(hold) b.style.cssText=hold.style.cssText; b.style.marginLeft='8px'; note.id='real-note'; note.style.cssText='margin-left:8px;font-size:12px;color:#aaa';
@@ -90,5 +94,14 @@ if(typeof LIVE!=='undefined'){ const hold=document.getElementById('hold')||[...d
   ask.innerHTML='<div style="font-size:19px;font-weight:700;color:#ff8a72;margin-bottom:8px">\u26a0 This slows the system down</div><p style="margin:0 0 10px">Real data copies packets out of the running graph, several times a second, for as long as this page shows them. Everything the graph does gets slower while it is on, for everybody.</p><p style="margin:0 0 14px">Cables then show what they carry: signals as their waveform, other packets as a ribbon of their values. It works for signed-in people with Nodus access and changes no settings.</p><form method="dialog" style="display:flex;gap:8px;justify-content:flex-end"><button value="no" style="padding:6px 12px">Leave it off</button><button value="yes" style="padding:6px 12px;background:#b23a26;color:#fff;border:0;border-radius:4px">Turn it on</button></form>';
   ask.addEventListener('close',()=>{ if(ask.returnValue==='yes') realSwitch(true); }); b.onclick=()=>REAL.on?realSwitch(false):(ask.returnValue='',ask.showModal()); document.body.append(ask);
   if(hold&&hold.parentNode){ hold.after(b); b.after(note); } else { document.body.prepend(b,note); } }
+
+// ---- what is on the page, for an instance that rests until it is watched; and an address that opens one feed ----
+if(typeof LIVE!=='undefined'&&typeof feeds!=='undefined'){ const asked=(()=>{ try{ return decodeURIComponent(location.hash.slice(1)); }catch(_){ return ''; } })(); let told='', opened=!asked, offered=!asked;
+  const sayLook=()=>{ if(document.hidden) return; const ids=new Set(!feeds.size&&asked?['peer:'+JSON.stringify(['',asked])]:selV.value==='a'||selV.value==='edgesa'||selV.value==='edgeworka'?[selA.value]:selV.value==='b'||selV.value==='edges'||selV.value==='edgework'?[selB.value]:[selA.value,selB.value]);
+    told=[...ids].join(); ids.forEach(id=>{ let look=id==='home'?'here':id==='live'?'all':''; if(id.startsWith('peer:')) look='feed:'+JSON.parse(id.slice(5)).pop(); if(look) fetch(LIVE+'?look='+encodeURIComponent(look),{cache:'no-store'}).catch(()=>{}); }); };
+  const open_=()=>{ const id=[...feeds].find(([k,f])=>k.startsWith('peer:')&&f.title.toLowerCase()===asked.toLowerCase()); if(!id) return; opened=true; selA.value=selB.value=id[0]; selA.dispatchEvent(new Event('change')); };
+  setInterval(()=>{ if(!opened) open_(); if(opened&&!offered&&!document.querySelector('dialog[open]')){ offered=true; if(!REAL.on) document.getElementById('real-switch').click(); }
+    const now=[selV.value,selA.value,selB.value].join(); if(now!==sayLook.now){ sayLook.now=now; sayLook(); } },500); setInterval(sayLook,4000); sayLook(); document.addEventListener('visibilitychange',sayLook);
+  addEventListener('hashchange',()=>location.reload()); }
 )JS";
 }  // namespace house_load

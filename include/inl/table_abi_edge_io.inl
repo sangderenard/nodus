@@ -728,6 +728,14 @@ int32_t gp_table_edge_waiting(GP_TableContext* ctx, int32_t edge_idx) {
     return static_cast<int32_t>(std::min<uint64_t>(head > tail ? head - tail : 0, INT32_MAX));
 }
 
+uint64_t gp_table_edge_sent(GP_TableContext* ctx, int32_t edge_idx) {
+    if (!ctx || edge_idx < 0) return 0;
+    ensure_edge_fifos(ctx);
+    if (static_cast<size_t>(edge_idx) >= ctx->edge_fifos.size()) return 0;
+    const EdgeTensorFifo& fifo = ctx->edge_fifos[static_cast<size_t>(edge_idx)];
+    return fifo.impl && fifo.impl->configured ? fifo.impl->write_seq.load(std::memory_order_acquire) : 0;
+}
+
 // Every run has a number of its own: the thread's in the high bits, its count of runs below.
 unsigned long long gp_table_run_begin(void) {
     static std::atomic<uint64_t> threads{0};

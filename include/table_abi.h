@@ -489,6 +489,8 @@ int32_t gp_table_edge_subscribe(GP_TableContext* ctx, int32_t edge_idx, unsigned
 // Subscribe with explicit start policy. If `start_at_head` is non-zero, the subscriber
 // begins at the current write head (new samples only). If zero, it begins at the
 // earliest sample still addressable within the ring capacity (best-effort).
+// The packets published on an edge since it was made; 0 when it has no queue.
+uint64_t gp_table_edge_sent(GP_TableContext* ctx, int32_t edge_idx);
 int32_t gp_table_edge_subscribe_ex(GP_TableContext* ctx, int32_t edge_idx, unsigned long long subscriber_key, int32_t start_at_head);
 // Edge `edge_idx` of `ctx` holds the very FIFO of edge `from_edge` of `from` (another table, in any canvas): one ring,
 // written at one end and read at the other. Returns 1, or 0 on a bad index.

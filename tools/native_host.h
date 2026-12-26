@@ -33,6 +33,9 @@
 //   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
 //   --fuse-itself CHECKOUT  gets the table that compiles it, from its first seconds on (nodus_headless_fuse_itself)
 //   --fuse-hold NAME        a table whose name begins so stands still while a group is timed; may be repeated
+//   --rest-unwatched TABLE   that table of the top canvas rests while nobody looks at this graph, on its page or over a link, and
+//   goes on when somebody does; repeatable   --watched-by TABLE   packets that table sends (a game window's input) count as somebody
+//   --watched-display PLACE=WxH   a camera's display-info input (@table.row:port), told of a display that size while somebody looks but the window is closed
 //   --serve-graph PORT      serves this graph's page, and those of the instances it looks at, on 127.0.0.1 (nodus_headless_serve_graph)
 //   --share-samples ID   the same as --share-graph, and lets it see what the cables carry, which slows this graph while it looks
 //   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
@@ -117,6 +120,9 @@ struct Options {
     std::vector<std::string> share_graphs, share_samples;
     std::string fuse_itself, fuse_hold;
     int serve_graph = 0;
+    std::string rest_unwatched, watched_by;      // tables, a line each
+    std::string watched_display;                 // the place, and how large
+    uint32_t watched_width = 0, watched_height = 0;
     struct ViewGraph { std::string id, name; int period_ms; };
     std::vector<ViewGraph> view_graphs;
     std::vector<std::string> prebuilt_tool_packages;
@@ -209,7 +215,7 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--fuse-itself", "--fuse-hold", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
@@ -276,6 +282,14 @@ inline bool parse(int argc, char** argv, Options& o) {
             o.offer_rows.push_back({p[0], p[1]});
         }
         else if (name == "--fuse-itself") o.fuse_itself = value;
+        else if (name == "--rest-unwatched") o.rest_unwatched += value + "\n";
+        else if (name == "--watched-display") {
+            const auto at = value.rfind('=');
+            if (at == std::string::npos || std::sscanf(value.c_str() + at + 1, "%ux%u", &o.watched_width, &o.watched_height) != 2 || !o.watched_width || !o.watched_height ||
+                o.watched_width > 8192 || o.watched_height > 8192) throw std::runtime_error("--watched-display is a place=WIDTHxHEIGHT");
+            o.watched_display = value.substr(0, at);
+        }
+        else if (name == "--watched-by") o.watched_by += value + "\n";
         else if (name == "--serve-graph") o.serve_graph = std::stoi(value);
         else if (name == "--fuse-hold") o.fuse_hold += value + "\n";
         else if (name == "--share-graph") o.share_graphs.push_back(value);
@@ -454,6 +468,14 @@ public:
             if (o_.serve_graph) {
                 char why[512]{};
                 if (nodus_headless_serve_graph(g_, o_.serve_graph, why, sizeof(why)) < 0) throw std::runtime_error(std::string("the graph's page cannot be served: ") + why);
+            }
+            if (!o_.rest_unwatched.empty()) {
+                char why[512]{};
+                if (nodus_headless_rest_unwatched(g_, o_.rest_unwatched.c_str(), o_.watched_by.c_str(), why, sizeof(why)) < 0) throw std::runtime_error(std::string("nothing can rest until it is watched: ") + why);
+                if (!o_.watched_display.empty()) {
+                    const NodusShellDisplayInfo come{o_.watched_width, o_.watched_height, 1, 1, 30.}, gone{};
+                    if (!nodus_headless_tell_viewer(g_, o_.watched_display.c_str(), &come, &gone, int32_t(sizeof(come)), why, sizeof(why))) throw std::runtime_error(std::string("no camera can be told of a viewer: ") + why);
+                }
             }
             for (const auto& id : o_.share_samples)
                 if (!nodus_headless_share_samples(g_, id.c_str(), 1)) throw std::runtime_error("graph could not be shared on link " + id);
