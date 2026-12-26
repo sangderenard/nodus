@@ -47,8 +47,29 @@ def read_controls(path):
                 numbers = [float(word) for word in words[7:19]]
                 half = [float(word) for word in words[19:21]]
                 controls.append({"machine": words[1], "id": words[2], "label": words[3], "drag": words[6] == "1",
-                                 "center": numbers[:3], "normal": numbers[9:12], "half": half})
+                                 "center": numbers[:3], "right": numbers[3:6], "up": numbers[6:9],
+                                 "normal": numbers[9:12], "half": half})
     return controls
+
+
+def standing_cameras(path, controls):
+    """The cameras that stand in the house: where each looks from and to (the package's camera-heads.txt), and the button
+    one puts an eye to it with."""
+    cameras = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return cameras
+    for line in lines:
+        words = shlex.split(line)
+        if len(words) != 8:
+            continue
+        for control in controls:
+            if control["machine"] == words[0] and control["id"].endswith(".button_finder"):
+                pose = [float(word) for word in words[2:]]
+                cameras.append({"name": words[0], "eye": pose[:3], "direction": pose[3:],
+                                "press": {key: control[key] for key in ("center", "right", "up", "normal", "half")}})
+    return cameras
 
 
 def place(photo, control):

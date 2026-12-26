@@ -7,7 +7,8 @@
 //     cable to the store;
 //   - the inventory (map_inventory_board, inventory_* lines): the board in the map machine's canvas with the
 //     inventory row, its config and its starting fields, and its order / receipt / edit / load / state ports;
-//   - the control desk (every board_controls row laid in the house) and the Room edit asker (map_edit_clearance).
+//   - the control desk (every board_controls row laid in the house) and the Room edit asker (map_edit_clearance);
+//   - the wall press (wall_press_target): the Room editor tool's work, asked of the Room edit card, on the house's walls.
 //
 // These run after the machines, compute, power, outdoors, timing and offices were laid: the map machine and the
 // Blueprint's machine are found in the tree by their identities, and so are the socketed boards' controls.
@@ -21,6 +22,7 @@
 #include "house/phong_board.h"
 #include "house/photo_desk.h"
 #include "house/photo_sync.h"
+#include "house/pond_ground.h"
 #include "house/studio_lights.h"
 #include "house/hdr_board.h"
 #include "house/light_board.h"
@@ -38,6 +40,7 @@
 #include "house/walk_signals.h"
 #include "house/vcr_capture.h"
 #include "house/walk_world.h"
+#include "house/wall_press.h"
 #include "machine_table.h"
 #include "table_object.h"
 
@@ -1237,6 +1240,85 @@ void lay_panel_screens(HouseBuild& h) {
     }
 }
 
+// The wall press (wall_press_* lines): the row that moves a wall with the Room editor tool. It takes the hand's uses and
+// trigger pulls after the inventory and hands on what is not for a wall (lay_control_desk); the Room edit card answers it
+// (lay_edit_asker). Its parts are the walker's, and the soil outside a wall is the ground's when the house has one.
+constexpr const char* kWallPress = "Wall press";
+bool lays_wall_press(const HouseBuild& h) {
+    return h.has("wall_press_target") && h.has("map_edit_clearance") && h.has("map_walk_board") && h.has("map_inventory_board");
+}
+void lay_wall_press(HouseBuild& h) {
+    if (!lays_wall_press(h)) return;
+    using namespace studio::machines;
+    WallPressSettings press;
+    {   // The worker is the old shell's; the lawn's level is its last value.
+        auto lines = h.lines_of("wall_press_worker");
+        std::string skipped;
+        if (lines.size() != 1) throw std::runtime_error("The wall press needs one wall_press_worker line");
+        for (int i = 0; i < 6; ++i) lines.front() >> std::quoted(skipped);
+        if (!(lines.front() >> press.grade)) throw std::runtime_error("Invalid wall press grade");
+    }
+    // A wall's soil and its parts are the lines after its own.
+    std::ifstream scene(h.package / "studio-property.sdl.txt");
+    if (!scene) throw std::runtime_error("Cannot read the house's scene for its walls");
+    const auto wall = [&]() -> WallPressWall& {
+        if (press.walls.empty()) throw std::runtime_error("A wall press line belongs to no wall");
+        return press.walls.back();
+    };
+    for (std::string text; std::getline(scene, text);) {
+        if (!text.starts_with("wall_press_")) continue;
+        std::istringstream line(text);
+        std::string kind;
+        line >> kind;
+        if (kind == "wall_press_target") {
+            auto& w = press.walls.emplace_back();
+            bool opening{};
+            line >> std::quoted(w.key) >> std::quoted(w.label) >> w.axis >> w.plane;
+            for (auto* v : {&w.low, &w.high}) for (double& x : *v) line >> x;
+            line >> w.sign >> w.forward >> w.inward >> opening;
+            if (!line || (w.axis != 0 && w.axis != 2) || (w.sign != 1 && w.sign != -1) || w.forward < 0. || w.inward < 0.)
+                throw std::runtime_error("Invalid wall press target " + w.key);
+        } else if (kind == "wall_press_soil") {
+            auto& w = wall();
+            line >> w.speed >> w.soil_start >> w.cavity >> w.saved_heave >> w.area;
+            for (double& x : w.lawn) line >> x;
+            if (!line || !(w.speed > 0.)) throw std::runtime_error("Invalid wall press soil of " + w.key);
+        } else if (kind == "wall_press_member") {
+            WallPressMember m;
+            if (!(line >> m.pose >> m.mode >> m.anchor) || m.pose <= 0 || m.mode < 0 || m.mode > 2)
+                throw std::runtime_error("Invalid part of the wall " + wall().key);
+            wall().members.push_back(m);
+        } else if (kind == "wall_press_tile") {
+            std::int32_t pose{};
+            if (!(line >> pose) || pose <= 0) throw std::runtime_error("Invalid wall press tile");
+            press.tiles.push_back(pose);
+        }
+    }
+    std::int64_t item = 0;
+    for (auto& row : h.lines_of("inventory_part")) {
+        std::string identity, name;
+        if (row >> std::quoted(identity) >> std::quoted(name) && name == "Room editor") {
+            if (press.tool >= 0) throw std::runtime_error("The house has two Room editors");
+            press.tool = item;
+        }
+        ++item;
+    }
+    if (press.tool < 0) throw std::runtime_error("The Room editor is not among the inventory's parts");
+    std::string walker;
+    h.lines_of("map_walk_board").front() >> std::quoted(walker);
+    const int table = h.table(h.house, kWallPress);
+    h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass WallPress\n") + kPowerBoardFields);
+    h.power_board(h.house, table, always_on(), {});
+    h.row(h.house, table, "wall_press", saved(press));
+    const std::string at = std::string("@") + kWallPress + ".wall_press:";
+    h.split(walker, "walk_collide", {"control aim"}, sizeof(InventoryPickupRay), false, true);
+    h.cable("@" + walker + ".walk_collide:control aim > " + at + "aim", "bytes " + std::to_string(sizeof(InventoryPickupRay)) + " slots 8 empty skip");
+    h.cable(at + "walker edits > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
+    NodusHeadlessGraph* ground = nullptr;
+    if (nodus_headless_find_place(h.top, "@Pond ground", &ground) >= 0)
+        h.cable(at + "ground order > @Pond ground.pond_ground:orders", "bytes " + std::to_string(sizeof(GroundOrder)) + " slots 64 empty skip");
+}
+
 void lay_control_desk(HouseBuild& h) {
     const auto controls_id = h.tool_id("board_controls");
     if (controls_id.empty()) throw std::runtime_error("The row board_controls did not build");
@@ -1262,14 +1344,24 @@ void lay_control_desk(HouseBuild& h) {
     NodusHeadlessGraph* ground_canvas = nullptr;
     const bool ground = !walker.empty() && !inventory.empty() &&
                         nodus_headless_find_place(h.top, "@Pond ground", &ground_canvas) >= 0;
+    // The wall press comes before it: with the Room editor held, a use or a pull aimed at a wall is the wall's.
+    const auto fire_contract="bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip";
+    std::string hand="@"+inventory+".inventory:";
+    if (lays_wall_press(h)) {
+        const std::string press=std::string("@")+kWallPress+".wall_press:";
+        if (ground) h.split(inventory,"inventory",{"selected item"},sizeof(std::int64_t),false,true);
+        h.cable(hand+"selected item > "+press+"hand item","bytes 8 slots 1 keep 1 empty skip");
+        h.cable(hand+"unclaimed use > "+press+"use ray",ray_contract+" empty skip");
+        h.cable(hand+"unclaimed fire > "+press+"trigger",fire_contract);
+        hand=press;
+    }
     if (ground) {
-        h.cable("@"+inventory+".inventory:unclaimed use > @Pond ground.pond_ground:use ray",ray_contract+" empty skip");
+        h.cable(hand+"unclaimed use > @Pond ground.pond_ground:use ray",ray_contract+" empty skip");
         h.cable("@Pond ground.pond_ground:unclaimed use > "+to_walker,ray_contract);
         h.cable("@"+inventory+".inventory:selected item > @Pond ground.pond_ground:hand item","bytes 8 slots 1 keep 1 empty skip");
-        h.cable("@"+inventory+".inventory:unclaimed fire > @Pond ground.pond_ground:trigger",
-                "bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip");
+        h.cable(hand+"unclaimed fire > @Pond ground.pond_ground:trigger",fire_contract);
     } else if (!walker.empty() && !inventory.empty())
-        h.cable("@"+inventory+".inventory:unclaimed use > "+to_walker,ray_contract);
+        h.cable(hand+"unclaimed use > "+to_walker,ray_contract);
     if(actor_uses&&!inventory.empty())
         h.cable("@"+inventory+".inventory:actor unclaimed use > "+actor_return,actor_contract);
     if(!inventory.empty()&&h.has("map_projectile_trigger")) {
@@ -1532,8 +1624,24 @@ void lay_edit_asker(HouseBuild& h) {
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass RoomEditAsker\n") + kPowerBoardFields);
     h.power_board(h.house, table, always_on(), {});
     const int row = h.row(h.house, table, "card_asker", saved(studio::machines::CardAskerSettings{inputs, outputs}));
-    port_in(h.house, "edit_ask", table, row, 0, packets(static_cast<std::int32_t>(sizeof(studio::machines::CardAsk)), 16));
-    port_out(h.house, "edit_answer", table, row, 1, packets(static_cast<std::int32_t>(sizeof(studio::machines::CardAnswer)), 16));
+    if (lays_wall_press(h)) {
+        // The wall press asks it. Its numbers go to the card by place, so the card's contacts must be the ones it means.
+        constexpr const char* asks[]{"previous", "direction", "speed", "elapsed", "inward", "forward", "soil_start", "cavity",
+                                     "saved_heave", "area", "margin"};
+        constexpr const char* answers[]{"distance", "frontier", "heave", "allowed"};
+        const auto begins = [](const auto& contacts, const auto& names) {
+            return contacts.size() >= std::size(names) &&
+                   std::equal(std::begin(names), std::end(names), contacts.begin(), [](const char* name, const auto& c) { return c.first == name; });
+        };
+        if (!begins(design.inputs, asks) || !begins(design.outputs, answers))
+            throw std::runtime_error("The Room edit card's contacts are not the wall press's");
+        const std::string press = std::string("@") + kWallPress + ".wall_press:", asker = "@Room edit asker.card_asker:";
+        h.cable(press + "ask > " + asker + "ask", "bytes " + std::to_string(sizeof(studio::machines::CardAsk)) + " slots 2 empty skip");
+        h.cable(asker + "answer > " + press + "answer", "bytes " + std::to_string(sizeof(studio::machines::CardAnswer)) + " slots 2 empty skip");
+    } else {
+        port_in(h.house, "edit_ask", table, row, 0, packets(static_cast<std::int32_t>(sizeof(studio::machines::CardAsk)), 16));
+        port_out(h.house, "edit_answer", table, row, 1, packets(static_cast<std::int32_t>(sizeof(studio::machines::CardAnswer)), 16));
+    }
     const auto fifo = tensors(8);
     char error[256]{};
     int pin = 2;
@@ -1626,6 +1734,7 @@ void build_objects(HouseBuild& h) {
     lay_inventory(h);
     lay_photo_desk(h);
     lay_panel_screens(h);
+    lay_wall_press(h);
     lay_control_desk(h);
     lay_edit_asker(h);
 }

@@ -14,10 +14,11 @@
 //
 // A Python row is compiled ahead of the lay from its descriptor (python_row.cpp); the lay takes what is kept, or the Python:
 //
-//   nodus_row_build <row>.pyabi [--turing=<folder>] [--python=<file>] [--limit=<seconds a try>] [--again]
+//   nodus_row_build <row>.pyabi [--turing=<folder>] [--python=<file>] [--limit=<seconds a try>] [--again] [--bytes=<port>:<n>]
 //                                                    compiled whole, or with call-outs to Python, or left Python; prints what
 //                                                    each try came to, "row <id>" and "result native|call-outs|stays Python".
-//                                                    Its own modules are found beside its source and on PYTHONPATH
+//                                                    Its own modules are found beside its source and on PYTHONPATH.
+//                                                    A bytes port is given all lengths, or the one --bytes says it takes
 #include "nodus_headless_abi.h"
 #include "python_row.h"
 #include "fuse_source.h"
@@ -91,6 +92,7 @@ int main(int argc, char** argv) {
         else if (a.rfind("--limit=", 0) == 0) from_python.limit = std::atoi(a.c_str() + 8);
         else if (a.rfind("--compare=", 0) == 0) compare = a.substr(10);     // python_row.cpp's own second process
         else if (a == "--again") from_python.again = true;
+        else if (const auto of = a.rfind(':'); a.rfind("--bytes=", 0) == 0 && of != std::string::npos) from_python.sizes[a.substr(8, of - 8)] = std::strtoull(a.c_str() + of + 1, nullptr, 10);
         else source = a;
     }
     std::error_code e;
@@ -100,7 +102,7 @@ int main(int argc, char** argv) {
     }
     const fs::path main = fs::absolute(source).lexically_normal(), repo = fs::absolute(root).lexically_normal();
     if (main.extension() == ".pyabi" || main.extension() == ".pyrow") {
-        if (!compare.empty()) return compare_python_row(main, fs::absolute(compare), repo);
+        if (!compare.empty()) return compare_python_row(main, fs::absolute(compare), repo, from_python.sizes);
         from_python.descriptor = main; from_python.repo = repo; from_python.python = python;
         from_python.turing = fs::absolute(turing).lexically_normal();
         from_python.program = fs::absolute(argv[0]);

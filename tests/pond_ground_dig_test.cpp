@@ -5,6 +5,8 @@
 #include "module_library/source/tools/house/pond_ground.h"
 #include "module_library/source/tools/house/house_map.h"
 #include "module_library/source/tools/house/board_timing_card.h"
+#include "module_library/source/tools/house/card_asker.h"
+#include "module_library/source/tools/house/wall_press.h"
 #include "house_row_test_ports.h"
 #include "soil_laws_reference.h"
 
@@ -214,6 +216,104 @@ std::vector<std::uint8_t> bytes_of(const GroundSetup& s) {
     CHECK(s.serialize(out));
     return out.bytes;
 }
+// The room's wall before the loose fill (its outer face at x 1.8, outward -x), with a slab from it to x 4, for the wall press.
+WallPressSettings room_wall() {
+    WallPressSettings s;
+    s.tool = 30;
+    s.grade = 1.8;
+    for (int i = 0; i < 48; ++i) s.tiles.push_back(20 + i);
+    auto& w = s.walls.emplace_back();
+    w.key = "room/left";
+    w.axis = 0;
+    w.sign = -1;
+    w.plane = 1.9;
+    w.low = {1.8, 0., 0.};
+    w.high = {1.9, 1.8, .6};
+    w.inward = .2;
+    w.forward = .1;
+    w.speed = .035;
+    w.area = 1.08;
+    w.lawn = {-3., 1.5, -1., 1.};
+    w.members = {{7, WallPressMember::moves, 0.}, {8, WallPressMember::stretches, 4.}};
+    return s;
+}
+// The wall press row with its wires: the Room edit card (engine_toy room_edit_rows) answers its questions by the next tick,
+// and its orders go to `ground`.
+struct Press {
+    enum { use_in, use_out, fire_in, fire_out, hand_in, aim_in, ask_out, answer_in, edits_out, ground_out };
+    std::unique_ptr<ITool> row{make_wall_press()};
+    house_test::Ports ports;
+    std::map<int, std::array<double,16>> edits;
+    std::vector<GroundOrder> orders;
+    std::int64_t tool{};
+    bool nonsense{};
+    explicit Press(const WallPressSettings& s, bool ground = true) : tool(s.tool + 1) {
+        MemoryOutputArchive out;
+        CHECK(s.serialize(out));
+        open(out.bytes, ground);
+    }
+    explicit Press(const std::vector<std::uint8_t>& saved) { open(saved, true); tool = settings().tool + 1; }
+    void open(const std::vector<std::uint8_t>& saved, bool ground) {
+        MemoryInputArchive in(saved);
+        CHECK(row->deserialize(in));
+        for (const int pin : {use_out, fire_out, ask_out, edits_out}) ports.available[pin] = true;
+        ports.available[ground_out] = ground;
+        ports.access.connected = [](void* host, int pin) -> int32_t { return static_cast<house_test::Ports*>(host)->available[pin]; };
+    }
+    std::vector<std::uint8_t> saved() const {
+        MemoryOutputArchive out;
+        CHECK(row->serialize(out));
+        return out.bytes;
+    }
+    WallPressSettings settings() const {
+        const auto bytes = saved();
+        MemoryInputArchive in(bytes);
+        WallPressSettings s;
+        CHECK(s.deserialize(in));
+        return s;
+    }
+    WallPressWall state() const { return settings().walls.at(0); }
+    void run(double dt) {
+        ToolStackContext context{};
+        context.row_ports = &ports.access;
+        context.dt = dt;
+        row->execute_stack(context);
+        CHECK(context.succeeded);
+        while (!ports.outputs[edits_out].empty()) {
+            const auto e = ports.take<WalkEdit>(edits_out);
+            edits[e.index] = e.values;
+        }
+    }
+    void hold(std::int64_t item) { ports.send(hand_in, item); run(0.); }
+    void look(double x) { ports.send(aim_in, InventoryPickupRay{{x, 1., .3}, {-1., 0., 0.}, 2.8, -1}); run(0.); }
+    void use(std::array<double,3> eye, std::array<double,3> direction) { ports.send(use_in, InventoryPickupRay{eye, direction, 2.8, -1}); run(0.); }
+    void trigger() { ports.send(fire_in, AdmittedFire{0, {2.2, 1., .3}, {-1., 0., 0.}}); run(0.); }
+    // Ticks of a sixtieth of a second; the number of questions the row asked the card in them.
+    int ticks(int n, Ground* ground) {
+        int asked = 0;
+        for (; n > 0; --n) {
+            run(1. / 60.);
+            while (!ports.outputs[ask_out].empty()) {
+                ++asked;
+                const auto q = ports.take<CardAsk>(ask_out);
+                const auto [previous, direction, speed, elapsed, inward, forward, start, cavity, saved_heave, area, margin] =
+                    std::array{q.values[0], q.values[1], q.values[2], q.values[3], q.values[4], q.values[5], q.values[6], q.values[7],
+                               q.values[8], q.values[9], q.values[10]};
+                const double distance = std::max(-inward, std::min(forward, previous + direction * speed * elapsed));
+                const double frontier = start + std::max(0., distance - start);
+                CardAnswer a{q.ticket, {}};
+                a.values = {nonsense ? 9. : distance, frontier, saved_heave + std::max(0., area * (frontier - start) - cavity),
+                            std::clamp((margin + 1e-9) * 1e9, 0., 1.)};
+                ports.send(answer_in, a);
+            }
+            while (!ports.outputs[ground_out].empty()) {
+                orders.push_back(ports.take<GroundOrder>(ground_out));
+                if (ground) { ground->ports.send(1, orders.back()); ground->run(); }
+            }
+        }
+        return asked;
+    }
+};
 double mass(const GroundModel& m, int x, int y, int z) {
     const auto i = m.find({x, y, z});
     return i == m.absent ? -1. : m.cells[i].mass;
@@ -530,6 +630,114 @@ int main() {
         CHECK(conserved(m) && m.spoil == spoil && at(m, 1, 1, 0).packing == packed);
         CHECK(near(at(m, 1, 1, 0).space, 1.) && near(at(m, 1, 1, 0).height(), .75, .01));
         CHECK(near(at(m, 2, 1, 0).space, .5) && !m.sealed(m.find({2, 1, 0})) && at(m, 2, 1, 0).mass == 0.);
+    }
+
+    {   // The Room editor in the hand, and the same wall: the wall press moves it by the card's answers and the ground gets
+        // its press orders on the wire between them.
+        Ground g(real_start, &real);
+        Press p(room_wall());
+        p.look(2.2);
+        CHECK(p.orders.empty() && p.edits.empty());
+        p.trigger();                                                    // nothing in the hand: not the wall press's
+        CHECK(p.ports.outputs[Press::fire_out].size() == 1 && p.ticks(4, &g) == 0);
+        p.hold(p.tool);
+        p.use({2.2, 1., .3}, {1., 0., 0.});                             // the tool, aimed at no wall
+        CHECK(p.ports.outputs[Press::use_out].size() == 1 && p.ticks(4, &g) == 0);
+        p.trigger();
+        CHECK(p.ports.outputs[Press::fire_out].size() == 1);            // the wall's: not handed on
+        p.ticks(60, &g);                                                // a second at 3.5 cm/s
+        const double second = p.state().moved;
+        CHECK(near(second, .035, .002) && !p.orders.empty() && at(g.model(), 2, 1, 0).packing > loose);
+        p.trigger();                                                    // stops
+        CHECK(p.ticks(60, &g) == 0 && p.state().told == p.state().moved);
+        p.trigger();
+        p.ticks(300, &g);
+        auto w = p.state();
+        CHECK(near(w.moved, .1) && w.told == w.moved);                  // at its limit
+        CHECK(p.edits.contains(7) && near(p.edits[7][12], -.1) && p.edits.contains(8));
+        CHECK(near(p.edits[8][0] * 1.9 + p.edits[8][12], 1.8) && near(p.edits[8][0] * 4. + p.edits[8][12], 4.));   // the slab follows, and holds at its far end
+        CHECK(!p.edits.contains(20));                                   // the ground has the soil: no mound beside it
+        double from = 1.8;
+        for (const auto& o : p.orders) {
+            CHECK(o.kind == GroundOrder::press_wall && o.which == 1 && near(o.value[0], from) && o.value[1] < from);
+            CHECK(o.value[2] == 0. && o.value[3] == .6 && o.value[4] == 0.);
+            from = o.value[1];
+        }
+        CHECK(near(from, 1.7));
+        auto m = g.model();
+        std::printf("the wall press, 10 cm in %zu orders: packing %.3f %.3f %.3f from %.3f (bottom, middle, top), %.3f of a cell pushed out\n",
+                    p.orders.size(), at(m, 2, 0, 0).packing, at(m, 2, 1, 0).packing, at(m, 2, 2, 0).packing, loose, m.spoil);
+        CHECK(conserved(m) && m.walls.size() == 1);
+        for (int y = 0; y <= top; ++y) CHECK(at(m, 2, y, 0).packing > loose + .03 && near(at(m, 2, y, 0).space, 5. / 6.));
+        // Loaded again, the row knows where the wall stands and sends its parts there, and tells the ground nothing twice.
+        Press again(p.saved());
+        again.ticks(2, &g);
+        CHECK(near(again.edits[7][12], -.1) && again.orders.empty());
+        // Back in, past where it was built: the ground gets its room back and no more than that.
+        again.hold(again.tool);
+        again.look(2.6);
+        again.use({2.6, 1., .3}, {-1., 0., 0.});
+        CHECK(again.ports.outputs[Press::use_out].empty());
+        again.ticks(600, &g);
+        w = again.state();
+        CHECK(near(w.moved, -.2) && w.told == 0. && near(again.orders.back().value[1], 1.8));
+        m = g.model();
+        CHECK(conserved(m) && m.walls.empty() && near(at(m, 2, 1, 0).space, 1.) && at(m, 2, 1, 0).packing > loose + .03);
+        // It waits for a player in its way, and goes on when they have left.
+        Press waits(room_wall());
+        waits.hold(waits.tool);
+        waits.look(2.2);
+        waits.use({2.2, 1., .3}, {-1., 0., 0.});
+        waits.ticks(1, nullptr);
+        waits.look(1.9 + .2);
+        CHECK(waits.ticks(60, nullptr) <= 1);
+        waits.look(2.6);
+        CHECK(waits.ticks(60, nullptr) > 10);
+        waits.hold(0);                                                  // the tool put away
+        CHECK(waits.ticks(60, nullptr) <= 1);
+    }
+
+    {   // A house without the ground: the wall moves all the same, no order waits, and its soil shows as a mound on the lawn.
+        Press p(room_wall(), false);
+        p.hold(p.tool);
+        p.look(2.2);
+        p.trigger();
+        p.ticks(400, nullptr);
+        auto w = p.state();
+        CHECK(near(w.moved, .1) && w.told == 0. && p.orders.empty() && near(w.heave, w.area * .1));
+        double soil = 0.;
+        for (int i = 0; i < 48; ++i) {
+            CHECK(p.edits.contains(20 + i));
+            const auto& t = p.edits[20 + i];
+            soil += t[0] * t[10] * (t[13] + t[5] * .5 - (1.8 - .006));
+        }
+        CHECK(near(soil, w.heave, 1e-9));
+        // The ground laid later takes the soil: it is told of the whole move, and the mound goes.
+        Ground g(real_start, &real);
+        Press later(p.saved());
+        later.ticks(3, &g);
+        CHECK(later.orders.size() == 1 && near(later.orders[0].value[1], 1.7) && later.state().told == later.state().moved);
+        CHECK(at(g.model(), 2, 1, 0).packing > loose + .03 && later.edits[20][13] > 1000.);
+        // Two walls that share a slab each move their own end of it, and a card that answers nonsense moves nothing.
+        auto two = room_wall();
+        auto& right = two.walls.emplace_back(two.walls[0]);
+        right.key = "room/right";
+        right.sign = 1;
+        right.plane = 4.;
+        right.low = {4., 0., 0.};
+        right.high = {4.1, 1.8, .6};
+        right.members = {{9, WallPressMember::moves, 0.}, {8, WallPressMember::stretches, 1.9}};
+        two.walls[0].moved = .1;
+        right.moved = .05;
+        Press both(two, false);
+        both.ticks(1, nullptr);
+        const auto& slab = both.edits[8];
+        CHECK(near(slab[0] * 1.9 + slab[12], 1.8) && near(slab[0] * 4. + slab[12], 4.05) && near(both.edits[9][12], .05));
+        both.nonsense = true;
+        both.hold(both.tool);
+        both.look(2.2);
+        both.trigger();
+        CHECK(both.ticks(60, nullptr) == 1 && both.state().moved == .1);
     }
 
     {   // A saturated row before a wall: the water goes with the soil, and none is lost.
