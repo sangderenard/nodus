@@ -29,6 +29,14 @@ struct PhotoOrder {
     std::array<double, 16> subject{};                             // column order, like WalkEdit's
     std::vector<std::pair<std::uint32_t, std::uint32_t>> parts;   // runs of the property's instance records: first, count
     std::vector<std::pair<int, std::array<double, 16>>> stands;   // pose number, matrix
+    bool underlight_off{};                                      // optional end word, on the requested floor shot
+    bool player_view{};
+};
+
+struct PlayerPhotoPose {
+    std::array<double, 3> eye{}, direction{};
+    double vertical_fov{}, aspect{};
+    bool operator==(const PlayerPhotoPose&) const = default;
 };
 
 // The picture: U8 [height, width, 3], top row first, sRGB; no tensor when it could not be taken.
@@ -56,6 +64,8 @@ inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
         out.push_back(double(pose));
         out.insert(out.end(), matrix.begin(), matrix.end());
     }
+    if (o.player_view) out.push_back(2.);
+    else if (o.underlight_off) out.push_back(1.);
     return out;
 }
 
@@ -75,7 +85,10 @@ inline std::optional<PhotoOrder> decode_photo_order(std::span<const double> in) 
     if (!whole(in[at], 1e6) || !whole(in[at + 1], 1e4)) return {};
     const auto parts = std::size_t(in[at]), stands = std::size_t(in[at + 1]);
     at += 2;
-    if (in.size() != at + 2 * parts + 17 * stands) return {};
+    const auto end = at + 2 * parts + 17 * stands;
+    if (in.size() != end && !(in.size() == end + 1 && (in.back() == 1. || in.back() == 2.))) return {};
+    o.underlight_off = in.size() != end && in.back() == 1.;
+    o.player_view = in.size() != end && in.back() == 2.;
     for (std::size_t i = 0; i < parts; ++i, at += 2) {
         if (!whole(in[at], 4e9) || !whole(in[at + 1], 4e9) || in[at + 1] == 0.) return {};
         o.parts.emplace_back(std::uint32_t(in[at]), std::uint32_t(in[at + 1]));

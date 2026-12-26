@@ -72,6 +72,7 @@ struct HouseBuild {
     void check_places() const;
     std::string map_identity;
     std::map<std::string, std::string> placement_rooms;
+    std::vector<std::string> machine_capsules;
     void read_places();
     std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
     // Where a library built from a packaged folder lives: under the module library, never in the package. The package

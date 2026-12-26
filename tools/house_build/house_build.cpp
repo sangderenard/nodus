@@ -91,6 +91,15 @@ void HouseBuild::read_places() {
     }
     for (const auto& [owner,home] : owners)
         if (placement_rooms.contains(home) && placement_rooms.at(home)==home) placement_rooms.emplace(owner,home);
+    for (auto& line : lines_of("map_machine_capsule")) {
+        std::string owner;
+        if (!(line >> std::quoted(owner)) || owner.empty() || room_of(owner).empty() ||
+            std::ranges::any_of(machine_capsules, [&](const auto& known) {
+                return known == owner || known.starts_with(owner + "/") || owner.starts_with(known + "/");
+            }))
+            throw std::runtime_error("Invalid or overlapping machine capsule " + owner);
+        machine_capsules.push_back(std::move(owner));
+    }
 }
 
 void HouseBuild::bind_place(NodusHeadlessGraph* canvas, int module, const std::string& place) {
@@ -111,6 +120,14 @@ std::string HouseBuild::room_of(const std::string& name) const {
 }
 
 NodusHeadlessGraph* HouseBuild::place_parent(const std::string& placement) const {
+    for (const auto& owner : machine_capsules) {
+        if (!placement.starts_with(owner + "/")) continue;
+        NodusHeadlessGraph* parent = nullptr;
+        const int table = nodus_headless_find_place(top, ("@" + owner).c_str(), &parent);
+        if (parent && table >= 0)
+            if (auto* child = nodus_headless_row_canvas(parent, table, 0)) return child;
+        throw std::runtime_error("Missing machine capsule " + owner + " for " + placement);
+    }
     const auto room=room_of(placement);
     if (room.empty()) return house; // house-wide infrastructure has no map placement
     NodusHeadlessGraph* map=nullptr;
@@ -362,7 +379,7 @@ std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
 std::string rocker_board(const HouseBuild& h, const std::string& owner) {
     // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity, and the
     // Resident, whose supply feeds its receiver's table.
-    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_freight_board", "map_hal_panel", "map_resident_rack"})
+    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_assembler_job", "map_freight_board", "map_hal_panel", "map_resident_rack"})
         for (auto& line : h.lines_of(key)) {
             std::string board;
             if (!(line >> std::quoted(board))) continue;

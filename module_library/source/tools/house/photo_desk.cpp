@@ -54,11 +54,12 @@ public:
         for (const auto& c : s_.cords) for (const int pose : c.poses) stands_[pose] = kAsBuilt;
         chosen_ = 0;
         series_ = waiting_ = false;
+        player_pose_.reset();
         picture_ = {};
         say(s_.subjects.empty() ? "The house lists no machine to photograph" : "Ready");
         return true;
     }
-    int32_t row_port_count() const override { return 7; }
+    int32_t row_port_count() const override { return 8; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .1f, "commands", sizeof(PhotoCommand)};
@@ -67,6 +68,7 @@ public:
         case 3: return {ToolPortKind::Return, 1.f, .6f, "photo order", 8};
         case 4: return {ToolPortKind::Argument, 0.f, .6f, "photo", sizeof(PhotoTaken)};
         case 5: return {ToolPortKind::Return, 1.f, .8f, "screen", 8};
+        case 7: return {ToolPortKind::Argument, 0.f, .8f, "player pose", sizeof(PlayerPhotoPose)};
         default: return {ToolPortKind::Return, 1.f, .95f, "print", sizeof(PhotoPrint)};
         }
     }
@@ -77,6 +79,12 @@ public:
         std::size_t used{};
         for (PhotoTaken taken{}; ports.consume(ports.host, 4, &taken, sizeof(taken), &used);)
             if (used == sizeof(taken)) receive(taken);
+        for (PlayerPhotoPose pose{}; ports.consume(ports.host, 7, &pose, sizeof(pose), &used);)
+            if (used == sizeof(pose) && pose.vertical_fov > 0. && pose.vertical_fov < 180. &&
+                pose.aspect >= .125 && pose.aspect <= 8. &&
+                std::ranges::all_of(pose.eye, [](double v) { return std::isfinite(v); }) &&
+                std::abs(std::hypot(pose.direction[0], pose.direction[1], pose.direction[2]) - 1.) < .001)
+                player_pose_ = pose;
         for (PhotoCommand c{}; ports.consume(ports.host, 0, &c, sizeof(c), &used);)
             if (used == sizeof(c)) { c.text.back() = 0; command(c.text.data()); }
         while (!moves_.empty() && ports.can_publish(ports.host, 1, 1) && ports.publish(ports.host, 1, &moves_.front(), sizeof(WalkEdit)))
@@ -103,7 +111,14 @@ private:
         screen_ = 0;
         moves_.clear(); camera_.clear(); order_.clear();
     }
-    void say(std::string text) { status_ = std::move(text); stale_ = true; }
+    void say(std::string text) {
+        if (std::getenv("NODUS_HOUSE_PHOTO_TRACE")) {
+            std::fprintf(stderr, "[photo desk] %s\n", text.c_str());
+            std::fflush(stderr);
+        }
+        status_ = std::move(text);
+        stale_ = true;
+    }
 
     static bool send(const ToolRowPortAccess& ports, int pin, std::vector<double>& values) {
         if (values.empty() || !ports.can_publish(ports.host, pin, 1)) return false;
@@ -152,6 +167,7 @@ private:
         in >> word;
         std::getline(in >> std::ws, words);
         if (word == "clear") { clear(); return; }
+        if (word == "shoot-here") { shoot_here(); return; }
         if (s_.subjects.empty()) { say("The house lists no machine to photograph"); return; }
         series_ = false;
         if (word == "next" || word == "prev") {
@@ -166,16 +182,42 @@ private:
         } else if (word == "side") {
             step(1, [&](const PhotoSubject& s) { return s.name == subject().name; });
             say("Chosen");
-        } else if (word == "find" || word == "place" || word == "shoot") {
+        } else if (word == "find" || word == "place" || word == "shoot" ||
+                   word == "shoot-fill" || word == "shoot-fill-floor") {
             if (!words.empty() && !find(words)) { say("No machine is called " + words); return; }
             if (word == "find") say("Chosen");
-            else set_up(word == "shoot");
+            else set_up(word != "place", word.starts_with("shoot-fill"), word == "shoot-fill-floor");
         } else if (word == "all") {
             series_ = true;
             shot_ = refused_ = 0;
             end_ = chosen_;
             set_up(true);
         } else say("I do not know the word " + word);
+    }
+
+    void shoot_here() {
+        if (waiting_) { say("Exposure already in progress"); return; }
+        if (!player_pose_) { say("Waiting for the player's camera pose"); return; }
+        const auto& pose = *player_pose_;
+        PhotoOrder order;
+        order.ticket = ++ticket_;
+        order.eye = pose.eye;
+        order.direction = pose.direction;
+        order.vertical_fov = pose.vertical_fov;
+        order.width = int(std::lround(kLongest * std::min(1., pose.aspect)));
+        order.height = int(std::lround(kLongest * std::min(1., 1. / pose.aspect)));
+        order.player_view = true;
+        order.subject = kAsBuilt;
+        order_ = encode_photo_order(order);
+        series_ = false;
+        waiting_ = shooting_ = true;
+        what_ = {};
+        constexpr char name[] = "player-camera";
+        constexpr char title[] = "Player camera";
+        std::ranges::copy(name, what_.name.begin());
+        std::ranges::copy(title, what_.title.begin());
+        what_.middle = pose.eye;
+        say("Player camera exposure in progress");
     }
 
     void move(const std::string& unit, const Pose& pose) {
@@ -210,25 +252,46 @@ private:
         move(name, pose);
     }
 
-    bool set_up(bool shoot) {
+    bool set_up(bool shoot, bool forward_fill = false, bool floor_shot = false) {
         const auto& who = subject();
         const auto& r = s_.room;
         const studio_set::Room room{r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12]};
         const studio_set::Lens lens{s_.lens[0], s_.lens[1], s_.lens[2], s_.lens[3], s_.lens[4]};
         const studio_set::Face face{{who.middle, who.yaw}, 2. * who.half[0], 2. * who.half[1], who.low, who.high};
-        const auto set = studio_set::plan(room, lens, face, kMargin);
+        const auto set = studio_set::plan(room, lens, face, kMargin, !floor_shot);
         if (!set.why.empty()) {
             ++refused_;
             say("No picture: " + set.why);
             return next_of_series();
+        }
+        const auto* fill = forward_fill ? unit("fill_head") : nullptr;
+        const auto lower_fill = studio_set::forward_fill_place(room.floor, set.camera);
+        auto fill_place = lower_fill;
+        // A low floor shot has no room under its lens. Keep the softbox in
+        // front of the camera, just outside its ray cone on the roomier side.
+        if (forward_fill && floor_shot && fill_place.at[1] + .26 >= set.camera.at[1]) {
+            const double side = room.right - set.camera.at[0] >= set.camera.at[0] - room.left ? 1. : -1.;
+            fill_place.at[0] += side * (face.width * .5 + .55);
+            fill_place.yaw = std::atan2(set.machine.at[0] - fill_place.at[0],
+                                        set.machine.at[2] - fill_place.at[2]) / studio_set::degrees;
+        }
+        if (forward_fill && (!fill || fill_place.at[2] - .24 <= set.machine.at[2] ||
+                             fill_place.at[0] - .38 < room.left || fill_place.at[0] + .38 > room.right ||
+                             (!floor_shot && fill_place.at[1] + .26 >= set.camera.at[1]))) {
+            say("No picture: the lower fill cannot fit between the camera and the subject");
+            return false;
         }
         const auto before = stands_;
         for (auto& [pose, matrix] : stands_) matrix = kAsBuilt;
         move("stage", studio_set::pose_between({{room.stage_x, room.floor, room.stage_z}, 0.}, set.table));
         const double built_yaw = std::atan2(s_.direction[0], s_.direction[2]) / studio_set::degrees;
         move_stand("camera", studio_set::pose_between({s_.eye, built_yaw}, set.camera));
+        // At floor height the front leg crosses the level camera's rays.
+        // Leave the tall tripod parked and bring only the head and plate down.
+        if (floor_shot) move("camera", kAsBuilt);
         for (const auto& [name, to] : {std::pair{"key_left", set.lamp_left}, std::pair{"key_right", set.lamp_right}})
             if (const auto* head = unit(std::string(name) + "_head")) move_stand(name, studio_set::pose_between({head->at, head->yaw}, to));
+        if (fill) move_stand("fill", studio_set::pose_between({fill->at, fill->yaw}, fill_place));
         trail_cords();
         send_stands(before);
         camera_ = {set.camera.at[0], set.camera.at[1], set.camera.at[2], 0., 0., -1., double(s_.head)};
@@ -246,6 +309,7 @@ private:
         order.vertical_fov = 2. * std::atan(.5 * tall / set.distance) / studio_set::degrees;
         order.subject = studio_set::pose_between({who.middle, who.yaw}, set.machine);
         order.parts = who.parts;
+        order.underlight_off = floor_shot;
         for (const auto& [pose, matrix] : stands_) order.stands.emplace_back(pose, matrix);
         order_ = encode_photo_order(order);
         waiting_ = true;
@@ -294,7 +358,8 @@ private:
             NodusTensorDesc d{};
             if (mine && nodus_tensor_describe(taken.image, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 3 && d.shape[2] == 3 &&
                 d.shape[0] <= photo_largest && d.shape[1] <= photo_largest) {
-                Picture p{int(d.shape[1]), int(d.shape[0]), std::vector<std::uint8_t>(std::size_t(d.shape[0] * d.shape[1] * 3)), chosen_};
+                Picture p{int(d.shape[1]), int(d.shape[0]), std::vector<std::uint8_t>(std::size_t(d.shape[0] * d.shape[1] * 3)),
+                          std::string(what_.title.data()) + (what_.side[0] ? ", " + std::string(what_.side.data()) : "")};
                 if (nodus_tensor_read(taken.image, 0, p.rgb.data(), p.rgb.size()) == std::int64_t(p.rgb.size())) {
                     picture_ = std::move(p);
                     drop_print();
@@ -350,17 +415,18 @@ private:
                 const auto count = std::uint64_t(b - a) * std::uint64_t(f - e);
                 c.plot(left + x, top + y, {std::uint8_t(sum[0] / count), std::uint8_t(sum[1] / count), std::uint8_t(sum[2] / count)});
             }
-            c.text(424, 530, fit(s_.subjects[picture_.of].title + ", " + s_.subjects[picture_.of].side, 510, 2.f), 2.f, dim);
+            c.text(424, 530, fit(picture_.title, 510, 2.f), 2.f, dim);
         }
         c.box(20, 552, kScreenWidth - 40, 2, rule);
         c.text(24, 564, fit(status_, 900, 3.f), 3.f, waiting_ ? warm : lit);
         return c.frame();
     }
 
-    struct Picture { int width{}, height{}; std::vector<std::uint8_t> rgb; std::size_t of{}; };
+    struct Picture { int width{}, height{}; std::vector<std::uint8_t> rgb; std::string title; };
     PhotoDeskSettings s_;
     std::size_t chosen_{}, end_{};
     std::map<int, Pose> stands_;                // where each unit was last sent
+    std::optional<PlayerPhotoPose> player_pose_;
     std::deque<WalkEdit> moves_;
     std::vector<double> camera_, order_;        // to be sent, when not empty; a newer one takes its place
     std::uint64_t ticket_{}, screen_{};

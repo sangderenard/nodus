@@ -6,11 +6,14 @@
 //
 // Everything it does is asked for in words on its command pin; the desk's buttons send the same words:
 //   next | prev | rack (the next rack) | side (another side of the same machine) | find <words of its name or title>
-//   place (set it up) | shoot (set it up and take the picture) | all (shoot every machine from here on) | clear
-// `find`, `place` and `shoot` may name the machine: "shoot compute_rack rear".
+//   place (set it up) | shoot (set it up and take the picture) | shoot-fill (move the fill in front of the camera)
+//   shoot-fill-floor (forward fill with the stage moved aside) | all (shoot every machine from here on) | clear
+//   shoot-here (take a Spectral picture from the current player camera pose)
+// `find`, `place`, `shoot` and `shoot-fill` may name the machine: "shoot compute_rack rear".
 // Pins: 0 commands in (PhotoCommand), 1 stands out (WalkEdit poses: the walker's "edits" and the control desk's "moved
 // parts"), 2 camera head out (F64 [7]: eye, direction, head; the camera rack's head pose), 3 photo order out, 4 photo in
 // (PhotoTaken), 5 screen out (a pixel frame, 960 x 600), 6 print out (PhotoPrint: the finished picture, to the album).
+// Pin 7 takes the latest player camera pose from the view rack.
 #include "photo_order.h"
 #include "row_settings.h"
 #include "studio_set.h"
