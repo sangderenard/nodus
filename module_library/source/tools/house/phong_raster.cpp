@@ -877,6 +877,16 @@ private:
     int width_{}, height_{};
 };
 
+// What a lamp's shadow picture is of: the counts of the real changes to what casts, the meshes' detail, and whether the
+// occupants are left out.
+struct Casting {
+    std::uint64_t casters{}, avatars{};
+    bool high_detail{}, background{};
+    bool operator==(const Casting&) const = default;
+    // Nothing moved between the two; the detail or the occupants' place in the picture may differ.
+    bool moved_like(const Casting& other) const { return casters == other.casters && avatars == other.avatars; }
+};
+
 // A 24- or 32-bit uncompressed BMP as 8-bit RGBA, top row first (the package's map-screen and slide images).
 // The live shaders (spectral-analyzer live_*.glsl, carried in the package beside studio.*.glsl): the base and the
 // cartoon scene programs, the lamp block's fill, the cartoon's ink pass and the screens, with the tables and targets
@@ -906,7 +916,7 @@ struct LiveShaders {
     std::size_t shadowed{};                // how many of the order have shadow pictures
     std::size_t shadow_face{};             // the next picture to draw, of 6 a lamp
     bool shadows_drawing{};                // a set of pictures is being drawn
-    std::uint64_t shadow_casters{~std::uint64_t{}};   // the casters' revision the pictures being drawn are of
+    std::optional<Casting> shadow_casters;   // what the pictures being drawn, or drawn last, are of
     std::uint64_t shadow_sets{};           // how many whole sets have been drawn
     std::uint64_t filled_shadows{};        // the set the lamp block was filled from, 0 none
 
@@ -1612,6 +1622,7 @@ public:
         gl_.BindBuffer(GL_DRAW_INDIRECT_BUFFER,subject_draws_);
         gl_.BufferData(GL_DRAW_INDIRECT_BUFFER,GLsizeiptr(subject_opaque_.size()*sizeof(Draw)),subject_opaque_.data(),GL_DYNAMIC_DRAW);
         dirty_ = true;  // other casters: the next draw makes the shadows again, once
+        ++casters_;
     }
     // An instance as the buffer shows it: the transfer blades and key lamps are written there, not in instances_.
     Instance shown_instance(std::size_t at) const {
@@ -1795,6 +1806,8 @@ void main() {
     static bool strips(const DrawRequest& request) {
         return request.level && request.feed >= 0 && !request.panorama && !request.linear;
     }
+    // How many shadow pictures the live feeds' lamps have had drawn.
+    std::uint64_t lamp_shadow_passes() const { return lamp_shadow_passes_; }
     void draw(const DrawRequest& request) {
         if(bound_geometry_ && bound_cpu_poses_.empty())
             throw std::runtime_error("Archive draw requires its exact borrowed pose and mesh metadata");
@@ -2271,6 +2284,7 @@ private:
         const std::vector<StudioLight>* lights{};
         std::vector<M4> views;
         std::vector<std::uint32_t> masks;   // each view's casters, one bit a placement (empty: every opaque caster)
+        Casting casting;                    // what casts in them
     };
     struct ScreenTexture { GLuint id{}; int unit{}, width{}, height{}; GLenum internal{}; bool live{}, uploaded{}; };
     struct Blade { std::string panel; std::size_t instance; float center; int last{}; };
@@ -2468,6 +2482,10 @@ private:
     void sync_lights() {
         pose_lights(scene_,pose_table());
     }
+    // What a lamp's shadow picture is of, as it stands now.
+    Casting casting() const {
+        return {casters_,avatar_casters_,high_detail_,avatar_visibility_ == AvatarVisibility::background};
+    }
     double point_shadow_far() const {
         const V3 extent{scene_.maximum[0]-scene_.minimum[0],scene_.maximum[1]-scene_.minimum[1],scene_.maximum[2]-scene_.minimum[2]};
         return std::sqrt(extent[0]*extent[0]+extent[1]*extent[1]+extent[2]*extent[2])+1.;
@@ -2513,8 +2531,12 @@ private:
         // A frame drawn without shadows leaves the sun's map as it was; the next one with them draws it again.
         frame.sun = changed || hull_changed || density_changed || direction_changed || sun_owed_;
         sun_owed_ = frame.sun && !passes_.shadows;
-        // What casts changed (the sun turning is not that): the lamp block's shadow pictures are of the casters.
-        if (changed || hull_changed || density_changed) ++caster_revision_, caster_changed_ = std::chrono::steady_clock::now();
+        // What casts changed (the sun turning, or a photograph drawn between two frames, is not that): the lamps' shadow
+        // pictures are of the casters.
+        const auto now = std::chrono::steady_clock::now();
+        frame.casting = casting();
+        if (!frame.casting.moved_like(casting_seen_)) caster_changed_ = now;
+        casting_seen_ = frame.casting;
         whole_at_once_ = feed < 0;
         frame.wall = frame.projector && (frame.sun || !wall_shadow_ready_);
         const auto& lit = in_.lighting;
@@ -2602,24 +2624,21 @@ private:
                 passes_.shadows && panel_.full_shadows && loc(phong_,"uLiveFirstPoint")>=0 && preview_lights_.size()>fixed ?
                     6*(preview_lights_.size()-fixed):size_t(0));
         if (!passes_.shadows) {
-            if (density_changed) live_sources_valid_ = false;
             frame.sun = frame.wall = false;
             return frame;
         }
         if (frame.sun) frame.views.push_back(sun_);
         if (frame.wall) frame.views.push_back(*wall_);
-        const auto now = std::chrono::steady_clock::now();
-        if (frame.sun) live_shadow_dirty_ = now, live_dirty_ = true;
         const auto first = std::size_t(wall_ ? 2 : 1);
         const auto points = preview_lights_.size() > first ? std::span(preview_lights_).subspan(first) : std::span<const StudioLight>{};
         // Marble Studio Phong reads these pictures and a live shader does not: while one draws the feed they are not
-        // drawn, and what would have redrawn them is kept for the next Studio frame.
+        // drawn, and the next Studio frame finds them of other casters if anything moved meanwhile.
         const bool studio_draws = !live_ || panel_.shader == phong_shader_studio;
-        if (!studio_draws && density_changed) live_sources_valid_ = false;
-        // Keep the complete map during motion and refresh it when casters settle.
+        // Keep the complete map during motion and refresh it when casters settle; another detail of the same casters is
+        // drawn at once.
         if (studio_draws && panel_.full_shadows && !points.empty() && loc(phong_,"uLiveFirstPoint") >= 0 &&
-            (!live_sources_valid_ || density_changed ||
-             (live_dirty_ && now-live_shadow_dirty_ >= std::chrono::milliseconds(150))))
+            (!live_sources_valid_ || (live_casting_ != frame.casting &&
+             (live_casting_.moved_like(frame.casting) || now-caster_changed_ >= std::chrono::milliseconds(150)))))
             append_point_shadow_views(frame.views,points);
         frame.masks = shadow_masks(frame.views);
         return frame;
@@ -2720,7 +2739,8 @@ private:
             if (first_view < frame.views.size()) {
                 for (std::size_t i = first_view; i < frame.views.size(); ++i)
                     shadow_pass(frame.views[i],int(i-first_view),caster_mask(frame.masks,i),live_shadow_texture_,mesh_shadow_size);
-                live_dirty_ = false;
+                live_casting_ = frame.casting;
+                lamp_shadow_passes_ += frame.views.size()-first_view;
             } else for (const auto lamp : live_moved_) {
                 // Only the lamps that moved, every caster, while the rest keep their pictures.
                 if (lamp >= points.size()) continue;
@@ -2728,6 +2748,7 @@ private:
                 append_point_shadow_views(views,points.subspan(lamp,1));
                 for (std::size_t face = 0; face < views.size(); ++face)
                     shadow_pass(views[face],int(6*lamp+face),{},live_shadow_texture_,mesh_shadow_size);
+                lamp_shadow_passes_ += views.size();
             }
             live_moved_.clear();
             gl_.UseProgram(phong_);
@@ -3241,7 +3262,7 @@ void main(){
         double left = all;
         live.shadowed = 0;
         while (live.shadowed < most && left > all*live_lamp_shadow_rest) left -= power(live.lamp_order[live.shadowed++]);
-        live.shadow_casters = ~std::uint64_t{};
+        live.shadow_casters.reset();
         live.shadows_drawing = false;
         live.shadow_sets = live.filled_shadows = 0;
         live.filled = false;
@@ -3259,10 +3280,10 @@ void main(){
             shadow_atlas(live.lamp_shadows,live_lamp_shadow_unit,mesh_shadow_size,int(faces));
             if (gl_.GetError() != GL_NO_ERROR) throw std::runtime_error("Cannot allocate the lamp block's shadow pictures");
         }
-        if (live.shadow_casters != caster_revision_ &&
+        if (live.shadow_casters != casting_seen_ &&
             (whole_at_once_ || !live.shadow_sets ||
              std::chrono::steady_clock::now()-caster_changed_ >= std::chrono::milliseconds(150))) {
-            live.shadow_casters = caster_revision_;
+            live.shadow_casters = casting_seen_;
             live.shadow_face = 0;
             live.shadows_drawing = true;
         }
@@ -3275,6 +3296,7 @@ void main(){
                 append_point_shadow_views(views,std::span<const StudioLight>(&scene_.lights[live.lamp_order[live.shadow_face/6]],1));
             }
             shadow_pass(views[live.shadow_face%6],int(live.shadow_face),{},live.lamp_shadows,mesh_shadow_size);
+            ++lamp_shadow_passes_;
         }
         if (live.shadow_face == faces) {
             live.shadows_drawing = false;
@@ -4031,9 +4053,10 @@ void main() {
     std::unique_ptr<CameraLensPass> lens_;
     std::unique_ptr<LiveShaders> live_;       // the base and cartoon shaders, when the package carries them
     std::uint64_t sky_shadow_draws_{};        // how many times the sky's depth picture has been drawn
-    std::uint64_t caster_revision_{};         // counts the changes to what casts a shadow
     std::uint64_t casters_{1}, avatar_casters_{1};   // counts the real changes to what casts: the house's, the occupants'
     std::vector<CaptureShadows> capture_shadows_;
+    Casting casting_seen_, live_casting_;     // what cast at the last frame, and in the live point lights' pictures
+    std::uint64_t lamp_shadow_passes_{};      // how many shadow pictures the live lamps have had drawn
     std::chrono::steady_clock::time_point caster_changed_{};
     bool whole_at_once_{};                    // a direct view: there is no next frame to finish work in
     std::unique_ptr<Prog> sky_program_, sign_program_;
@@ -4061,9 +4084,8 @@ void main() {
     std::size_t preview_light_limit_{};
     double filter_revision_{-1.}, sky_revision_{-1.}, cloud_revision_{-1.};
     AvatarVisibility avatar_visibility_{AvatarVisibility::all};
-    std::chrono::steady_clock::time_point live_shadow_dirty_{};
     bool dirty_{true}, mesh_changed_{}, high_detail_{}, preview_empty_{true}, live_sources_valid_{},
-         live_dirty_{}, sky_shadow_ready_{}, wall_shadow_ready_{}, sun_owed_{};
+         sky_shadow_ready_{}, wall_shadow_ready_{}, sun_owed_{};
     bool slime_ready_{};
     std::array<GLuint,2> slime_vaos_{};
     std::array<GLuint,4> slime_buffers_{};
