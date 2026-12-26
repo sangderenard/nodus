@@ -100,6 +100,20 @@ inline std::vector<Network> networks() {
         n.cables.push_back({8, 0, 9, 0});
         all.push_back(std::move(n));
     }
+    // These three were laid and committed before the tuner had met them, and it is not changed for them.
+    all.push_back({"wild", "a station whose work is as uneven as chance: its own luck looks like what a setting did",
+        {{"source", source_of(frame)}, {"even", work_of(300)}, {"wild", work_of(1500, 1)}, {"after", work_of(300)}, {"end", sink_of()}},
+        {{0, 0, 1, 0}, {1, 0, 2, 0}, {2, 0, 3, 0}, {3, 0, 4, 0}}});
+    all.push_back({"two speeds", "a quick line and a slow one meet in a station that takes whichever comes: slowed, it holds up the quick one",
+        {{"quick", source_of(5000, 1)}, {"trim", work_of(150)}, {"slow", source_of(66668)}, {"grind", work_of(2500, .3f)}, {"meet", any(takes(work_of(200, 0, 2), 8))}, {"end", sink_of()}},
+        {{0, 0, 1, 0}, {2, 0, 3, 0}, {1, 0, 4, 0}, {3, 0, 4, 1}, {4, 0, 5, 0}}});
+    {
+        auto outer = seeded(work_of(400, 0, 2), 2), inner = seeded(work_of(400, 0, 2), 2);
+        outer.reseeds = inner.reseeds = 1;
+        all.push_back({"loop in a loop", "two loops that share a station: what slows the inner one starves the outer",
+            {{"source", source_of(frame)}, {"outer", outer}, {"inner", inner}, {"back", work_of(400)}, {"end", sink_of()}},
+            {{0, 0, 1, 0}, {1, 0, 2, 0}, {2, 0, 1, 1}, {2, 1, 3, 0}, {3, 0, 2, 1}, {1, 1, 4, 0}}});
+    }
     std::uint64_t seed = 11;
     for (auto& n : all) for (auto& s : n.stations) s.settings.seed = seed += 7919;
     return all;
