@@ -77,6 +77,16 @@ int gp_artifact_import(const char* api_yaml_path,
 //     SHAPE "ssa.output" 0 FROM "ssa.input" 0
 //     SHAPE "ssa.tmp" 0 FROM "ssa.input" 0
 //
+// A row compiled from Python also has (turing_row_tool_compiler.py writes them, compiled_payloads.h runs those with bytes):
+//
+//     PORT "ssa.output" "u8"            # the port's dtype, where the program's value has another
+//     PORT "ssa.input" "bytes"          # an i64 for each byte of a uint8 tensor of any length, in or out
+//     PASS "ssa.out2" FROM "ssa.input"  # an output that is another value; it has no BUFFER
+//     UNUSED "ssa.input2"               # an input the program does not read; it has no BUFFER
+//     LENGTH "ssa.output" FROM "ssa.n"  # how much of its room a bytes output uses
+//     OWNED "ssa.output" LENGTH "ssa.n" CAPACITY "ssa.m"   # its buffer is the address of memory the program made
+//     RELEASE "example_release"         # takes the buffers once the owned outputs are read
+//
 // VALUE order is the row stack order. BUFFER and EXTENT records are passed
 // to the backend in their exact declared order. An EXTENT selector is either
 // a zero-based shape axis, ELEMENT_COUNT, or RANK. EXTENT_DTYPE is mandatory

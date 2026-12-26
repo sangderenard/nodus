@@ -1,6 +1,7 @@
 #pragma once
 
 #include "clock_source.h"
+#include "kept_threads.h"
 #include "row_guard.h"
 #include "row_batch.h"
 #include <atomic>
@@ -396,9 +397,9 @@ private:
     std::atomic<bool> persistent_workers_{true};
     std::atomic<size_t> parallel_worker_limit_{0}; // 0 selects the existing automatic limit.
     std::atomic<bool> running_{false};
-    std::thread worker_;
+    nodus::KeptThread worker_;
     uint64_t free_wire_revision_{};
-    std::vector<std::thread> free_workers_;
+    std::vector<nodus::KeptThread> free_workers_;
     std::vector<std::shared_ptr<std::atomic<uint64_t>>> free_wakes_;
     std::shared_ptr<TickRequest> free_request_;
     // A new time slice does not change a Free lane's wiring or thread ownership.
@@ -426,7 +427,7 @@ private:
     std::mutex pool_mu_;
     std::condition_variable pool_cv_;
     std::condition_variable pool_done_cv_;
-    std::vector<std::thread> pool_workers_;
+    std::vector<nodus::KeptThread> pool_workers_;
     std::function<void()> pool_task_;
     uint64_t pool_generation_ = 0;
     size_t pool_target_ = 0;

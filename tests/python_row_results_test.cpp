@@ -1,7 +1,10 @@
 // The lay's "best" Python row (python_row_workflow.h): the row kept ahead exactly while its source, every module it was
-// compiled from and the compiler are what they were, and the Python row otherwise. No compiler runs here: the kept row is
-// a second Python row that answers something else, so what a turn answers says which of the two was loaded.
+// compiled from and every compiler module that took part are what they were, and the Python row otherwise. No compiler runs
+// here: the kept row is a second Python row that answers something else, so what a turn answers says which of the two was
+// loaded, and the compiler is a small repository of its own with one module that took part and one that did not.
+#include "nodus_link.h"
 #include "plugin_manager.h"
+#include "plugin_versions.h"
 #include "python_row_results.h"
 #include "python_row_workflow.h"
 #include "tool_registry.h"
@@ -18,6 +21,12 @@ namespace rows = nodus::python_row;
 
 namespace {
 void write(const fs::path& p, const std::string& text) { std::ofstream(p, std::ios::binary | std::ios::trunc) << text; }
+
+std::string sha256_of(const std::string& text) {
+    std::string hex;
+    for (const auto byte : nodus::link::sha256(text.data(), text.size())) { char b[3]; std::snprintf(b, sizeof(b), "%02x", unsigned(byte)); hex += b; }
+    return hex;
+}
 
 // What the loaded row answers for 9.5, with two more outputs than a stack of its inputs' size would hold; -1: it refused.
 double answer(const char* tool_id) {
@@ -50,11 +59,11 @@ double answer(const char* tool_id) {
 }  // namespace
 
 int main() {
-    const fs::path nodus = NODUS_REPO_ROOT, turing = TURING_REPO_ROOT, root = fs::temp_directory_path() / "nodus_python_row_results_test";
-    if (!fs::is_directory(turing / "src")) { std::cout << "python_row_results_test: SKIP (no Turing checkout)\n"; return 0; }
+    const fs::path nodus = NODUS_REPO_ROOT, root = fs::temp_directory_path() / "nodus_python_row_results_test", turing = root / "turing";
     std::error_code e;
     fs::remove_all(root, e);
     fs::create_directories(root / "library");
+    fs::create_directories(turing / "src" / "compiler");
     const auto describe = [&](const std::string& module, const std::string& id, const std::string& value) {
         rows::Descriptor d;
         d.tool_id = id;
@@ -85,6 +94,19 @@ int main() {
     const auto expect = [&](const char* what, double got, double want) {
         if (got != want) { std::cerr << what << ": " << got << ", not " << want << "\n"; ++wrong; }
     };
+    const auto commit = [&](const char* message) {
+        const std::string git = "git -C \"" + turing.generic_string() + "\" -c user.name=test -c user.email=test@localhost -c commit.gpgsign=false ";
+        std::string before, after;
+        nodus::plugin_versions::run(git + "rev-parse HEAD 2>&1", &before);
+        if (!nodus::plugin_versions::run(git + "add -A 2>&1") || !nodus::plugin_versions::run(git + "commit -m " + message + " 2>&1") ||
+            !nodus::plugin_versions::run(git + "rev-parse HEAD", &after) || before == after) { std::cerr << "no commit: " << message << "\n"; ++wrong; }
+    };
+    const fs::path lowering = turing / "src" / "compiler" / "lowering.py", elsewhere = turing / "src" / "compiler" / "elsewhere.py";
+    const std::string lowers = "LOWERS = 1\n";
+    write(lowering, lowers);
+    write(elsewhere, "OTHER = 1\n");
+    if (!nodus::plugin_versions::run("git init \"" + turing.generic_string() + "\" 2>&1")) ++wrong;
+    commit("first");
     rows::Result kept;
     expect("a Python row with more ports than its stack holds twice", deploy(as_kept, "cpython", &kept.wrapper), 19.);
     const fs::path other = root / "beside.py", home = rows::results_library(nodus) / "products" / rows::row_name(as_python);
@@ -94,20 +116,41 @@ int main() {
     kept.library = other.generic_string();                 // any file that is there: this kept row calls none
     kept.row = rows::row_hash(as_python);
     kept.turing = turing.generic_string();
-    kept.compiler = rows::compiler_version(turing, nodus);
+    write(root / "python-row-compiler.txt", sha256_of(lowers) + " src.compiler.lowering " + lowering.generic_string() + "\n");
+    kept.compiler = rows::read_compiler(root / "python-row-compiler.txt");
     kept.sources = {{rows::file_hash(as_python.source_path), as_python.source_path}, {rows::file_hash(other), other.generic_string()}};
     const auto keep = [&](const rows::Result& r) { if (!rows::write_result(home / "1", r)) ++wrong; };
     expect("nothing kept", deploy(as_python, "best"), 9.5);
     keep(kept);
     expect("kept and current", deploy(as_python, "best"), 19.);
+    write(home / "1" / "result.txt", "NODUS PYTHON ROW RESULT V1\nVERDICT python\n");
+    expect("a record of an older form", deploy(as_python, "best"), 9.5);
+    keep(kept);
     expect("asked for the Python", deploy(as_python, "cpython"), 9.5);
     write(other, "LIMIT = 4\n");
     expect("a module it was compiled from is another", deploy(as_python, "best"), 9.5);
     write(other, "LIMIT = 3\n");
     auto r = kept;
-    r.compiler += "0";
+    r.compiler.clear();
     keep(r);
-    expect("the compiler is another", deploy(as_python, "best"), 9.5);
+    expect("its compiler is not named", deploy(as_python, "best"), 9.5);
+    r.verdict = "python";                                      // left Python by no compiler: it is to be tried
+    keep(r);
+    if (rows::current_result(as_python, nodus)) { std::cerr << "a row no compiler tried counts as done\n"; ++wrong; }
+    keep(kept);
+    write(elsewhere, "OTHER = 2\n");
+    expect("an unrelated module of the compiler is another, not committed", deploy(as_python, "best"), 19.);
+    commit("unrelated");
+    expect("an unrelated commit of the compiler", deploy(as_python, "best"), 19.);
+    write(lowering, "LOWERS = 2\n");
+    expect("a compiler module that took part is another, not committed", deploy(as_python, "best"), 9.5);
+    commit("lowering");
+    expect("a compiler module that took part is another, committed", deploy(as_python, "best"), 9.5);
+    write(lowering, lowers);
+    expect("that module as it was", deploy(as_python, "best"), 19.);
+    fs::remove(lowering, e);
+    expect("that module is gone", deploy(as_python, "best"), 9.5);
+    write(lowering, lowers);
     r = kept;
     r.verdict = "python";
     keep(r);

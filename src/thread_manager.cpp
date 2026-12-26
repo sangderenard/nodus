@@ -560,6 +560,7 @@ ThreadManager::ThreadManager()
 
 ThreadManager::~ThreadManager() {
     stop();
+    nodus::KeptThread::settle(this);
 }
 
 void ThreadManager::set_module_tool_stack_default_type(ValueTypeId tid) {
@@ -635,7 +636,7 @@ void ThreadManager::start() {
         std::lock_guard<std::mutex> lk(pool_mu_);
         pool_stop_ = false;
     }
-    worker_ = std::thread([this]() { run_loop(); });
+    worker_ = nodus::KeptThread(this, this, [this]() { tl_table_worker = false; run_loop(); });
 }
 
 void ThreadManager::stop() {
@@ -689,7 +690,7 @@ void ThreadManager::ensure_pool_workers(size_t count) {
     while (pool_workers_.size() < count) {
         const size_t index = pool_workers_.size();
         const uint64_t seen = pool_generation_;
-        pool_workers_.emplace_back([this, index, seen]() { pool_worker_loop(index, seen); });
+        pool_workers_.emplace_back(this, reinterpret_cast<const char*>(this) + 1 + index, [this, index, seen]() { tl_table_worker = false; pool_worker_loop(index, seen); });
     }
 }
 
@@ -987,7 +988,8 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
             else subscribed &= gp_table_watch_fifo(source.table, source.edge, false, wake);
         }
         if (clock > 1 && !free_period_stop_) free_period_stop_ = std::make_shared<FreePeriodStop>();
-        free_workers_.emplace_back([this, wake, subscribed, clock, period_stop = free_period_stop_, set = std::move(set), snapshot = free_request_]() {
+        const void* lane = req.modules[static_cast<size_t>(set.module)].table;
+        free_workers_.emplace_back(this, lane, [this, wake, subscribed, clock, period_stop = free_period_stop_, set = std::move(set), snapshot = free_request_]() {
             tl_table_worker = true;
             TickRequest local = *snapshot;
             // A Free table runs when every input it waits on holds what it takes, at least one of its any inputs
@@ -1124,7 +1126,10 @@ void ThreadManager::run_loop() {
         // Meta edges listen to their members: one observation record per member edge per tick, taken here on the
         // manager thread after the tick's rows ran. One branch when the root table has no meta groups.
         if (req.root_table) gp_table_meta_feed_tick(req.root_table, req.tick_id);
-        if (!preserve_free) start_free_workers(req);
+        if (!preserve_free) {
+            start_free_workers(req);
+            nodus::KeptThread::settle(this);
+        }
 
         {
             std::lock_guard<std::mutex> lk(mu_);
