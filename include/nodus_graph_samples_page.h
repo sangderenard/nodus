@@ -18,22 +18,23 @@ function realOf(p,e){ if(!REAL.on||e.canvas<0||!(p.live||typeof feeds==='undefin
 const realDim=(p,e)=>realOf(p,e)?.12:1;
 // Dark, then teal, then near white by size; below nothing it is amber.
 const realShade=(x,signed)=>{ const m=Math.min(1,Math.abs(x)), to=signed&&x<0?[255,176,84]:[88,226,214], k=Math.pow(m,.7), w=Math.max(0,(m-.8)/.2)*.35; return [26,28,40].map((d,i)=>{ const c=d+(to[i]-d)*k; return c+(255-c)*w; }); };
-const REAL_VS=`attribute vec3 p,t; attribute vec4 way; attribute vec3 kind; uniform mat3 turn; uniform vec4 view; uniform vec2 size; uniform float slide; uniform sampler2D data; varying vec4 vAt; varying float vLit,vRow;
+const REAL_VS=`attribute vec3 p,t; attribute vec4 way; attribute vec3 kind,hue; uniform mat3 turn; uniform vec4 view; uniform vec2 size; uniform float slide; uniform sampler2D data; varying vec4 vAt; varying vec3 vHue; varying float vLit,vRow;
 vec2 seen(vec3 r){ return view.xy+r.xy*view.z*3.4/(3.4-r.z); }
 vec3 put(vec3 q,vec3 d,float u){ if(kind.x<.5) return q; vec3 a=normalize(cross(d,q)+vec3(1e-6)), b=normalize(cross(d,a)); vec2 s=texture2DLod(data,vec2(fract(u-slide),way.z),0.).rg*2.-1.; float ends=smoothstep(0.,.08,u)*smoothstep(0.,.08,1.-u); return q+(a*s.x+b*s.y)*.062*ends; }
 void main(){ vec3 r=turn*put(p,t,way.y); float e=1./256.; vec2 q=seen(r), d=seen(turn*put(p+t*kind.y*e,t,way.y+e))-seen(turn*put(p-t*kind.y*e,t,way.y-e)); float l=length(d); d=l>1e-5?d/l:vec2(1.,0.);
- float half_=(kind.x<.5?2.3:1.05)*clamp(sqrt(view.w),1.,2.6)+1.; vAt=vec4(way.x*half_,half_-1.,fract(way.y-slide),kind.z); vRow=way.z; vLit=way.w*mix(.35,1.,smoothstep(-1.,.6,r.z))*(kind.x<.5?1.:2.);
+ float half_=(kind.x<.5?2.3:1.05)*clamp(sqrt(view.w),1.,2.6)+1.; vAt=vec4(way.x*half_,half_-1.,fract(way.y-slide),kind.z); vRow=way.z; vHue=hue; vLit=way.w*mix(.35,1.,smoothstep(-1.,.6,r.z))*(kind.x<.5?1.:2.);
  q+=vec2(-d.y,d.x)*way.x*half_; gl_Position=vec4(q.x/size.x*2.-1.,1.-q.y/size.y*2.,0.,1.); }`;
-const REAL_FS=`precision highp float; varying vec4 vAt; varying float vLit,vRow; uniform sampler2D data;
+const REAL_FS=`precision highp float; varying vec4 vAt; varying vec3 vHue; varying float vLit,vRow; uniform sampler2D data;
 void main(){ bool wave=vLit>1.; float lit=wave?vLit*.5:vLit, body=1.-smoothstep(vAt.y-.7,vAt.y+.6,abs(vAt.x)); vec4 s=texture2D(data,vec2((floor(vAt.z*256.)+.5)/256.,vRow));
- if(wave){ vec3 c=mix(vec3(.35,.89,.84),vec3(1.,.8,.45),clamp(s.g*2.-1.,0.,1.)); float a=body*lit*.95; gl_FragColor=vec4(c*a,a); return; }
- float cell=fract(vAt.z*vAt.w), gap=vAt.w<65.?smoothstep(0.,.08,cell)*smoothstep(0.,.08,1.-cell):1.; float a=body*lit*(.12+.58*gap); gl_FragColor=vec4(s.rgb*a,a); }`;
+ vec3 own=mix(vHue,vec3(1.),.12);   // what a cable carries wears the colour the view gives that cable
+ if(wave){ vec3 c=mix(own,vec3(1.),.35*clamp(s.g*2.-1.,0.,1.)); float a=body*lit*.95; gl_FragColor=vec4(c*a,a); return; }
+ float cell=fract(vAt.z*vAt.w), gap=vAt.w<65.?smoothstep(0.,.08,cell)*smoothstep(0.,.08,1.-cell):1.; float a=body*lit*(.12+.58*gap); gl_FragColor=vec4(mix(vec3(.1,.11,.15),own,max(s.r,max(s.g,s.b)))*a,a); }`;
 const REAL_MOST=700, REAL_STEPS=128;
 function realProgram(gl){ if(REAL.prog&&REAL.prog.gl===gl) return REAL.prog; if(!gl.getParameter(gl.MAX_VERTEX_TEXTURE_IMAGE_UNITS)) return null;
   const make=(k,text)=>{ const s=gl.createShader(k); gl.shaderSource(s,text); gl.compileShader(s); if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }, id=gl.createProgram();
   gl.attachShader(id,make(gl.VERTEX_SHADER,REAL_VS)); gl.attachShader(id,make(gl.FRAGMENT_SHADER,REAL_FS)); gl.linkProgram(id); if(!gl.getProgramParameter(id,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(id));
-  const uni={}; ['turn','view','size','slide','data'].forEach(k=>uni[k]=gl.getUniformLocation(id,k)); const at=['p','t','way','kind'].map(k=>gl.getAttribLocation(id,k));
-  REAL.shape=null; REAL.texture=null; return REAL.prog={gl,id,uni,at,vb:gl.createBuffer(),ib:gl.createBuffer(),tex:gl.createTexture()}; }
+  const uni={}; ['turn','view','size','slide','data'].forEach(k=>uni[k]=gl.getUniformLocation(id,k)); const at=['p','t','way','kind','hue'].map(k=>gl.getAttribLocation(id,k));
+  REAL.shape=null; REAL.texture=null; return REAL.prog={gl,id,uni,at,vb:gl.createBuffer(),hb:gl.createBuffer(),ib:gl.createBuffer(),tex:gl.createTexture()}; }
 // Drawn over the paths each frame. The bands are laid again when other cables have something to show; new packets only fill the texture.
 function realDraw(o){ if(!REAL.on) return; const {gl,p,paths,curves,cam,w,h,inFocus,calm}=o, prog=realProgram(gl); if(!prog) return;
   let list=paths.map((e,i)=>[e,i,realOf(p,e)]).filter(x=>x[2]); if(list.length>REAL_MOST) list=list.sort((a,b)=>b[0].bps-a[0].bps).slice(0,REAL_MOST).sort((a,b)=>a[1]-b[1]); if(!list.length) return;
@@ -43,7 +44,8 @@ function realDraw(o){ if(!REAL.on) return; const {gl,p,paths,curves,cam,w,h,inFo
       for(let j=0;j<N;j++){ const u=j/REAL_STEPS, f=Math.min(m-1,Math.floor(u*m)), g=u*m-f, q=c[f].map((z,d)=>z+(c[f+1][d]-z)*g), t=c[Math.min(m,f+2)].map((z,d)=>z-c[Math.max(0,f-1)][d]), l=len(t)||1;
         for(const side of [-1,1]){ v.set([...q,t[0]/l,t[1]/l,t[2]/l,side,u,(k+.5)/rows,lit(e),s.wave?1:0,long,Math.min(256,s.rows*s.cols)],a); a+=13; }
         if(j<REAL_STEPS){ const z=(k*N+j)*2; x.set([z,z+1,z+2,z+2,z+1,z+3],b); b+=6; } } });
-    gl.bindBuffer(gl.ARRAY_BUFFER,prog.vb); gl.bufferData(gl.ARRAY_BUFFER,v,gl.DYNAMIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,prog.ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,x,gl.DYNAMIC_DRAW); REAL.count=x.length; REAL.texture=null; }
+    gl.bindBuffer(gl.ARRAY_BUFFER,prog.vb); gl.bufferData(gl.ARRAY_BUFFER,v,gl.DYNAMIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,prog.ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,x,gl.DYNAMIC_DRAW); REAL.count=x.length; REAL.texture=null; REAL.hues=null; }
+  if(REAL.hues!==kept.hues){ REAL.hues=kept.hues; const N=REAL_STEPS+1, c=new Float32Array(list.length*N*6); let a=0; list.forEach(([e,i])=>{ for(let j=0;j<N;j++){ const q=kept.hueAt(i,j/REAL_STEPS); c.set(q,a); c.set(q,a+3); a+=6; } }); gl.bindBuffer(gl.ARRAY_BUFFER,prog.hb); gl.bufferData(gl.ARRAY_BUFFER,c,gl.DYNAMIC_DRAW); }
   gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,prog.tex);
   if(REAL.texture!==key){ REAL.texture=key; const d=new Uint8Array(256*rows*4); list.forEach(([e,i,s],k)=>{ const n=s.rows*s.cols, signed=!s.plain&&s.lo<0; for(let j=0;j<256;j++){ const z=(k*256+j)*4; d[z+3]=255;
         if(s.wave){ const c=Math.min(s.cols-1,Math.floor(j*s.cols/256)); d[z]=127.5+127*s.v[c]/s.peak; d[z+1]=127.5+(s.rows>1?127*s.v[s.cols+c]/s.peak:0); }
@@ -51,6 +53,7 @@ function realDraw(o){ if(!REAL.on) return; const {gl,p,paths,curves,cam,w,h,inFo
     gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,256,rows,0,gl.RGBA,gl.UNSIGNED_BYTE,d); [[gl.TEXTURE_MIN_FILTER,gl.LINEAR],[gl.TEXTURE_MAG_FILTER,gl.LINEAR],[gl.TEXTURE_WRAP_S,gl.REPEAT],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]].forEach(q=>gl.texParameteri(gl.TEXTURE_2D,...q)); }
   gl.useProgram(prog.id); gl.uniformMatrix3fv(prog.uni.turn,false,cam.turn); gl.uniform4f(prog.uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(prog.uni.size,w,h); gl.uniform1f(prog.uni.slide,calm?0:performance.now()/14000%1); gl.uniform1i(prog.uni.data,0);
   gl.bindBuffer(gl.ARRAY_BUFFER,prog.vb); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,prog.ib); [[3,0],[3,3],[4,6],[3,10]].forEach(([n,f],i)=>{ gl.enableVertexAttribArray(prog.at[i]); gl.vertexAttribPointer(prog.at[i],n,gl.FLOAT,false,52,f*4); });
+  gl.bindBuffer(gl.ARRAY_BUFFER,prog.hb); gl.enableVertexAttribArray(prog.at[4]); gl.vertexAttribPointer(prog.at[4],3,gl.FLOAT,false,0,0);
   gl.drawElements(gl.TRIANGLES,REAL.count,gl.UNSIGNED_INT,0); }
 )JS"
 R"JS(// ---- the little windows ----
@@ -84,7 +87,7 @@ async function realTurn(){ if(!REAL.on) return; let wait=250; try{ if(document.h
       if(r.status===401||r.status===403){ realSwitch(false); return realTold(r.status===401?'Sign in to SpeakToMe first, then turn this on here.':'Your account has no right to see Nodus data.',true); }
       if(r.status===200){ const all=await r.json(); REAL.version=r.headers.get('X-Graph-Version')||String(Date.now()); let n=0; REAL.cut=0; all.feeds.forEach(f=>{ const kept_=REAL.feeds.get(f.name)||new Map(); f.samples.forEach(s=>kept_.set(s[0]+'.'+s[1],realSample(s))); REAL.feeds.set(f.name,kept_); n+=kept_.size; REAL.cut+=f.left_out; });
         if(kept.light&&REAL.lit!==n){ REAL.lit=n; kept.light(); } realPictures(kept.page); realWindows(kept.page); realTold('Real packets on '+n+' cables. Click a cable for its window.'+(REAL.cut?' '+REAL.cut+' did not fit.':'')); }
-      else if(r.status!==204&&r.status!==202){ realTold('No data just now ('+r.status+').',true); wait=2000; } } }catch(e){ realTold('No data just now.',true); wait=2000; }
+      else if(r.status!==204&&r.status!==202) throw new Error(r.status); REAL.missed=0; } }catch(e){ REAL.missed=(REAL.missed||0)+1; if(REAL.missed>2){ realTold('No data just now.',true); wait=2000; } }
   if(REAL.on) REAL.timer=setTimeout(realTurn,wait); }
 function realSwitch(on){ REAL.on=on; REAL.shownFor=null; clearTimeout(REAL.timer); REAL.feeds.clear(); REAL.version=''; REAL.lit=0; REAL.shape=null; REAL.texture=null; const b=document.getElementById('real-switch'); if(b){ b.textContent=on?'Turn real data off':'Real data\u2026'; b.style.background=on?'#6b2a22':''; b.style.color=on?'#fff':''; }
   if(!on){ REAL.panels.forEach(w=>w.box.remove()); REAL.panels=[]; realTold(''); if(kept.light) kept.light(); } else { realTold('Asking for packets\u2026'); realTurn(); } }
@@ -99,7 +102,7 @@ if(typeof LIVE!=='undefined'){ const hold=document.getElementById('hold')||[...d
 if(typeof LIVE!=='undefined'&&typeof feeds!=='undefined'){ const asked=(()=>{ try{ return decodeURIComponent(location.hash.slice(1)); }catch(_){ return ''; } })(); let told='', opened=!asked, offered=!asked;
   const sayLook=()=>{ if(document.hidden) return; const ids=new Set(!feeds.size&&asked?['peer:'+JSON.stringify(['',asked])]:selV.value==='a'||selV.value==='edgesa'||selV.value==='edgeworka'?[selA.value]:selV.value==='b'||selV.value==='edges'||selV.value==='edgework'?[selB.value]:[selA.value,selB.value]);
     told=[...ids].join(); ids.forEach(id=>{ let look=id==='home'?'here':id==='live'?'all':''; if(id.startsWith('peer:')) look='feed:'+JSON.parse(id.slice(5)).pop(); if(look) fetch(LIVE+'?look='+encodeURIComponent(look),{cache:'no-store'}).catch(()=>{}); }); };
-  const open_=()=>{ const id=[...feeds].find(([k,f])=>k.startsWith('peer:')&&f.title.toLowerCase()===asked.toLowerCase()); if(!id) return; opened=true; selA.value=selB.value=id[0]; selA.dispatchEvent(new Event('change')); };
+  const open_=()=>{ const id=[...feeds].find(([k,f])=>k.startsWith('peer:')&&f.title.toLowerCase()===asked.toLowerCase()); if(!id) return; opened=true; selA.value=selB.value=id[0]; if(selV.value==='edgesa') selV.value='edgeworka'; selA.dispatchEvent(new Event('change')); };   // one feed by itself opens in the work gradient's colours, which hold still
   setInterval(()=>{ if(!opened) open_(); if(opened&&!offered&&!document.querySelector('dialog[open]')){ offered=true; if(!REAL.on) document.getElementById('real-switch').click(); }
     const now=[selV.value,selA.value,selB.value].join(); if(now!==sayLook.now){ sayLook.now=now; sayLook(); } },500); setInterval(sayLook,4000); sayLook(); document.addEventListener('visibilitychange',sayLook);
   addEventListener('hashchange',()=>location.reload()); }
