@@ -178,11 +178,14 @@ inline constexpr const char* phong_layer_names[]{"","direct","shadows","specular
                                                  "optics","glass","emission","lighting"};
 inline constexpr int phong_layer_count = int(sizeof(phong_layer_names)/sizeof(*phong_layer_names));
 // A frame order's levels: what level k drops for speed on top of the levels before it, by the raster row's own pass
-// names. The first drops samples and the lens's blur and keeps the exposure; the next the lamps' and the sun's
-// highlights; the last every shadow, so light then passes through walls. The picture's size is no part of a level. Only a
-// live feed's own draw is stripped: a recorded exposure, a panorama, a still and a view wider than a lens are whole.
-inline constexpr const char* phong_level_drops[]{"msaa,blur","specular","shadows"};
-inline constexpr std::uint64_t phong_levels = sizeof(phong_level_drops)/sizeof(*phong_level_drops);
+// names, and the share of the picture's width and of its height it is drawn at. Passes go first: samples and the lens's
+// blur (the exposure stays), then the lamps' and the sun's highlights, then every shadow, so light passes through walls.
+// After them the pixels: 9 of 16, then 1 of 4. The picture handed on keeps its size, for the smaller one is enlarged into
+// it. Only a live feed's own draw is stripped: a recorded exposure, a panorama, a still and a view wider than a lens are
+// whole.
+struct PhongLevel { const char* drops; double size; };
+inline constexpr PhongLevel phong_level_steps[]{{"msaa,blur",1.},{"specular",1.},{"shadows",1.},{"",.75},{"",.5}};
+inline constexpr std::uint64_t phong_levels = sizeof(phong_level_steps)/sizeof(*phong_level_steps);
 // The MARKS switch's positions: what the cartoon shader draws its shade with. `mix` is how much of each of its eight
 // marks (pen strokes, dots, big dots, leopard, cheetah, zebra, tiger, giraffe: spectral-analyzer live_cel.frag.glsl);
 // `by_part` gives each part one mark drawn from the mix, otherwise they lie together; `strength` is how dark they are.
