@@ -842,11 +842,22 @@ struct EdgePayloadCount {
     uint64_t bytes = 0, before = 0;
     EdgePayloadCount(GP_TableContext* ctx, int32_t edge_idx, EdgeTensorFifo& f, const void* sample, int32_t length) {
         auto* meter = ctx->payload_meter.load(std::memory_order_acquire);
-        if (!meter || static_cast<size_t>(edge_idx) >= meter->bytes.size() || length != sizeof(uint64_t) || !f.impl) return;
+        if (!meter || static_cast<size_t>(edge_idx) >= meter->bytes.size() || length <= 0 || !f.impl) return;
         static const ValueTypeId tensor_type = ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR);
-        if (f.impl->type_id != tensor_type) return;
+        const bool tensor = length == sizeof(uint64_t) && f.impl->type_id == tensor_type;
         uint64_t id = 0;
-        std::memcpy(&id, sample, sizeof(id));
+        if (tensor) std::memcpy(&id, sample, sizeof(id));
+        if (const uint32_t columns = meter->tasting.load(std::memory_order_acquire)) {
+            auto& taste = meter->tastes[static_cast<size_t>(edge_idx)];
+            uint32_t asked = 1;
+            if (taste.state.load(std::memory_order_relaxed) == 1 && taste.state.compare_exchange_strong(asked, 2, std::memory_order_acq_rel)) {
+                bool filled = true;
+                if (tensor) filled = nodus::edge_samples::take_tensor(id, columns, taste.taken);
+                else nodus::edge_samples::take_bytes(sample, static_cast<size_t>(length), taste.taken);
+                taste.state.store(filled ? 3 : 1, std::memory_order_release);
+            }
+        }
+        if (!tensor) return;
         NodusTensorDesc desc{};
         if (!id || nodus_tensor_describe(id, &desc) != NODUS_OK) return;
         total = &meter->bytes[static_cast<size_t>(edge_idx)];

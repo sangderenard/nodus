@@ -816,6 +816,11 @@ enum { GP_EDGE_METER_TENSOR = 16 };
 int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on);
 // Totals by table edge index; returns entries written, 0 when the meter is off.
 int32_t gp_table_meter_read(GP_TableContext* ctx, GP_EdgeMeterTotals* out, int32_t capacity);
+// With the meter on: the next packet published on each edge leaves a copy of its start (edge_samples.h), `columns` wide (16 to 512).
+// One packet of an edge for each time this is asked, and nothing at all when nobody asks. Returns the edges asked for.
+int32_t gp_table_sample_edges(GP_TableContext* ctx, int32_t columns);
+// Moves an edge's copy into `out`, a nodus::edge_samples::Taken. 1 when there was one. It has to be asked for again after that.
+int32_t gp_table_take_edge_sample(GP_TableContext* ctx, int32_t edge, void* out);
 // Nanoseconds the meter's own listening has taken on this table since it was turned on.
 uint64_t gp_table_meter_own_ns(GP_TableContext* ctx);
 // A replica's records: another node's records of its members, appended as they were (latest per member, and the FIFO).

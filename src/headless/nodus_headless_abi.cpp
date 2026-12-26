@@ -23,6 +23,7 @@
 #include "canvas_mint.h"
 #include "canvas_hook.h"
 #include "canvas_timing_snapshot.h"
+#include "edge_samples.h"
 #include "graph_policy.h"
 #include "canvas_row_tool.h"
 #include "nodus_graph_report.h"
@@ -150,6 +151,7 @@ struct NodusHeadlessGraph {
     std::atomic<bool> clock_running{false};
     std::atomic<uint64_t> clock_ticks{0};
     std::unique_ptr<nodus::diagnostics::GraphRunReport> graph_report;
+    nodus::edge_samples::Desk edge_samples;     // the top's: who wants to see what the cables carry, and what linked ones gave
 
     // Its tables' identities (nodus_headless_set_module_identity): the name each table answers to, unique in its tree.
     std::unordered_map<int32_t, std::string> module_identity;
@@ -1450,6 +1452,12 @@ static std::shared_ptr<void> hold_tree(NodusHeadlessGraph* top, std::vector<Nodu
 
 extern "C" int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char* link_id) {
     return graph_peer_row(g, link_id, "nodus.graph.share", 0, {});
+}
+
+extern "C" int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on) {
+    const uint32_t state[2] = {0x3153474Eu, on ? 1u : 0u};      // graph_share.cpp
+    const auto* bytes = reinterpret_cast<const uint8_t*>(state);
+    return graph_peer_row(g, link_id, "nodus.graph.share", 0, std::vector<uint8_t>(bytes, bytes + sizeof(state)));
 }
 
 extern "C" int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms) {
@@ -5810,12 +5818,71 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::CopyInstance:
     case Op::FuseGroup:
         return -1;   // answered with what there is to say by answer_hook_request
+    case Op::EdgeSamples:
     case Op::GraphPage:
         return -1;   // answered with the reading by answer_hook_request
     case Op::MeterEdges:
         return h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
     }
     return -1;
+}
+
+// What the cables of a tree carry: the copies made since the last time, and the next ones asked for. The canvases are numbered as
+// TimingObservation numbers them. One in the middle of a tick is not waited for; its cables come the next time.
+void take_edge_samples(NodusHeadlessGraph* g, int32_t columns, nodus::edge_samples::Feed& feed, int32_t& ordinal, size_t& size) {
+    const int32_t canvas = ordinal++;
+    if (std::unique_lock<std::mutex> between(g->stepping, std::defer_lock); !g->parent || between.try_lock()) {
+        for (int32_t e = 0, count = nodus_headless_get_edge_count(g); e < count; ++e) {
+            nodus::edge_samples::Taken taken;
+            if (!gp_table_take_edge_sample(g->table, g->edges[size_t(e)].table_edge_idx, &taken)) continue;
+            size += sizeof(taken.head) + taken.bytes.size();
+            if (size > nodus::edge_samples::kMostAnswer) { ++feed.left_out; continue; }
+            taken.head.canvas = canvas; taken.head.edge = e;
+            feed.samples.push_back(std::move(taken));
+        }
+        gp_table_sample_edges(g->table, columns);
+    }
+    for (int32_t m = 0, modules = nodus_headless_get_module_count(g); m < modules; ++m)
+        for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, m); r < rows; ++r) {
+            GP_CanvasModuleRowInfo info{};
+            char name[256] = {};
+            if (gp_canvas_get_declared_module_row(g->ctx, m, r, &info, name, sizeof(name)) <= 0 || !TimingObservation::canvas_holder(name)) continue;
+            if (auto* child = static_cast<NodusHeadlessGraph*>(gp_canvas_row_nested_canvas(g->ctx, m, r)); child && child != g)
+                take_edge_samples(child, columns, feed, ordinal, size);
+        }
+}
+
+// Op::EdgeSamples. The columns wanted, or how many cables are in `said`; -1 when it was not asked rightly.
+int32_t run_edge_samples(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& name, const uint8_t* data, std::vector<uint8_t>& said) {
+    namespace es = nodus::edge_samples;
+    if (g->parent || h.b < 0 || h.b > 3) return -1;
+    auto& desk = g->edge_samples;
+    const uint64_t now = steady_ns();
+    if (h.b == 2) {
+        std::vector<es::Feed> feeds;
+        if (name.empty() || name.size() > 200 || !es::decode(data, size_t(h.data_bytes), feeds) || feeds.size() != 1) return -1;
+        if (desk.wanted(now) && (desk.peers.count(name) || desk.peers.size() < 32)) {
+            feeds[0].name = name;
+            // Cables that had nothing new keep what they last showed.
+            auto& peer = desk.peers[name];
+            peer.came_ns = now; peer.feed = std::move(feeds[0]);
+        }
+    }
+    if (h.b >= 2) return desk.wanted(now);
+    if (h.data_bytes || h.a < es::kLeast || h.a > es::kMost) return -1;
+    es::Feed own;
+    int32_t ordinal = 0;
+    size_t size = 0;
+    take_edge_samples(g, h.a, own, ordinal, size);
+    int32_t cables = int32_t(own.samples.size());
+    std::vector<es::Feed> feeds;
+    feeds.push_back(std::move(own));
+    if (h.b == 1) {
+        desk.want(h.a, now);
+        for (auto& [peer, held] : desk.peers) if (now - held.came_ns < es::Desk::kStale) { cables += int32_t(held.feed.samples.size()); feeds.push_back(held.feed); }
+    }
+    said = es::encode(feeds);
+    return cables;
 }
 
 // One request's bytes run on the canvas and its result put on the hook port's result edge (destroyed if refused).
@@ -5885,6 +5952,13 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                     std::memcpy(payload.data() + sizeof(result) + sizeof(version), entry->data(), entry->size());
                 }
             }
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::EdgeSamples)) {
+            std::vector<uint8_t> said;
+            result.value = run_edge_samples(g, h, text, data, said);
+            result.status = result.value >= 0 ? 1 : 0;
+            payload.resize(sizeof(result) + said.size());
+            std::memcpy(payload.data(), &result, sizeof(result));
+            if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy)) {
             if (!g->parent) {   // the tree's settings belong to the root's boundary
                 nodus::graph_policy::Policy current;
@@ -6028,6 +6102,7 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::MeterEdges) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::PeerGraph) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::GraphPage) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::EdgeSamples) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) &&

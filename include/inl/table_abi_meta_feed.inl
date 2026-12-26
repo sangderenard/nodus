@@ -221,6 +221,27 @@ extern "C" int32_t gp_table_meter_edges(GP_TableContext* ctx, int32_t on) {
     return static_cast<int32_t>(edges);
 }
 
+extern "C" int32_t gp_table_sample_edges(GP_TableContext* ctx, int32_t columns) {
+    auto* meter = ctx ? ctx->payload_meter.load(std::memory_order_acquire) : nullptr;
+    if (!meter || columns < nodus::edge_samples::kLeast || columns > nodus::edge_samples::kMost) return 0;
+    meter->tasting.store(static_cast<uint32_t>(columns), std::memory_order_release);
+    for (auto& taste : meter->tastes) {
+        uint32_t idle = 0;
+        taste.state.compare_exchange_strong(idle, 1, std::memory_order_acq_rel);
+    }
+    return static_cast<int32_t>(meter->tastes.size());
+}
+
+extern "C" int32_t gp_table_take_edge_sample(GP_TableContext* ctx, int32_t edge, void* out) {
+    auto* meter = ctx ? ctx->payload_meter.load(std::memory_order_acquire) : nullptr;
+    if (!meter || !out || edge < 0 || static_cast<size_t>(edge) >= meter->tastes.size()) return 0;
+    auto& taste = meter->tastes[static_cast<size_t>(edge)];
+    if (taste.state.load(std::memory_order_acquire) != 3) return 0;
+    *static_cast<nodus::edge_samples::Taken*>(out) = std::move(taste.taken);
+    taste.state.store(0, std::memory_order_release);
+    return 1;
+}
+
 extern "C" uint64_t gp_table_meter_own_ns(GP_TableContext* ctx) {
     GP_MetaGroup* mg = ctx ? edge_meter_group(ctx) : nullptr;
     if (!mg) return 0;
