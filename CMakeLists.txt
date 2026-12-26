@@ -1069,6 +1069,16 @@ target_link_libraries(work_view_test PRIVATE nodus_tensor_core)
 target_compile_features(work_view_test PUBLIC cxx_std_20)
 target_compile_definitions(work_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 
+# The number keys, the inventory's slots and the hotbar drawn over a picture.
+add_executable(hotbar_test tests/hotbar_test.cpp module_library/source/tools/house/inventory.cpp
+  module_library/source/tools/house/game_io_rows.cpp)
+target_include_directories(hotbar_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(hotbar_test PRIVATE nodus_tensor_core)
+target_compile_features(hotbar_test PUBLIC cxx_std_20)
+target_compile_definitions(hotbar_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME hotbar_test COMMAND hotbar_test)
+
 add_executable(graph_view_row_test tests/graph_view_row_test.cpp)
 target_include_directories(graph_view_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
