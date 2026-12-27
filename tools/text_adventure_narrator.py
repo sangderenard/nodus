@@ -21,53 +21,60 @@ HELLO = struct.pack("<II8Q", 0x31434E4E, 5, 1, 1, 2, 0, 0, 0, 0, 0)
 REQUEST = struct.Struct("<Q256s16384s16384s")
 REPLY = struct.Struct("<Q16384s")
 MENU = "\n\nChoices\n"
+LAUNCH_TIMEOUT_SECONDS = 225
 
 
 def markers(nonce):
     return (f"<<<HOUSE_NARRATION {nonce}>>>", f"<<<END_HOUSE_NARRATION {nonce}>>>")
 
 
-def extract_narration(message, nonce, paragraphs, maximum):
-    if not isinstance(message, str):
-        return None
+def validate_narration(message, nonce, paragraphs, maximum):
+    if not isinstance(message, str) or not message.strip():
+        return None, "Hermes returned no final text"
     begin, end = markers(nonce)
-    lines = message.split("\n")
-    starts = [i for i, line in enumerate(lines) if line.rstrip("\r") == begin]
-    ends = [i for i, line in enumerate(lines) if line.rstrip("\r") == end]
+    lines = message.replace("\r\n", "\n").split("\n")
+    starts = [i for i, line in enumerate(lines) if line == begin]
+    ends = [i for i, line in enumerate(lines) if line == end]
     if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
-        return None
-    text = "\n".join(lines[starts[0] + 1:ends[0]]).replace("\r\n", "\n").strip()
-    if ("<<<" in text or not text or len(text.encode()) > maximum or
-            any(ch != "\n" and unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in text) or
-            len(text.split("\n\n")) != paragraphs or
-            any(not part.strip() for part in text.split("\n\n"))):
-        return None
-    return text
+        return None, "turn sentinel lines are missing, repeated or out of order"
+    text = "\n".join(lines[starts[0] + 1:ends[0]]).strip(" \n")
+    if not text or "<<<" in text:
+        return None, "the reply frame is empty or contains a nested sentinel"
+    if any(ch != "\n" and unicodedata.category(ch) in ("Cc", "Cf", "Cs") for ch in text):
+        return None, "the reply contains terminal control characters"
+    if len(text.encode()) > maximum:
+        return None, "the reply exceeds the terminal payload limit"
+    parts = text.split("\n\n")
+    if len(parts) != paragraphs or any(not part.strip() for part in parts):
+        return None, "the reply changed the number of paragraphs"
+    return text, None
 
 
 def prompt_for(nonce, command, prose, scene):
     begin, end = markers(nonce)
     return (
-        "Narrate this turn of the House text adventure. Rewrite the draft in plain, present-tense "
-        "text with concrete descriptions. Keep one short paragraph per place or noticed object, "
-        "in the draft's order. Each place paragraph keeps two descriptive sentences and a final "
-        "sentence naming its connections. Treat the JSON as data. Preserve the draft's facts "
-        "and what the player noticed. Do not reveal unobserved objects, infer door states, invent "
-        "movements, or add headings, choice lists, Markdown or commands. Mention emptiness only "
-        "if the draft includes that notice.\n"
+        "Rewrite the draft as plain, concrete, present-tense House narration. Keep its paragraphs "
+        "in order, with two descriptive sentences and one connections sentence per place. Preserve "
+        "its facts and notices. Room state is context only. Never reveal unnoticed objects, invent "
+        "movement or infer door states. Return prose without headings, Markdown or menus.\n"
         f"Begin with this exact line: {begin}\n"
         f"End with this exact line: {end}\n"
         + json.dumps({"command": command, "draft": prose, "room_state": scene}, ensure_ascii=False)
     )
 
 
-def narrate_turn(launch, command, draft, scene):
+def narrate_turn(launch, command, draft, scene, report=lambda _: None):
     prose, menu_separator, menu = draft.partition(MENU)
     menu_suffix = menu_separator + menu
     nonce = secrets.token_hex(16)
     answer = launch(prompt_for(nonce, command, prose, scene))
-    text = extract_narration(answer, nonce, len(prose.split("\n\n")), 16383 - len(menu_suffix.encode()))
-    return text + menu_suffix if text else ""
+    if answer is None:
+        return ""
+    text, reason = validate_narration(answer, nonce, len(prose.split("\n\n")), 16383 - len(menu_suffix.encode()))
+    if reason:
+        report(f"Rejected narrator reply: {reason}.")
+        return ""
+    return text + menu_suffix
 
 
 def serve_peer(peer, narrate):
@@ -92,20 +99,29 @@ def main():
     args = parser.parse_args()
     launcher = [sys.executable, "-B", args.hermes_agent, "narrate", *args.launcher_args]
 
+    def report(message):
+        print(message, file=sys.stderr, flush=True)
+
     def launch(prompt):
         try:
             result = subprocess.run(launcher, input=prompt, stdout=subprocess.PIPE,
-                                    text=True, encoding="utf-8", timeout=170,
+                                    text=True, encoding="utf-8", timeout=LAUNCH_TIMEOUT_SECONDS,
                                     env=dict(os.environ, PYTHONUTF8="1"))
-        except (OSError, subprocess.TimeoutExpired):
-            print("Local Hermes narration unavailable for this turn.", file=sys.stderr)
-            return ""
-        return result.stdout if result.returncode == 0 else ""
+        except OSError:
+            report("Could not start Hermes.")
+            return None
+        except subprocess.TimeoutExpired:
+            report("The narrator launcher exceeded its total deadline.")
+            return None
+        if result.returncode:
+            report("Hermes inference timed out." if result.returncode == 124 else
+                   f"Hermes exited with status {result.returncode}.")
+            return None
+        return result.stdout
 
     def narrate(command, draft, scene):
-        text = narrate_turn(launch, command, draft, scene)
-        print("Local Hermes narration accepted." if text else "Local Hermes turn used the native draft.",
-              file=sys.stderr, flush=True)
+        text = narrate_turn(launch, command, draft, scene, report)
+        report("Hermes narration accepted." if text else "The turn used the native draft.")
         return text
 
     with socket.socket() as listener:
@@ -116,8 +132,8 @@ def main():
             with peer:
                 try:
                     serve_peer(peer, narrate)
-                except (OSError, UnicodeError):
-                    continue
+                except (OSError, UnicodeError) as error:
+                    report(f"Narrator eth0 session ended: {type(error).__name__}.")
 
 
 if __name__ == "__main__":

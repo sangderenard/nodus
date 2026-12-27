@@ -164,7 +164,11 @@ bool capture_scene(GenericObject& self, std::size_t focus, std::uint32_t count, 
         scene += "\n";
     };
     append_place(text_adventure_scene_facts);
-    for (std::uint32_t place = 0; place < count; ++place) append_place(place);
+    if (focus == text_adventure_scene_facts) {
+        for (std::uint32_t place = 0; place < count; ++place) append_place(place);
+    } else {
+        append_place(focus);
+    }
     scene += "\nAll direct objects in the inspected place";
     if (!counts[focus]) scene += ": none";
     for (std::uint32_t object = 0; object < counts[focus]; ++object) {

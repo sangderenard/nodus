@@ -43,7 +43,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 8; }
+    int32_t row_port_count() const override { return 9; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .5f, "text order", sizeof(TextAdventureOrder)};
         if (pin == 1) return {ToolPortKind::Return, 1.f, .5f, "text reply", sizeof(TextAdventureReply)};
@@ -53,6 +53,7 @@ public:
         if (pin == 5) return {ToolPortKind::Argument, 0.f, .9f, "FPS result", sizeof(JourneyResult)};
         if (pin == 6) return {ToolPortKind::Argument, 0.f, .98f, "local move", sizeof(studio::machines::MapOrder)};
         if (pin == 7) return {ToolPortKind::Argument, 0.f, .99f, "belongings", sizeof(std::uint64_t)};
+        if (pin == 8) return {ToolPortKind::Argument, 0.f, .99f, "narrator connected", sizeof(std::int32_t)};
         return {};
     }
 
@@ -66,6 +67,8 @@ public:
         }
         TextAdventureReply narration;
         std::size_t received{};
+        for (std::int32_t connected{}; ports.consume(ports.host, 8, &connected, sizeof(connected), &received);)
+            if (received == sizeof(connected)) narrator_connected_ = connected != 0;
         const bool heard = ports.consume(ports.host, 3, &narration, sizeof(narration), &received) &&
                            received == sizeof(narration);
         if (waiting_) {
@@ -73,7 +76,7 @@ public:
                 if (!narration.paragraph.front()) narration = *waiting_;
                 narration.ticket = waiting_->ticket;
                 pending_ = narration;
-            } else if (std::chrono::steady_clock::now() >= deadline_) {
+            } else if (!narrator_connected_ || std::chrono::steady_clock::now() >= deadline_) {
                 pending_ = *waiting_;
             } else {
                 return;
@@ -159,7 +162,7 @@ public:
                     std::memcpy(reply.paragraph.data(), arrival.c_str(), arrival.size() + 1);
                 }
                 const auto* scene = static_cast<const char*>(adventure.data("narrator_scene"));
-                if (*scene) {
+                if (*scene && narrator_connected_) {
                     TextAdventureNarration request;
                     request.ticket = ++request_id_;
                     request.command = order.command;
@@ -167,7 +170,12 @@ public:
                     std::memcpy(request.scene.data(), scene, request.scene.size());
                     if (ports.publish(ports.host, 2, &request, sizeof(request))) {
                         waiting_ = reply;
-                        deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+                        deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(235);
+                        TextAdventureReply progress;
+                        progress.ticket = order.ticket | text_adventure_progress;
+                        constexpr char message[] = "Waiting for narration.";
+                        std::memcpy(progress.paragraph.data(), message, sizeof(message));
+                        if (!ports.publish(ports.host, 1, &progress, sizeof(progress))) pending_ = progress;
                         return;
                     }
                 }
@@ -189,6 +197,7 @@ private:
     std::optional<std::uint64_t> moving_;
     std::chrono::steady_clock::time_point deadline_{};
     std::uint64_t request_id_{};
+    bool narrator_connected_{};
 };
 } // namespace
 

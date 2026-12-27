@@ -628,6 +628,9 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("Cannot configure the narrator reply port");
         wire(machine, {adventure, contact(adventure_row, 2), eth, contact(eth_row, 0)}, sizeof(TextAdventureNarration));
         wire(machine, {eth, contact(eth_row, 1), adventure, contact(adventure_row, 3)}, sizeof(TextAdventureReply));
+        wire(machine, {eth, contact(eth_row, 2), adventure, contact(adventure_row, 8)}, sizeof(std::int32_t));
+        if (!nodus_headless_set_port_empty(machine, adventure, contact(adventure_row, 8), nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot configure the narrator connection report");
     }
     if (place_geometry) {
         const auto walk = "@" + walk_id + "." + std::to_string(walk_board.row) + ":";
