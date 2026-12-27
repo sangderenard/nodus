@@ -40,7 +40,7 @@ def read(path):
 HERE = {"target": "house", "relationship": "contained-by"}
 
 
-def living_map(document):
+def living_map(document, controls=()):
     """The house as a map: its rooms are the regions, a door is a passage each way, a rack stands in a room and holds its
     machines. The layout layer has the plan; the world layer has every room and machine side with where it stands."""
     names = document["rooms"]
@@ -50,6 +50,12 @@ def living_map(document):
         known = machines.setdefault(o["name"], {"identity": f"house:machine:{o['name']}", "kind": "machine", "name": o["title"],
                                                 "place": o["room"], "sides": []})
         known["sides"].append({key: o[key] for key in ("object", "side", "middle", "yaw")})
+    for control in controls:
+        machine = machines.get(control["machine"])
+        if machine is not None and control["target"] and control["action"]:
+            extensions = machine.setdefault("extensions", {})
+            authored = extensions.setdefault("machine-sim", {"controls": []})["controls"]
+            authored.append({key: control[key] for key in ("id", "label", "action", "drag", "rear")})
     world = []
     for name, machine in machines.items():
         rack = max((other for other in machines if name.startswith(other + "/")), key=len, default=None)

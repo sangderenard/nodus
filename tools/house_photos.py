@@ -36,7 +36,7 @@ def png_text(path):
 
 
 def read_controls(path):
-    """The map package's controls: machine, control, label, centre and outward normal."""
+    """The map package's authored controls and their face geometry."""
     controls = []
     if path is None:
         return controls
@@ -46,7 +46,9 @@ def read_controls(path):
                 words = shlex.split(line)
                 numbers = [float(word) for word in words[7:19]]
                 half = [float(word) for word in words[19:21]]
-                controls.append({"machine": words[1], "id": words[2], "label": words[3], "drag": words[6] == "1",
+                controls.append({"machine": words[1], "id": words[2], "label": words[3],
+                                 "target": words[4], "action": words[5], "drag": words[6] == "1",
+                                 "rear": len(words) > 21 and words[21] == "1",
                                  "center": numbers[:3], "right": numbers[3:6], "up": numbers[6:9],
                                  "normal": numbers[9:12], "half": half})
     return controls
