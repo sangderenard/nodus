@@ -2,11 +2,27 @@
 
 #include "generic_object.h"
 
+#include <array>
+
 namespace nodus::oop {
 
 inline constexpr std::size_t text_adventure_choices = 8;
 inline constexpr std::size_t text_adventure_label_bytes = 96;
-inline constexpr std::size_t text_adventure_detail_bytes = 512;
+inline constexpr std::size_t text_adventure_facts_per_choice = 3;
+inline constexpr std::size_t text_adventure_command_bytes = 256;
+inline constexpr std::size_t text_adventure_paragraph_bytes = 2048;
+
+struct TextAdventureOrder {
+    std::uint64_t ticket{};
+    std::array<char, text_adventure_command_bytes> command{};
+};
+
+struct TextAdventureReply {
+    std::uint64_t ticket{};
+    std::array<char, text_adventure_paragraph_bytes> paragraph{};
+};
+
+static_assert(sizeof(TextAdventureOrder) == 264 && sizeof(TextAdventureReply) == 2056);
 
 // The faculty's class binding. It can own an object or view a table's
 // existing TableObject using GenericObject's shared-storage constructor.

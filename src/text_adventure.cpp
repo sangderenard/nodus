@@ -36,14 +36,12 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
     std::string paragraph;
     if (input.empty() || input == "look") {
         const auto* title = static_cast<const char*>(self.data("title"));
-        const auto* description = static_cast<const char*>(self.data("description"));
+        const auto* noun = static_cast<const char*>(self.data(count == 1 ? "item_kind" : "items_kind"));
         paragraph = read_text(title, text_adventure_label_bytes);
-        const auto detail = read_text(description, text_adventure_detail_bytes);
-        if (!detail.empty()) {
-            if (!paragraph.empty()) paragraph += "\n\n";
-            paragraph += detail;
-        }
-        if (count) paragraph += "\n\nYou can choose:";
+        paragraph += " has " + std::to_string(count) + " ";
+        paragraph += read_text(noun, text_adventure_label_bytes);
+        paragraph += ".";
+        if (count) paragraph += "\n\nChoices";
         for (std::uint32_t index = 0; index < count; ++index) {
             paragraph += "\n" + std::to_string(index + 1) + ". ";
             paragraph += label(index);
@@ -64,9 +62,17 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
         }
         if (selection > count) selection = 0;
         if (selection) {
-            const auto* details = static_cast<const char*>(self.data("choice_details"));
-            paragraph = read_text(details + (selection - 1) * text_adventure_detail_bytes,
-                                  text_adventure_detail_bytes);
+            paragraph = label(selection - 1);
+            const auto* names = static_cast<const char*>(self.data("fact_names"));
+            const auto* values = static_cast<const char*>(self.data("fact_values"));
+            for (std::size_t fact = 0; fact < text_adventure_facts_per_choice; ++fact) {
+                const auto offset = ((selection - 1) * text_adventure_facts_per_choice + fact) *
+                                    text_adventure_label_bytes;
+                const auto name = read_text(names + offset, text_adventure_label_bytes);
+                if (name.empty()) continue;
+                paragraph += "\n" + std::string(name) + ": ";
+                paragraph += read_text(values + offset, text_adventure_label_bytes);
+            }
         } else {
             paragraph = "Choose an option by number or name, or type look.";
         }
@@ -74,7 +80,7 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
     TableClassField const* reply_field{};
     auto* reply = static_cast<char*>(self.data("paragraph", &reply_field));
     std::memset(reply, 0, reply_field->count);
-    std::memcpy(reply, paragraph.data(), paragraph.size());
+    std::memcpy(reply, paragraph.data(), std::min(paragraph.size(), static_cast<std::size_t>(reply_field->count - 1)));
     *static_cast<std::uint32_t*>(self.data("selection")) = selection;
     return true;
 }
@@ -88,12 +94,14 @@ const ClassBinding& text_adventure_binding() {
         schema.origin_language = "c++";
         schema.fields = {
             {"title", "uint8", -1, text_adventure_label_bytes},
-            {"description", "uint8", -1, text_adventure_detail_bytes},
+            {"item_kind", "uint8", -1, text_adventure_label_bytes},
+            {"items_kind", "uint8", -1, text_adventure_label_bytes},
             {"choice_count", "uint32"},
             {"choice_labels", "uint8", -1, text_adventure_choices * text_adventure_label_bytes},
-            {"choice_details", "uint8", -1, text_adventure_choices * text_adventure_detail_bytes},
-            {"command", "uint8", -1, 256},
-            {"paragraph", "uint8", -1, 2048},
+            {"fact_names", "uint8", -1, text_adventure_choices * text_adventure_facts_per_choice * text_adventure_label_bytes},
+            {"fact_values", "uint8", -1, text_adventure_choices * text_adventure_facts_per_choice * text_adventure_label_bytes},
+            {"command", "uint8", -1, text_adventure_command_bytes},
+            {"paragraph", "uint8", -1, text_adventure_paragraph_bytes},
             {"selection", "uint32"},
         };
         schema.methods = {{"respond", "nodus.text_adventure.respond", 0, false}};

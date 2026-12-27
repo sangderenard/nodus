@@ -15,14 +15,18 @@ int main() {
         std::memcpy(destination, text, std::strlen(text) + 1);
     };
     write(table->field("title"), "Service case");
-    write(table->field("description"), "The default rack stands here.");
+    write(table->field("item_kind"), "device");
+    write(table->field("items_kind"), "devices");
     *static_cast<std::uint32_t*>(table->field("choice_count")) = 2;
     auto* labels = static_cast<char*>(table->field("choice_labels"));
-    write(labels, "Read the label");
-    write(labels + text_adventure_label_bytes, "Look outside");
-    auto* details = static_cast<char*>(table->field("choice_details"));
-    write(details, "The label reads Map Server.");
-    write(details + text_adventure_detail_bytes, "The plane stretches beyond the rack.");
+    write(labels, "Map Server");
+    write(labels + text_adventure_label_bytes, "Worker");
+    auto* names = static_cast<char*>(table->field("fact_names"));
+    auto* values = static_cast<char*>(table->field("fact_values"));
+    write(names, "Role");
+    write(values, "Map");
+    write(names + text_adventure_facts_per_choice * text_adventure_label_bytes, "Role");
+    write(values + text_adventure_facts_per_choice * text_adventure_label_bytes, "Compute");
 
     auto* command = static_cast<char*>(table->field("command"));
     const auto* paragraph = static_cast<const char*>(table->field("paragraph"));
@@ -33,10 +37,9 @@ int main() {
         return adventure.call("respond", {}, nullptr, &error) && *selection == expected && paragraph == text;
     };
     if (adventure.object() != table || adventure.owns_storage() ||
-        !ask("look", 0, "Service case\n\nThe default rack stands here.\n\nYou can choose:\n"
-                         "1. Read the label\n2. Look outside") ||
-        !ask("2", 2, "The plane stretches beyond the rack.") ||
-        !ask("choose Read the label", 1, "The label reads Map Server.") ||
+        !ask("look", 0, "Service case has 2 devices.\n\nChoices\n1. Map Server\n2. Worker") ||
+        !ask("2", 2, "Worker\nRole: Compute") ||
+        !ask("choose Map Server", 1, "Map Server\nRole: Map") ||
         !ask("Choose something else", 0, "Choose an option by number or name, or type look.")) {
         std::cerr << "Text adventure failed on '" << command << "': " << paragraph << ' ' << error << '\n';
         return 1;

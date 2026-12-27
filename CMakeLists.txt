@@ -2674,6 +2674,11 @@ target_link_libraries(text_adventure_test PRIVATE nodus_tensor_core)
 target_compile_features(text_adventure_test PRIVATE cxx_std_20)
 add_test(NAME text_adventure_test COMMAND text_adventure_test)
 
+add_executable(nodus_text_adventure_lay tools/text_adventure_lay.cpp)
+target_link_libraries(nodus_text_adventure_lay PRIVATE nodus_headless nodus_tensor_core)
+target_compile_features(nodus_text_adventure_lay PRIVATE cxx_std_20)
+target_compile_definitions(nodus_text_adventure_lay PRIVATE NOMINMAX)
+
 # A frontend-emitted GraphIR script executed through the registered
 # abstract_tensor tool vocabulary, checked against source-ecosystem values.
 add_executable(tensor_graph_execute
