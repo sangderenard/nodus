@@ -22,6 +22,7 @@ struct TextAdventureOrder {
 
 inline constexpr std::size_t text_adventure_state_bytes = 16384;
 inline constexpr std::size_t text_adventure_room_capacity = 64;
+inline constexpr std::uint64_t text_adventure_progress = std::uint64_t{1} << 63;
 
 struct TextAdventureRoom {
     std::array<char, text_adventure_label_bytes> label{};

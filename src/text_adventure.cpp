@@ -226,29 +226,57 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
     std::uint32_t selection{};
     std::string paragraph;
     const auto verb = normalized(input);
+    const auto* visited = static_cast<const std::uint8_t*>(self.data("visited_rooms"));
+    const auto current = *static_cast<const std::uint32_t*>(self.data("current_room"));
+    const bool carrying_map = *static_cast<const std::uint32_t*>(self.data("map_carried")) != 0;
+    const auto unseen = [](std::string_view name) {
+        return "I haven't seen " + std::string(name) + ".";
+    };
     if (room_count && (verb == "go" || verb.starts_with("go "))) {
-        const auto target = trim(std::string_view(verb).substr(verb.starts_with("go to ") ? 6 : 2));
-        std::vector<std::uint32_t> partial;
-        for (std::uint32_t room = 0; room < room_count; ++room) {
-            const auto place = read_room(self, room);
-            const auto name = normalized(place.label.data());
-            if (name == target) {
-                destination = static_cast<std::int32_t>(room);
-                break;
+        auto target = trim(input.substr(2));
+        if (normalized(target) == "to" || normalized(target).starts_with("to ")) target = trim(target.substr(2));
+        const auto name = normalized(target);
+        const auto room = read_room(self, current);
+        std::uint32_t exit{};
+        const auto parsed = std::from_chars(name.data(), name.data() + name.size(), exit);
+        if (name.empty()) {
+            paragraph = "Name a place or use go followed by an exit number.";
+        } else if (parsed.ec == std::errc{} && parsed.ptr == name.data() + name.size()) {
+            if (!exit || exit > room.adjacent_count) paragraph = "There is no exit with that number here.";
+            else destination = static_cast<std::int32_t>(room.adjacent[exit - 1]);
+        } else {
+            std::vector<std::uint32_t> partial;
+            bool exact = false;
+            for (std::uint32_t candidate = 0; candidate < room_count; ++candidate) {
+                const auto place = read_room(self, candidate);
+                const auto place_name = normalized(place.label.data());
+                const bool known = carrying_map || candidate == current || visited[candidate];
+                if (place_name == name) {
+                    exact = true;
+                    if (known) destination = static_cast<std::int32_t>(candidate);
+                    break;
+                }
+                if (known && place_name.find(name) != std::string::npos) partial.push_back(candidate);
             }
-            if (!target.empty() && name.find(target) != std::string::npos) partial.push_back(room);
+            if (!exact && partial.size() == 1) destination = static_cast<std::int32_t>(partial.front());
+            if (!exact && partial.size() > 1) {
+                paragraph = "Several House places match:";
+                for (const auto candidate : partial) {
+                    paragraph += " ";
+                    paragraph += read_room(self, candidate).label.data();
+                    paragraph += ".";
+                }
+            } else if (destination < 0) {
+                paragraph = unseen(target);
+            }
         }
-        if (destination < 0 && partial.size() == 1) destination = static_cast<std::int32_t>(partial.front());
-        if (destination < 0) {
-            paragraph = partial.empty() ? "No House place matches that name." : "Several House places match:";
-            for (const auto room : partial) {
-                paragraph += " ";
-                paragraph += read_room(self, room).label.data();
-                paragraph += ".";
-            }
-        } else if (static_cast<std::uint32_t>(destination) == *static_cast<const std::uint32_t*>(self.data("current_room"))) {
+        if (destination >= 0 && static_cast<std::uint32_t>(destination) == current) {
             destination = -1;
             paragraph = "You are already there.";
+        } else if (destination >= 0) {
+            paragraph = "Walking to ";
+            paragraph += read_room(self, static_cast<std::uint32_t>(destination)).label.data();
+            paragraph += ".";
         }
     } else if (verb == "where") {
         paragraph = "You are in ";
@@ -282,6 +310,7 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
                 paragraph += "\n\n" + detail;
         }
         if (!append_notices(self, text_adventure_scene_facts, scene, paragraph, error)) return false;
+        if (room_count && count && !carrying_map) menu += "\\nUse go followed by an exit number to explore.";
         paragraph += menu;
         if (*static_cast<const std::uint32_t*>(self.data("narrator_enabled")) &&
             !capture_scene(self, text_adventure_scene_facts, count, error)) return false;
@@ -306,13 +335,32 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
             }
         }
         if (selection > count) selection = 0;
+        const bool by_number = parsed.ec == std::errc{} && parsed.ptr == choice.data() + choice.size();
+        if (room_count && !by_number) {
+            const auto room = read_room(self, current);
+            if (selection && !visited[room.adjacent[selection - 1]]) selection = 0;
+            if (!selection) {
+                const auto name = normalized(choice);
+                for (std::uint32_t candidate = 0; candidate < room_count; ++candidate) {
+                    const auto place = read_room(self, candidate);
+                    if (normalized(place.label.data()) != name) continue;
+                    if (visited[candidate] || candidate == current) {
+                        paragraph = "You have visited ";
+                        paragraph += place.label.data();
+                        paragraph += ".";
+                    }
+                    break;
+                }
+                if (paragraph.empty()) paragraph = unseen(choice);
+            }
+        }
         if (selection) {
             paragraph = describe(selection - 1, label(selection - 1));
             if (paragraph.empty()) paragraph = label(selection - 1);
             if (!append_notices(self, selection - 1, label(selection - 1), paragraph, error)) return false;
             if (*static_cast<const std::uint32_t*>(self.data("narrator_enabled")) &&
                 !capture_scene(self, selection - 1, count, error)) return false;
-        } else {
+        } else if (paragraph.empty()) {
             paragraph = room_count ? "Choose a place to inspect, or type go to followed by a House place."
                                    : "Choose an option by number or name, or type look.";
         }
@@ -336,6 +384,10 @@ const ClassBinding& text_adventure_binding() {
             {"rooms", "uint8", -1, text_adventure_room_capacity * sizeof(TextAdventureRoom)},
             {"room_count", "uint32"},
             {"current_room", "uint32"},
+            {"visited_rooms", "uint8", -1, text_adventure_room_capacity},
+            {"map_actor", "uint32"},
+            {"map_item", "uint32"},
+            {"map_carried", "uint32"},
             {"destination", "int32"},
             {"title", "uint8", -1, text_adventure_label_bytes},
             {"choice_relation", "uint8", -1, text_adventure_label_bytes},

@@ -89,10 +89,31 @@ int main() {
     std::memcpy(table->field("rooms"), rooms.data(), sizeof(rooms));
     *static_cast<std::uint32_t*>(table->field("room_count")) = 3;
     const auto* destination = static_cast<const std::int32_t*>(table->field("destination"));
-    if (!ask("go to EAST courtyard", 0, "") || *destination != 2 ||
-        !ask("where", 0, "You are in Rear Path.") ||
-        !ask("go to courtyard", 0, "Several House places match: West Courtyard. East Courtyard.")) {
-        std::cerr << "Map-wide place resolution or observed location failed: " << paragraph << '\\n';
+    if (!ask("go to EAST courtyard", 0, "I haven't seen EAST courtyard.") || *destination != -1 ||
+        !ask("west courtyard", 0, "I haven't seen west courtyard.") ||
+        !ask("go to nowhere", 0, "I haven't seen nowhere.") ||
+        !ask("go 1", 0, "Walking to West Courtyard.") || *destination != 1 ||
+        !ask("where", 0, "You are in Rear Path.")) {
+        std::cerr << "Visited-place travel knowledge failed: " << paragraph << '\\n';
+        return 1;
+    }
+    auto* visited = static_cast<std::uint8_t*>(table->field("visited_rooms"));
+    visited[1] = 1;
+    if (!ask("go to West Courtyard", 0, "Walking to West Courtyard.") || *destination != 1) {
+        std::cerr << "Previously visited room was not available by name: " << paragraph << '\\n';
+        return 1;
+    }
+    auto& map_carried = *static_cast<std::uint32_t*>(table->field("map_carried"));
+    map_carried = 1;
+    if (!ask("go to East Courtyard", 0, "Walking to East Courtyard.") || *destination != 2 ||
+        !ask("go to courtyard", 0, "Several House places match: West Courtyard. East Courtyard.") ||
+        !ask("go to nowhere", 0, "I haven't seen nowhere.")) {
+        std::cerr << "Carried map knowledge failed: " << paragraph << '\\n';
+        return 1;
+    }
+    map_carried = 0;
+    if (!ask("go to East Courtyard", 0, "I haven't seen East Courtyard.") || *destination != -1) {
+        std::cerr << "An unvisited destination remained unlocked after removing the map: " << paragraph << '\\n';
         return 1;
     }
     std::cout << "Text adventure dispatched through the object bound to the table's shared fields\n";

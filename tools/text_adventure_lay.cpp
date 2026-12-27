@@ -1,5 +1,6 @@
 #include "../module_library/source/tools/house/walk_collide.h"
 #include "../module_library/source/tools/house/pather.h"
+#include "../module_library/source/tools/house/inventory.h"
 #include "nodus_headless_abi.h"
 #include "canvas_row_tool.h"
 #include "port_empty.h"
@@ -156,14 +157,15 @@ struct Board {
     int row{-1};
 };
 
-bool isolate(NodusHeadlessGraph* canvas, NodusHeadlessGraph* target, const Board& walker, const Board& pather) {
+bool isolate(NodusHeadlessGraph* canvas, NodusHeadlessGraph* target, const Board& walker, const Board& pather, const Board& inventory) {
     bool on_path = canvas == target;
     for (int table = 0; table < nodus_headless_get_module_count(canvas); ++table) {
         bool keep = (canvas == walker.canvas && table == walker.table) ||
-                    (canvas == pather.canvas && table == pather.table);
+                    (canvas == pather.canvas && table == pather.table) ||
+                    (canvas == inventory.canvas && table == inventory.table);
         for (int row = 0; row < nodus_headless_get_module_row_count(canvas, table); ++row)
             if (auto* child = nodus_headless_row_canvas(canvas, table, row))
-                keep |= isolate(child, target, walker, pather);
+                keep |= isolate(child, target, walker, pather, inventory);
         if (!nodus_headless_set_module_paused(canvas, table, !keep))
             throw std::runtime_error("Cannot isolate the text terminal canvas");
         on_path |= keep;
@@ -428,7 +430,7 @@ CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc < 7 || argc > 12 || argc == 11) {
+    if (argc < 7 || argc > 15 || argc == 11 || argc == 13 || argc == 14) {
         std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity [walk board identity [narrator eth0 localhost port]]\n");
         return 2;
     }
@@ -457,19 +459,37 @@ int main(int argc, char** argv) try {
     const auto count = crossings ? walking.neighbors[walking.at].size() : regions.size();
     if (count > text_adventure_choices)
         throw std::runtime_error("The map choices do not fit the text adventure object");
-    Board walk_board, pather_board;
+    Board walk_board, pather_board, inventory_board;
     std::string walk_id, pather_id;
+    std::uint32_t map_actor = 0, map_item = 0;
+    if (argc == 15) {
+        inventory_board = find_board(graph.get(), argv[12], "inventory");
+        const auto positive = [](std::string_view value) {
+            std::uint32_t index{};
+            const auto parsed = std::from_chars(value.data(), value.data() + value.size(), index);
+            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || !index)
+                throw std::runtime_error("Use the inventory's one-based actor and authored map item numbers");
+            return index;
+        };
+        map_actor = positive(argv[13]);
+        map_item = positive(argv[14]);
+        std::uint64_t actors{}, items{};
+        if (!nodus_headless_module_object_field(inventory_board.canvas, inventory_board.table, "selected", &actors, nullptr) ||
+            !nodus_headless_module_object_field(inventory_board.canvas, inventory_board.table, "held_by", &items, nullptr) ||
+            map_actor > actors || map_item > items)
+            throw std::runtime_error("The named map profile or actor is outside the inventory");
+    }
     if (place_geometry) {
         walk_id = argv[8];
         pather_id = walk_id.substr(0, walk_id.rfind('.')) + ".pather";
         walk_board = find_board(graph.get(), walk_id, "walk_collide");
         pather_board = find_board(graph.get(), pather_id, "pather");
-        if (argc == 12) {
+        if (argc >= 12) {
             update_board(walk_board, argv[10]);
             update_board(pather_board, argv[11]);
         }
     }
-    if (crossings && !isolate(graph.get(), canvas, walk_board, pather_board))
+    if (crossings && !isolate(graph.get(), canvas, walk_board, pather_board, inventory_board))
         throw std::runtime_error("Cannot locate terminal canvas in the isolated copy");
 
     auto* machine = add_machine(canvas);
@@ -557,6 +577,10 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("Cannot configure the isolated local Walk / Collide seat");
         clear_navigation_contacts(graph.get(), walk_board,
             studio::WalkCollideTool::configured_port_count(local_walker) - 3, 3);
+        // With the local-only walk seat, the native "local move" output
+        // follows eight pins before FPS navigation.
+        clear_navigation_contacts(graph.get(), walk_board,
+            studio::WalkCollideTool::configured_port_count(local_walker) - 11, 1);
         clear_navigation_contacts(graph.get(), pather_board, 20, 3);
         const auto card = isolated_pather(pather_board);
         if (card.rooms.size() > text_adventure_room_capacity || card.rooms.size() > walking.ids.size())
@@ -584,6 +608,7 @@ int main(int argc, char** argv) try {
         }
         *static_cast<std::uint32_t*>(field("room_count")) = static_cast<std::uint32_t>(card.rooms.size());
         *static_cast<std::uint32_t*>(field("current_room")) = static_cast<std::uint32_t>(walking.at);
+        static_cast<std::uint8_t*>(field("visited_rooms"))[walking.at] = 1;
     }
     const int adventure_row = bind(machine, adventure, argv[5]);
     int peer_row{};
@@ -615,6 +640,17 @@ int main(int argc, char** argv) try {
         cable(graph.get(), text + "FPS destination", path + "FPS destination", contract(sizeof(studio::navigation::FpsDestination)));
         cable(graph.get(), path + "FPS route", walk + "FPS route", "bytes 8 slots 1 type abstract-tensor empty skip");
         cable(graph.get(), walk + "FPS result", text + "FPS result", contract(sizeof(studio::navigation::JourneyResult)));
+        cable(graph.get(), walk + "local move", text + "local move",
+              "bytes " + std::to_string(sizeof(studio::machines::MapOrder)) + " slots 8 empty skip");
+        if (map_item) {
+            *static_cast<std::uint32_t*>(field("map_actor")) = map_actor;
+            *static_cast<std::uint32_t*>(field("map_item")) = map_item;
+            clear_navigation_contacts(graph.get(), inventory_board, 19, 1);
+            allow_idle_ticks(inventory_board);
+            const auto inventory = "@" + std::string(argv[12]) + "." + std::to_string(inventory_board.row) + ":";
+            cable(graph.get(), inventory + "belongings", text + "belongings",
+                  "bytes 8 slots 2 type abstract-tensor empty skip");
+        }
         allow_idle_ticks(walk_board);
         allow_idle_ticks(pather_board);
         if (!nodus_headless_set_module_empty_input(machine, adventure, 1) ||

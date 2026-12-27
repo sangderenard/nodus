@@ -31,14 +31,17 @@ def run(port):
             ticket += 1
             order = struct.pack("<Q256s", ticket, command)
             sock.sendall(struct.pack("<Q", len(order)) + order)
-            size, = struct.unpack("<Q", receive(sock, 8))
-            if size not in (2056, 16392):
-                raise OSError(f"Unexpected reply size {size}")
-            reply_ticket, paragraph = struct.unpack(f"<Q{size - 8}s", receive(sock, size))
-            if reply_ticket != ticket:
-                raise OSError(f"Unexpected reply ticket {reply_ticket}")
-            print(paragraph.split(b"\0", 1)[0].decode("utf-8"), flush=True)
-
+            progress_flag = 1 << 63
+            while True:
+                size, = struct.unpack("<Q", receive(sock, 8))
+                if size not in (2056, 16392):
+                    raise OSError(f"Unexpected reply size {size}")
+                reply_ticket, paragraph = struct.unpack(f"<Q{size - 8}s", receive(sock, size))
+                if (reply_ticket & ~progress_flag) != ticket:
+                    raise OSError(f"Unexpected reply ticket {reply_ticket}")
+                print(paragraph.split(b"\0", 1)[0].decode("utf-8"), flush=True)
+                if not (reply_ticket & progress_flag):
+                    break
         ask("look")
         while True:
             try:
