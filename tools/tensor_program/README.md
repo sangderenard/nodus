@@ -32,6 +32,15 @@ GraphSolver. The launcher still retains `-Stop` for the historical canvas.
 Historical run on 2026-12-25, 512 samples a tick: 1,099 recorded steps, of them 242 on signals, became 20 tables (35 with the three sources, their states and the ends). Laid as
 rows they stay within 2.4e-07 of the solver. About 0.86 ms a tick: twelve times faster than the signal at 48 kHz.
 
+## Reset a baked matrix kernel
+
+Lay `matrix_layout_reset` and connect a lossless 8-byte cable to its `layout revision` input. Send a
+`uint64_t` revision at startup and whenever the network layout used to bake the matrix changes.
+The row sends that revision on its `reset` output once per change, including the first revision.
+Connect `reset` to the row or worker that prepares the replacement kernel for that revision.
+Use the reset revision to associate the replacement with its matrix data. If the reset cable is
+full, the row retries on a later tick and leaves subsequent revisions on the input cable.
+
 ## What the cables carry
 
 `include/edge_samples.h`. A graph page shows it behind "Real data...", with a warning: signals as their waveform along the cable, other
