@@ -2461,6 +2461,9 @@ target_compile_features(test_spectral_t3_vulkan PRIVATE cxx_std_20)
 add_executable(test_spectral_t5_vulkan tests/spectral_t5_vulkan_test.cpp)
 target_link_libraries(test_spectral_t5_vulkan PRIVATE canvas_tables_static)
 target_compile_features(test_spectral_t5_vulkan PRIVATE cxx_std_20)
+add_executable(scope_tensor_shader_test tests/scope_tensor_shader_test.cpp)
+target_link_libraries(scope_tensor_shader_test PRIVATE canvas_tables_static)
+target_compile_features(scope_tensor_shader_test PRIVATE cxx_std_20)
 # Inventory/selection failures are tested with fake Vulkan entry points. These
 # tests never submit or compile shaders and do not depend on a physical GPU.
 if(Vulkan_FOUND)
