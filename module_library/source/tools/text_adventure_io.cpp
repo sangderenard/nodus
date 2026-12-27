@@ -82,7 +82,7 @@ public:
                     std::memcpy(request.scene.data(), scene, request.scene.size());
                     if (ports.publish(ports.host, 2, &request, sizeof(request))) {
                         waiting_ = reply;
-                        deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(35);
+                        deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(180);
                         return;
                     }
                 }
