@@ -1459,6 +1459,7 @@ add_executable(nodus_still_save ${CMAKE_CURRENT_SOURCE_DIR}/tools/still_save/sti
 target_compile_features(nodus_still_save PRIVATE cxx_std_20)
 add_executable(nodus_house_build ${NODUS_HOUSE_BUILD_SOURCES} ${CMAKE_CURRENT_SOURCE_DIR}/src/headless/machine_table.cpp
   module_library/source/tools/house/walk_world.cpp)
+add_dependencies(nodus_house_build nodus_row_build)
 target_include_directories(nodus_house_build PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
 target_link_libraries(nodus_house_build PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})

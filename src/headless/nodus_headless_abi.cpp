@@ -504,6 +504,8 @@ extern "C" NodusHeadlessGraph* nodus_headless_create(void) {
         // rows under their category, and a load makes the blank row of it, which the row's saved state configures.
         nodus::gpu::register_law_categories(tool_registry_global());
         nodus::gpu::register_cpu_law_category(tool_registry_global());
+        // Saved canvases can name these rows even when no link has been opened yet.
+        nodus::link::register_shared_rows(tool_registry_global());
     });
     // Graphs coexist: each canvas runs on its own scheduler with its own tables, tick state and sim frame count
     // (ThreadManager::TickRequest::canvas, GP_TableContext::owner_canvas), so a graph made while another canvas exists

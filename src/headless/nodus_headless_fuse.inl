@@ -1434,18 +1434,24 @@ extern "C" int32_t nodus_headless_fuse_itself(NodusHeadlessGraph* g, const char*
     std::string why, holds;
     std::istringstream names(hold ? hold : "");
     for (std::string name; std::getline(names, name);) if (!name.empty()) holds += "hold " + name + "\n";
-    // One that is there stays as it was saved, switched off if it was; what stands still is this start's to say.
+    const std::string settings = std::string("nodus fuse keeper 1\nrepo ") + repo + "\nbuilder " + builder + "\n";
+    // Keep the saved policy and pause state. The current host supplies the checkout, builder and held tables.
     if (const int32_t table = module_by_label(g, kKeeperTable); table >= 0) {
         std::istringstream was(keeper_says(g, table));
-        std::string settings, held;
-        for (std::string l; std::getline(was, l);) if (l.rfind("hold ", 0) == 0) held += l + "\n"; else if (l.rfind("now ", 0) != 0) settings += l + "\n";
-        if (held == holds) return table;
+        std::string policy, held, saved_repo, saved_builder;
+        for (std::string line; std::getline(was, line);) {
+            if (line.rfind("repo ", 0) == 0) saved_repo = line.substr(5);
+            else if (line.rfind("builder ", 0) == 0) saved_builder = line.substr(8);
+            else if (line.rfind("hold ", 0) == 0) held += line + "\n";
+            else if (line != "nodus fuse keeper 1" && line.rfind("now ", 0) != 0) policy += line + "\n";
+        }
+        if (saved_repo == repo && saved_builder == builder && held == holds) return table;
         int32_t paused = 0;
         nodus_headless_get_module_paused(g, table, &paused);
-        if (lay_keeper(g, settings + holds, why) < 0) return say(error, error_capacity, why, -1);
+        if (lay_keeper(g, settings + policy + holds, why) < 0) return say(error, error_capacity, why, -1);
         if (paused) nodus_headless_set_module_paused(g, table, 1);
         return table;
     }
-    const int32_t table = lay_keeper(g, std::string("nodus fuse keeper 1\nrepo ") + repo + "\nbuilder " + builder + "\n" + holds, why);
+    const int32_t table = lay_keeper(g, settings + holds, why);
     return table >= 0 ? table : say(error, error_capacity, why, -1);
 }
