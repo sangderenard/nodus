@@ -151,7 +151,7 @@ struct PhongWorkState {
 };
 
 enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_bounce, phong_redraw, phong_ev, phong_softness,
-                                  phong_lane, phong_shader, phong_layers, phong_marks };
+                                  phong_lane, phong_shader, phong_layers, phong_marks, phong_manual_quality };
 // The SHADER switch: which scene shader draws a feed, and so which buffers its frame needs. Studio is Marble Studio
 // Phong; Base and Cartoon are the live shaders (spectral-analyzer live_*.glsl), drawn only when the package carries
 // them (engine_toy house_compute PHONG_SHADERS is the same list).

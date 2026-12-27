@@ -450,7 +450,7 @@ const std::string phong_class = cls("PhongStack",
     "field profile float64 6\nfield digit_mask int64 30\n"
     "field ev float64 1\nfield coverage int64 1\nfield softness float64 1\nfield aa int64 1\n"
     "field bounce float64 1\nfield redraw int64 1\nfield lane int64 1\nfield lanes float64 32\nfield knobs float64 10\n"
-    "field shader int64 1\nfield layers int64 1\nfield marks int64 1\n"
+    "field shader int64 1\nfield layers int64 1\nfield marks int64 1\nfield manual_quality int64 1\n"
     "field auto_rule float64 5\nfield auto_frames float64 256\nfield auto_state float64 20\nfield auto_fast int64 4\n");
 
 // The law's field for a Light thermal input name.
