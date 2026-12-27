@@ -91,6 +91,15 @@ void HouseBuild::read_places() {
     }
     for (const auto& [owner,home] : owners)
         if (placement_rooms.contains(home) && placement_rooms.at(home)==home) placement_rooms.emplace(owner,home);
+    for (auto& line : lines_of("map_machine_capsule")) {
+        std::string owner;
+        if (!(line >> std::quoted(owner)) || owner.empty() || room_of(owner).empty() ||
+            std::ranges::any_of(machine_capsules, [&](const auto& known) {
+                return known == owner || known.starts_with(owner + "/") || owner.starts_with(known + "/");
+            }))
+            throw std::runtime_error("Invalid or overlapping machine capsule " + owner);
+        machine_capsules.push_back(std::move(owner));
+    }
 }
 
 void HouseBuild::bind_place(NodusHeadlessGraph* canvas, int module, const std::string& place) {
@@ -111,6 +120,14 @@ std::string HouseBuild::room_of(const std::string& name) const {
 }
 
 NodusHeadlessGraph* HouseBuild::place_parent(const std::string& placement) const {
+    for (const auto& owner : machine_capsules) {
+        if (!placement.starts_with(owner + "/")) continue;
+        NodusHeadlessGraph* parent = nullptr;
+        const int table = nodus_headless_find_place(top, ("@" + owner).c_str(), &parent);
+        if (parent && table >= 0)
+            if (auto* child = nodus_headless_row_canvas(parent, table, 0)) return child;
+        throw std::runtime_error("Missing machine capsule " + owner + " for " + placement);
+    }
     const auto room=room_of(placement);
     if (room.empty()) return house; // house-wide infrastructure has no map placement
     NodusHeadlessGraph* map=nullptr;
@@ -362,7 +379,7 @@ std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
 std::string rocker_board(const HouseBuild& h, const std::string& owner) {
     // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity, and the
     // Resident, whose supply feeds its receiver's table.
-    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_freight_board", "map_hal_panel", "map_resident_rack"})
+    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_assembler_job", "map_freight_board", "map_hal_panel", "map_resident_rack"})
         for (auto& line : h.lines_of(key)) {
             std::string board;
             if (!(line >> std::quoted(board))) continue;
@@ -405,7 +422,10 @@ std::vector<RockerCircuit> rocker_circuits(const HouseBuild& h) {
     if (h.has("map_av_dish")) boards("map_antenna_driver", itself);   // without a dish the mast is the player's own radio
     boards("map_photo_desk", [](const auto& b) { return std::vector{b, b + " album"}; });
     boards("map_photo_rack", itself);
-    // Not the recorder (map_video_lab_vcr): its tap is in the player's own picture and waits for its capture board.
+    boards("map_video_lab_vcr", [](const auto& b) {
+        return std::vector{b + " mains", b + "/DVI", b + "/Capture", b + "/Refinement",
+                           b + "/Remote decision", b + "/Places", b + "/Decision clock"};
+    });
     for (auto& line : h.lines_of("map_fabricator")) {
         std::string owner;
         if (line >> std::quoted(owner) && rocker_board(h, owner).empty())
@@ -873,6 +893,31 @@ int main(int argc, char** argv) {
             carry_outdoors(h, c, restore);
             carry_walk(h, c, restore);
             carry_paddles(h, c, restore);
+            if (restore) {
+                std::istringstream routes(c.text("split routes"));
+                for (std::string place; routes >> std::quoted(place);) {
+                    HouseBuild::Split route;
+                    std::size_t count{};
+                    if (!(routes >> std::quoted(route.row) >> std::quoted(route.table) >> route.used >> count))
+                        throw std::runtime_error("Invalid saved splitter route for " + place);
+                    for (std::size_t n = 0; n < count; ++n) {
+                        std::string port;
+                        if (!(routes >> std::quoted(port)))
+                            throw std::runtime_error("Missing saved splitter port for " + place);
+                        route.names.insert(std::move(port));
+                    }
+                    h.splits.emplace(std::move(place), std::move(route));
+                }
+            } else {
+                std::ostringstream routes;
+                for (const auto& [place, route] : h.splits) {
+                    routes << std::quoted(place) << ' ' << std::quoted(route.row) << ' '
+                           << std::quoted(route.table) << ' ' << route.used << ' ' << route.names.size();
+                    for (const auto& port : route.names) routes << ' ' << std::quoted(port);
+                    routes << '\n';
+                }
+                c.put("split routes", routes.str());
+            }
         };
         // The saved house carries the key of everything it was laid from (<house>.key): the same key, nothing to lay.
         const fs::path house_key = fs::path(std::string(argv[4]) + ".key");

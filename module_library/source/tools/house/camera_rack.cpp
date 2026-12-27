@@ -6,7 +6,9 @@
 #include "pose_change.h"
 #include "nodus_shell_contract.h"
 #include "phong_view_packet.h"
+#include "photo_order.h"
 #include "studio_view_geometry.h"
+#include "vcr_capture.h"
 
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -18,6 +20,8 @@
 #include <deque>
 #include <limits>
 #include <numbers>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -273,6 +277,7 @@ const char* board_pin_name(int kind, int32_t pin) {
         case 26: return "phong_bake";
         case 27: return "player lens";
         case 28: return "navigation poses";
+        case 29: return "player photo pose";
         default: return nullptr;
         }
     case 3: switch (pin) {
@@ -474,7 +479,7 @@ class Camera final : public Board {
 public:
     // Settings: its CameraRackSetup (instance count, group members and defaults, optics shape and profiles, head
     // placements, the sampled-visibility and Phong flags).
-    Camera() : Board(2,29) { apply(); }
+    Camera() : Board(2,30) { apply(); }
 private:
     house::Writer& save(house::Writer& w) const override {
         return s_.write(w);
@@ -580,6 +585,7 @@ private:
         return pin == 1 || pin == 2 || pin == 4 || pin == 7 || pin == 8 || pin == 10 || pin == 11 || pin == 13 || pin == 24 || pin == 25 || pin==27;
     }
     int32_t pin_bytes(int32_t pin) const override {
+        if (pin == 29) return sizeof(PlayerPhotoPose);
         return pin == 10 ? int32_t(sizeof(NodusShellDisplayInfo)) : pin == 18 ? int32_t(sizeof(FrameOrder)) : pin==27?int32_t(sizeof(signals::LensAdjustment)):8;
     }
     // Pin 19 stays the fault pin; 20, 21 and 22 are the filtered answers for the Phong raster row.
@@ -922,6 +928,13 @@ private:
             for (std::size_t i = 0; i < matrices.size(); ++i)
                 for (std::size_t k = 0; k < 16; ++k) matrices[i][k] = float(signal[6+16*i+k]);
             if (matrices!=base_poses_) { base_poses_=std::move(matrices); poses_changed=true; }
+        }
+        if (walker_ && lens_fov_ > 0. && (!p.connected || p.connected(p.host, 29))) {
+            const auto [eye, heading] = *walker_;
+            const double aspect = display_[0] > 0. && display_[1] > 0. ? display_[0] / display_[1] : 1.5;
+            const PlayerPhotoPose pose{eye, heading, lens_fov_, aspect};
+            if (pose != photo_pose_ && p.can_publish(p.host, 29, 1) &&
+                p.publish(p.host, 29, &pose, sizeof(pose))) photo_pose_ = pose;
         }
         if (poses_changed) {
             walker_poses_=base_poses_;
@@ -1279,6 +1292,7 @@ private:
     std::uint64_t frame_sequence_{};
     FrameOrder pending_frame_{};
     std::optional<std::array<Vec,2>> walker_;
+    PlayerPhotoPose photo_pose_{};
     bool live_view_pending_{}, last_frame_bake_{};
     std::vector<RackMat> base_poses_, walker_poses_, last_rendered_poses_,navigation_sent_;
     bool navigation_pending_{},navigation_source_seen_{};
@@ -1996,23 +2010,35 @@ private:
 
 class Head final : public ITool {
 public:
+    ~Head() override { clear_photo(); }
     const char* id_cstr() const noexcept override { return "camera_head"; }
-    // Settings: none (magic 'HRCH', version 1).
-    bool serialize(OutputArchive& out) const override {
-        house::Writer w{out};
-        return house::open_settings(w,house::magic("HRCH"),1);
-    }
+    bool serialize(OutputArchive& out) const override { return settings_.serialize(out); }
     bool deserialize(InputArchive& in) override {
-        house::Reader r{in};
-        return house::open_settings(r,house::magic("HRCH"),1);
+        if (!settings_.deserialize(in)) return false;
+        clear_photo();
+        return true;
     }
     const char* name_cstr() const noexcept override { return "Studio camera head"; }
     void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
+    void shutdown() override { clear_photo(); }
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 1; }
-    ToolRowPort row_port(int32_t) const override { return {ToolPortKind::Return,1.f,.5f,"pose",8}; }
+    int32_t row_port_count() const override { return 11; }
+    ToolRowPort row_port(int32_t pin) const override {
+        switch (pin) {
+        case 0: return {ToolPortKind::Return,1.f,.5f,"pose",8};
+        case 1: return {ToolPortKind::Argument,0.f,.2f,"photo order",8};
+        case 2: return {ToolPortKind::Return,1.f,.2f,"shutter",8};
+        case 3: return {ToolPortKind::Argument,0.f,.8f,"image",sizeof(PhotoTaken)};
+        case 4: return {ToolPortKind::Return,1.f,.8f,"photo taken",sizeof(PhotoTaken)};
+        case 5: return {ToolPortKind::Argument,0.f,.4f,"lamp levels",8};
+        case 6: return {ToolPortKind::Return,1.f,.4f,"spectral shutter",8};
+        case 8: return {ToolPortKind::Argument,0.f,.6f,"filament state",8};
+        case 9: return {ToolPortKind::Return,1.f,.65f,"exposure started",8};
+        case 10: return {ToolPortKind::Argument,0.f,.72f,"archive reference",sizeof(RecordedGeometryReference)};
+        default: return {ToolPortKind::Argument,0.f,.9f,"spectral image",8};
+        }
+    }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
         if (!context.row_ports || !context.object) return;
@@ -2022,10 +2048,221 @@ public:
         const auto* pose = static_cast<double*>(object.field(object.host,"pose",&count,&storage));
         if (!pose || count != 7) { context.succeeded = false; return; }
         std::vector<double> now(pose,pose+count);
-        if (now != sent_ && publish(*context.row_ports,0,now)) sent_ = std::move(now);
+        const auto& ports = *context.row_ports;
+        if (now != sent_ && publish(ports,0,now)) sent_ = std::move(now);
+
+        std::size_t used{};
+        const bool spectral = ports.connected && ports.connected(ports.host, 6);
+        const bool timed = spectral && ports.connected(ports.host, 9);
+        if (spectral) read_text(ports, 5, lamp_levels_);
+        if (timed) read_text(ports, 8, filament_state_);
+        const bool archived = timed && settings_.archive_exposure;
+        if (archived) {
+            for (RecordedGeometryReference received{};
+                 ports.consume(ports.host, 10, &received, sizeof(received), &used);) {
+                if (used == sizeof(received) && received.source_stream && received.sequence >= received.source_stream)
+                    geometry_ = received;
+            }
+        }
+        if (!image_) {
+            if (spectral) receive_spectral(ports);
+            else {
+                PhotoTaken received{};
+                if (ports.consume(ports.host, 3, &received, sizeof(received), &used) && used == sizeof(received)) {
+                    if (ticket_ && received.ticket == *ticket_) image_ = received;
+                    else if (received.image) nodus_tensor_destroy(received.image);
+                }
+            }
+        }
+        if (image_ && ports.can_publish(ports.host, 4, 1) &&
+            ports.publish(ports.host, 4, &*image_, sizeof(PhotoTaken))) {
+            image_.reset();
+            ticket_.reset();
+        }
+        if (image_ || (ticket_ && !order_)) return;
+        Tensor incoming;
+        if (!order_ && ports.consume(ports.host, 1, &incoming.id, sizeof(incoming.id), &used) &&
+            used == sizeof(incoming.id) && incoming.id) {
+            std::array<double, 2> header{};
+            if (nodus_tensor_read(incoming.id, 0, header.data(), sizeof(header)) != std::int64_t(sizeof(header)) ||
+                header[0] != photo_order_mark || !std::isfinite(header[1]) ||
+                header[1] < 0 || header[1] > 9e15 || std::floor(header[1]) != header[1]) {
+                context.succeeded = false;
+                return;
+            }
+            ticket_ = static_cast<std::uint64_t>(header[1]);
+            if (std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+                std::fprintf(stderr, "[camera shutter] order %llu\n", static_cast<unsigned long long>(*ticket_));
+            NodusTensorDesc desc{};
+            if (nodus_tensor_describe(incoming.id, &desc) == NODUS_OK &&
+                desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1 &&
+                desc.shape[0] >= photo_head && desc.shape[0] <= photo_head + 2'000'000 + 170'000) {
+                std::vector<double> words(desc.shape[0]);
+                if (nodus_tensor_read(incoming.id, 0, words.data(), desc.total_bytes) == std::int64_t(desc.total_bytes) &&
+                    decode_photo_order(words)) {
+                    order_ = std::exchange(incoming.id, 0);
+                    if (timed && words[2] > 0 && words[3] > 0) {
+                        duration_ = shutter_duration();
+                        elapsed_ = 0.;
+                        slices_.clear();
+                        archive_slices_.clear();
+                        slice_tick_.reset();
+                        if (archived) {
+                            std::copy_n(words.begin() + 4, 3, shutter_pose_.eye.begin());
+                            std::copy_n(words.begin() + 7, 3, shutter_pose_.direction.begin());
+                        }
+                    }
+                }
+            }
+            if (!order_) image_ = PhotoTaken{*ticket_, 0};
+        }
+        if (!order_) return;
+        if (timed && elapsed_ < duration_) {
+            if (filament_state_.empty() || (archived && !geometry_.sequence) ||
+                !std::isfinite(context.dt) || context.dt <= 0.) return;
+            if (slice_tick_ != context.tick_id) {
+                if (slices_.empty() && ports.can_publish(ports.host, 9, 1))
+                    ports.publish(ports.host, 9, &*ticket_, sizeof(*ticket_));
+                if (slices_.empty() || slices_.back().second != filament_state_)
+                    slices_.emplace_back(elapsed_, filament_state_);
+                if (archived && (archive_slices_.empty() ||
+                    archive_slices_.back().geometry.sequence != geometry_.sequence ||
+                    archive_slices_.back().geometry.source_stream != geometry_.source_stream)) {
+                    shutter_pose_.frame_order = context.tick_id;
+                    archive_slices_.push_back({elapsed_, shutter_pose_, geometry_});
+                }
+                elapsed_ = std::min(duration_, elapsed_ + context.dt);
+                slice_tick_ = context.tick_id;
+            }
+            if (elapsed_ < duration_) return;
+        }
+        if (spectral) send_spectral(ports, static_cast<std::uint32_t>(pose[6]));
+        else if (ports.can_publish(ports.host, 2, 1) && ports.publish(ports.host, 2, &order_, sizeof(order_))) order_ = 0;
     }
 private:
+    static double shutter_duration() {
+        const char* raw = std::getenv("NODUS_HOUSE_SPECTRAL_SHUTTER_SECONDS");
+        if (!raw) return .25;
+        char* end{};
+        const double duration = std::strtod(raw, &end);
+        return end != raw && !*end && duration > 0. && duration <= 4. ? duration : .25;
+    }
+    static void read_text(const ToolRowPortAccess& ports, int pin, std::string& text) {
+        std::size_t used{};
+        for (Tensor levels; ports.consume(ports.host, pin, &levels.id, sizeof(levels.id), &used); levels.id = 0) {
+            NodusTensorDesc desc{};
+            if (used == sizeof(levels.id) && nodus_tensor_describe(levels.id, &desc) == NODUS_OK &&
+                desc.dtype == NODUS_DTYPE_U8 && desc.rank == 1 && desc.total_bytes <= 65536) {
+                if (desc.total_bytes > 0) {
+                    text.resize(desc.total_bytes);
+                    if (nodus_tensor_read(levels.id, 0, text.data(), desc.total_bytes) != std::int64_t(desc.total_bytes))
+                        text.clear();
+                }
+            }
+            if (levels.id) nodus_tensor_destroy(levels.id);
+        }
+    }
+    void send_spectral(const ToolRowPortAccess& ports, std::uint32_t head) {
+        if (lamp_levels_.empty() || !ports.can_publish(ports.host, 6, 1)) return;
+        NodusTensorDesc desc{};
+        if (nodus_tensor_describe(order_, &desc) != NODUS_OK) return;
+        const std::array<std::uint32_t, 2> header{static_cast<std::uint32_t>(desc.shape[0]), head};
+        std::string light = lamp_levels_;
+        if (std::getenv("NODUS_HOUSE_CAMERA_SHOE_FLASH"))
+            light += "shoe_sync 0\n";
+        if (!slices_.empty()) {
+            std::ostringstream timing;
+            timing << std::setprecision(17) << "fresnel_slices " << duration_ << '\n';
+            for (const auto& [start, state] : slices_) timing << "slice " << start << '\n' << state;
+            light += timing.str();
+        }
+        if (!archive_slices_.empty()) {
+            std::ostringstream archive;
+            archive << std::setprecision(17) << "archive_slices\n";
+            for (const auto& slice : archive_slices_) {
+                archive << slice.start << ' ' << slice.geometry.source_stream << ' ' << slice.geometry.sequence
+                        << ' ' << slice.camera.frame_order;
+                for (const auto v : slice.camera.eye) archive << ' ' << v;
+                for (const auto v : slice.camera.direction) archive << ' ' << v;
+                archive << '\n';
+            }
+            light += archive.str();
+        }
+        std::vector<std::uint8_t> bytes(sizeof(header) + desc.total_bytes + light.size());
+        std::memcpy(bytes.data(), header.data(), sizeof(header));
+        if (nodus_tensor_read(order_, 0, bytes.data() + sizeof(header), desc.total_bytes) != std::int64_t(desc.total_bytes)) return;
+        std::memcpy(bytes.data() + sizeof(header) + desc.total_bytes, light.data(), light.size());
+        const std::uint64_t size = bytes.size();
+        Tensor request{nodus_tensor_create(NODUS_DTYPE_U8, 1, &size)};
+        if (request.id && nodus_tensor_write(request.id, 0, bytes.data(), size) == std::int64_t(size) &&
+            ports.publish(ports.host, 6, &request.id, sizeof(request.id))) {
+            if (std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+                std::fprintf(stderr, "[camera shutter] dispatched %llu\n", static_cast<unsigned long long>(*ticket_));
+            request.id = 0;
+            nodus_tensor_destroy(std::exchange(order_, 0));
+            slices_.clear();
+            archive_slices_.clear();
+            duration_ = elapsed_ = 0.;
+        }
+    }
+    void receive_spectral(const ToolRowPortAccess& ports) {
+        Tensor reply;
+        std::size_t used{};
+        if (!ports.consume(ports.host, 7, &reply.id, sizeof(reply.id), &used) || !ticket_) return;
+        struct Header { std::uint64_t ticket; std::uint32_t width, height; } result{};
+        NodusTensorDesc desc{};
+        if (used != sizeof(reply.id) || nodus_tensor_describe(reply.id, &desc) != NODUS_OK ||
+            desc.dtype != NODUS_DTYPE_U8 || desc.rank != 1 ||
+            nodus_tensor_read(reply.id, 0, &result, sizeof(result)) != std::int64_t(sizeof(result))) {
+            image_ = PhotoTaken{*ticket_, 0};
+            return;
+        }
+        if (result.ticket != *ticket_) return;
+        if (std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+            std::fprintf(stderr, "[camera shutter] return %llu %ux%u\n",
+                         static_cast<unsigned long long>(result.ticket), result.width, result.height);
+        image_ = PhotoTaken{*ticket_, 0};
+        if (!result.width || !result.height || result.width > photo_largest || result.height > photo_largest) return;
+        const std::uint64_t size = std::uint64_t(result.width) * result.height * 3;
+        if (desc.total_bytes != sizeof(result) + size) return;
+        std::vector<std::uint8_t> pixels(size);
+        if (nodus_tensor_read(reply.id, sizeof(result), pixels.data(), size) != std::int64_t(size)) return;
+        const std::uint64_t shape[]{result.height, result.width, 3};
+        Tensor frame{nodus_tensor_create(NODUS_DTYPE_U8, 3, shape)};
+        if (frame.id && nodus_tensor_write(frame.id, 0, pixels.data(), size) == std::int64_t(size))
+            image_->image = std::exchange(frame.id, 0);
+    }
+    void clear_photo() {
+        if (order_) nodus_tensor_destroy(std::exchange(order_, 0));
+        if (image_ && image_->image) nodus_tensor_destroy(image_->image);
+        image_.reset();
+        ticket_.reset();
+        lamp_levels_.clear();
+        filament_state_.clear();
+        slices_.clear();
+        archive_slices_.clear();
+        geometry_ = {};
+        duration_ = elapsed_ = 0.;
+        slice_tick_.reset();
+    }
     std::vector<double> sent_;
+    std::uint64_t order_{};
+    std::optional<std::uint64_t> ticket_;
+    std::optional<PhotoTaken> image_;
+    std::string lamp_levels_;
+    std::string filament_state_;
+    std::vector<std::pair<double, std::string>> slices_;
+    struct ArchiveSlice {
+        double start{};
+        RecordedCameraPose camera{};
+        RecordedGeometryReference geometry{};
+    };
+    std::vector<ArchiveSlice> archive_slices_;
+    CameraHeadSettings settings_{};
+    RecordedGeometryReference geometry_{};
+    RecordedCameraPose shutter_pose_{};
+    double duration_{}, elapsed_{};
+    std::optional<std::uint64_t> slice_tick_;
 };
 } // namespace
 

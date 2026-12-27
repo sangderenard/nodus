@@ -35,6 +35,14 @@ int main() {
         std::printf("%-17s %s %s, %.0f mm at %.2f m\n", k.name, set.why.c_str(), set.on_table ? "on the table" : "on the floor", set.focal_mm, set.distance);
         CHECK(set.why.empty() && set.on_table == k.table);
         if (!set.why.empty()) continue;
+        if (k.table) {
+            const auto floor = plan(room, lens, face, .06, false);
+            CHECK(floor.why.empty() && !floor.on_table);
+            CHECK(near(floor.table.at[0], room.aside_x) && near(floor.table.at[2], room.aside_z));
+            const auto fill = forward_fill_place(room.floor, set.camera);
+            CHECK(near(fill.at[0], set.camera.at[0]) && near(fill.at[2], set.camera.at[2] - .64));
+            CHECK(fill.at[1] < set.camera.at[1] && fill.at[1] > room.floor);
+        }
         const auto m = pose_between(face.middle, set.machine);
         CHECK(near(moved(m, face.low)[1], room.floor + (k.table ? room.table_height : 0.)));          // it stands, not floats
         // Every corner of the face is in the frame, and level with it: the camera is square to the face.

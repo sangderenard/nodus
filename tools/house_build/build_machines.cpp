@@ -82,6 +82,7 @@ void build_machines(HouseBuild& h) {
         nodus_headless_set_module_empty_input(canvas, static_cast<int>(i), 1);
         h.bind_place(canvas,static_cast<int>(i),places[i]);
     }
+    for (const auto& owner : h.machine_capsules) h.machine(h.place_parent(owner), owner);
 
     // The MapState table: the compiler's class, after the power board's fields.
     const auto table = h.table(canvas, circuit + "/" + chip);   // the chip's table on its machine: "<machine>/<chip>"

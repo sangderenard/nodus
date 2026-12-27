@@ -10,6 +10,7 @@
 // (the old boot's way); a machine another subsystem laid is found by its identity and used, never made twice.
 #include "house_build.h"
 #include "port_empty.h"
+#include "ring_clock.h"
 
 #include "house/blueprint_display.h"
 #include "house/blueprint_rows.h"
@@ -30,6 +31,7 @@
 #include "house/heavens_atmosphere.h"
 #include "house/heavens_ephemeris.h"
 #include "house/phong_board.h"
+#include "house/photo_order.h"
 #include "house/vcr_capture.h"
 #include "house/playback_signals.h"
 #include "house/data_dish.h"
@@ -602,6 +604,91 @@ void lay_programmer(HouseBuild& h) {
 // ---------------------------------------------------------------------------------------------------------------------
 // The Fabricator Server's panel order card: a Python chip on a class table, its manifest loaded at start, and a mail slot
 // for the shell's posts and the reply mailboxes.
+void lay_assembler_job(HouseBuild& h, NodusHeadlessGraph* server, int server_table, int server_mail,
+                       std::istringstream& declaration) {
+    const auto board = word(declaration, "assembler board");
+    const auto schema = word(declaration, "assembler class");
+    const auto phy = word(declaration, "assembler PHY");
+    const auto unpack = word(declaration, "assembler register inputs");
+    const auto firmware = word(declaration, "assembler firmware");
+    const auto pack = word(declaration, "assembler register outputs");
+    const auto owner = owner_of(board);
+    const auto station = machine_of(h, h.house, owner);
+    const auto unpack_id = h.tool_id("stack_unpack");
+    const auto pack_id = h.tool_id("stack_pack");
+    if (h.tool_id("canvas_row").empty()) throw std::runtime_error("The assembler has no canvas row");
+    if (h.tool_id("ring_controller").empty()) throw std::runtime_error("The assembler has no ring controller");
+    const auto ring_name = owner + "/ibm-ring";
+    const int ring = nodus_headless_add_rack(station.canvas, ring_name.c_str(), 2, unpack_id.c_str(),
+                                           "nodus.canvas_row", pack_id.c_str());
+    if (ring < 0) throw std::runtime_error("Cannot create the assembler's IBM ring table");
+    if (!nodus_headless_set_module_empty_input(station.canvas, ring, 1))
+        throw std::runtime_error("Cannot clock the assembler's IBM ring table");
+
+    // The first two rows of a rack are RING IN and unpack. Its clock and assembler are the next two canvas rows.
+    const auto open_station = [&](int row) {
+        static constexpr char empty[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+        const std::uint32_t header[] = {0x3152434E, 1};
+        const std::uint64_t size = sizeof(empty) - 1;
+        Bytes state(sizeof(header) + sizeof(size) + size);
+        std::memcpy(state.data(), header, sizeof(header));
+        std::memcpy(state.data() + sizeof(header), &size, sizeof(size));
+        std::memcpy(state.data() + sizeof(header) + sizeof(size), empty, size);
+        if (!nodus_headless_set_row_state(station.canvas, ring, row, state.data(), state.size()))
+            throw std::runtime_error("Cannot open a station on " + ring_name);
+        auto* held = nodus_headless_row_canvas(station.canvas, ring, row);
+        if (!held) throw std::runtime_error("Missing a station canvas on " + ring_name);
+        return held;
+    };
+    auto* clock = open_station(2);
+    auto* machine = open_station(3);
+    const auto ring_board = [&](NodusHeadlessGraph* held, const std::string& name, const char* tool) {
+        const int table = h.table(held, name);
+        const auto id = h.tool_id(tool);
+        const GP_CanvasModuleRowDesc sequence[] = {{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, unpack_id.c_str()},
+            {1, 0, 0, 1, id.c_str()}, {1, 0, 0, 1, pack_id.c_str()}, {2, 0, 1, 0, nullptr}};
+        if (id.empty() || !nodus_headless_set_module_rows(held, table, sequence, std::size(sequence)))
+            throw std::runtime_error("Cannot fit " + name);
+        port_in(held, "ring_in", table, 0, tensors(8));
+        port_out(held, "ring_out", table, 1, tensors(8));
+        return table;
+    };
+    const int clock_table = ring_board(clock, owner + "/ring clock", "ring_clock");
+    port_in(clock, "contracts", clock_table, contact(2), tensors(8));
+    const int timing_table = ring_board(machine, owner + "/ring timing", "ring_timing");
+    const int table = h.table(machine, board);
+    h.table_class(machine, table, with_power(read_bytes(h.packaged(schema))));
+    mains_board(h, machine, table, board, {});
+    const int gate = h.row(machine, table, "timing_gate");
+    edge(machine, timing_table, contact(2), table, contact(gate), fifo(sizeof(nodus::ring_clock::Contract), 8),
+         owner + " timing ribbon");
+    const int root = nodus_headless_canvas_root_module(machine);
+    const auto hook_wire = [&](const char* name, int module, int out, int in) {
+        const int port = nodus_headless_declare_canvas_port(machine, name, GP_CANVAS_PORT_HOOK, 0);
+        if (port < 0) throw std::runtime_error("Cannot declare the assembler's timing hook");
+        edge(machine, module, out, root, port, tensors(8), name);
+        edge(machine, root, port, module, in, tensors(8), name);
+    };
+    hook_wire("timing_hooks", timing_table, contact(2, 1), contact(2, 2));
+    hook_wire("gate_hooks", table, contact(gate, 1), contact(gate, 2));
+
+    studio::machines::FieldMailSettings ethernet;
+    ethernet.packets.push_back({"assembler_reply", "assembler_reply"});
+    const int jack = h.row(machine, table, "field_mail", saved(ethernet));
+    for (const auto& descriptor : {phy, unpack, firmware, pack})
+        chip_row(machine, table, python_chip(h, descriptor));
+    nodus_headless_row_canvas(station.canvas, ring, 2);
+    nodus_headless_row_canvas(station.canvas, ring, 3);
+    refresh(station);
+    const auto frames = fifo(sizeof(studio::machines::FieldMail), 4);
+    char error[512]{};
+    if (nodus_headless_connect_across(server, server_table, contact(server_mail, 2),
+            machine, table, contact(jack, 0), "assembler.net.receive", &frames, error, sizeof(error)) < 0
+        || nodus_headless_connect_across(machine, table, contact(jack, 2),
+            server, server_table, contact(server_mail, 0), "assembler.net.transmit", &frames, error, sizeof(error)) < 0)
+        throw std::runtime_error("Cannot connect the assembler's Ethernet jack: " + std::string(error));
+}
+
 void lay_panel_order(HouseBuild& h) {
     auto lines = h.lines_of("map_panel_order");
     if (lines.empty()) return;
@@ -620,9 +707,17 @@ void lay_panel_order(HouseBuild& h) {
     mains_board(h, canvas, table, board, {{"field_init", saved(start)}});
     chip_row(canvas, table, python_chip(h, descriptor));
     // Its mail slot, a row after the server: posts and pickup marks in, the reply mailboxes out.
-    const int mail = h.row(canvas, table, "field_mail", saved(studio::machines::FieldMailSettings{{"reply", "stock_reply"}, {}}));
+    const int mail = h.row(canvas, table, "field_mail", saved(studio::machines::FieldMailSettings{{"reply", "stock_reply"}, {}, {}}));
     port_in(canvas, "server_mail", table, contact(mail, 0), fifo(int(sizeof(studio::machines::FieldMail)), 32));
     port_out(canvas, "server_reports", table, contact(mail, 1), fifo(int(sizeof(studio::machines::FieldReport)), 32));
+    auto assembler = h.lines_of("map_assembler_job");
+    if (assembler.size() > 1) throw std::runtime_error("One assembler on this Fabricator Server");
+    if (!assembler.empty()) {
+        studio::machines::FieldMailSettings ethernet;
+        ethernet.packets.push_back({"assembler_request", "assembler_line"});
+        const int server_jack = h.row(canvas, table, "field_mail", saved(ethernet));
+        lay_assembler_job(h, canvas, table, server_jack, assembler.front());
+    }
     // A separate FIFO preserves orders under backpressure and gives the cabinet its own physical cable.
     // Old order-card packages have no arrivals field and remain loadable.
     if (class_text.find("field stock_arrivals ") != std::string::npos) {
@@ -1236,10 +1331,12 @@ static_assert(distinct_ports({head_input_port,head_display_info_port,head_displa
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
               "two of the head's streams share a port");
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
-constexpr std::uint16_t head_carried_port=18819,head_go_to_port=18820;
-static_assert(distinct_ports({head_go_to_port,head_carried_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
+constexpr std::uint16_t head_carried_port=18819;
+constexpr std::uint16_t head_camera_menu_port=18820;
+constexpr std::uint16_t head_go_to_port=18821;
+static_assert(distinct_ports({head_go_to_port,head_carried_port,head_camera_menu_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
-              "the carried page's stream has another's port");
+              "two of the native head device streams share a port");
 
 std::uint16_t device_port(HouseBuild& h, std::uint16_t port) {
     auto lines = h.lines_of("map_native_head_peer");
@@ -1336,6 +1433,9 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if(dishes.empty() && masts.empty())throw std::runtime_error("Native device peer needs an A/V antenna");
     const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
     head_stream(h,canvas,"Native head input",device_port(h,head_input_port),sizeof(NodusShellInputV2),false,false,false,true);
+    if (h.has("map_inventory_camera") && h.has("map_studio_spectral_photo"))
+        head_stream(h,canvas,"Native head camera menu",device_port(h,head_camera_menu_port),
+                    sizeof(studio::machines::PlayerCameraMenu),true,false,false);
     h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
             cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
     head_stream(h,canvas,"Native head display info",device_port(h,head_display_info_port),sizeof(NodusShellDisplayInfo),false,false,false,true);
@@ -1398,7 +1498,10 @@ void lay_data_dish(HouseBuild& h) {
     const int table=h.table(canvas,name);
     h.table_class(canvas,table,classed("DataDish"));
     h.power_board(canvas,table,always_on(),{});
-    const GeometryArchiveSettings geometry_archive{h.has("map_video_lab_vcr") ? (h.home/"geometry-log").generic_string() : std::string{}};
+    const bool record_geometry = h.has("map_record_geometry");
+    const GeometryArchiveSettings geometry_archive{
+        (h.has("map_video_lab_vcr") || record_geometry) ? (h.home/"geometry-log").generic_string() : std::string{},
+        geometry_archive_segment_mib, geometry_archive_retain_mib, record_geometry};
     const int row=h.row(canvas,table,"data_dish",saved(geometry_archive));
     // Each advertised network port is an ordinary powered TCP byte-stream
     // row in the physical data dish. The wire's native FIFO owns readiness.
@@ -1611,6 +1714,13 @@ void lay_hotbar(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
     lay_cable(canvas,{link.table,contact(link.row,1),bar,row_contact(row,1)},fifo(sizeof(HotbarSlots),2));
     lay_cable(canvas,{link.table,contact(link.row,2),bar,row_contact(row,2)},fifo(sizeof(std::int32_t),4));
     lay_cable(canvas,{bar,row_contact(row,4),link.table,contact(link.row,0)},fifo(sizeof(std::int64_t),2));
+    if (house.has("map_inventory_camera") && house.has("map_studio_spectral_photo")) {
+        const auto menu = head_stream(peer,canvas,"Device camera menu",device_port(house,head_camera_menu_port),
+                                      sizeof(PlayerCameraMenu),false,true);
+        lay_cable(canvas,{menu.table,contact(menu.row,1),bar,row_contact(row,5)},fifo(sizeof(PlayerCameraMenu),2));
+    }
+    if (!nodus_headless_set_port_empty(canvas,bar,row_contact(row,5),nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the camera menu");
     for(int pin=0;pin<3;++pin)
         if(!nodus_headless_set_port_empty(canvas,bar,row_contact(row,pin),nodus::kPortEmptySkip))throw std::runtime_error("Cannot clock the hotbar");
     if(!nodus_headless_set_port_empty(canvas,link.table,contact(link.row,0),nodus::kPortEmptySkip)||!nodus_headless_set_module_empty_input(canvas,bar,1))

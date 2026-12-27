@@ -1010,7 +1010,7 @@ int main(int argc, char** argv) {
                     std::ofstream picture_file(std::string(argv[2])+".level"+std::to_string(k)+".bmp",std::ios::binary);
                     picture_file.write(reinterpret_cast<const char*>(bmp.data()),std::streamsize(bmp.size()));
                 }
-                if (k && phong_level_steps[k-1].size < 1.) {
+                if (k > 1 && phong_level_steps[k-1].size < phong_level_steps[k-2].size) {
                     const auto fit = [&](int dx, int dy) {
                         double sum = 0.;
                         for (int y = 4; y < lh-4; ++y)
@@ -1028,6 +1028,45 @@ int main(int argc, char** argv) {
             if (!(ms[phong_levels][rounds/2] < ms[0][rounds/2])) { std::puts("FAIL phong_raster: the last level is no quicker than the whole frame"); good = false; }
             at_level(0);
             if (raster.read8(wide) != shown[0]) { std::puts("FAIL phong_raster: a whole frame after stripped ones is not the picture it was"); good = false; }
+            if (studio->can_skip_live_sky_occlusion()) {
+                request.changed = true;
+                const auto lamp_passes = studio->lamp_shadow_passes();
+                at_level(3);
+                const auto fast = raster.read8(wide);
+                const auto saved_lane = in.lanes[0];
+                in.lanes[0].shader = phong_shader_base;
+                in.lanes[0].full_shadows = false;
+                at_level(2);
+                if (raster.read8(wide) != fast || studio->lamp_shadow_passes() != lamp_passes) {
+                    std::puts("FAIL phong_raster: level 3 must draw Base with unshadowed lamps");
+                    good = false;
+                }
+                in.lanes[0] = saved_lane;
+                for (const auto level : {4u,5u,6u}) {
+                    const auto sky_before = studio->sky_shadow_draws();
+                    at_level(level);
+                    if (studio->shadow_passes() != 1 || studio->sky_shadow_draws() != sky_before+1) {
+                        std::printf("FAIL phong_raster: level %u must draw only the sky shadow map\n",level);
+                        good = false;
+                    }
+                }
+                const auto opaque_sky = raster.read8(wide);
+                const auto sky_before = studio->sky_shadow_draws();
+                at_level(7);
+                if (studio->shadow_passes() != 0 || studio->sky_shadow_draws() != sky_before) {
+                    std::puts("FAIL phong_raster: level 7 must skip all shadow maps");
+                    good = false;
+                }
+                request.changed = false;
+                at_level(6);
+                if (studio->shadow_passes() != 1 || studio->sky_shadow_draws() != sky_before+1 ||
+                    raster.read8(wide) != opaque_sky) {
+                    std::puts("FAIL phong_raster: level 6 must restore sky occlusion after level 7");
+                    good = false;
+                }
+            } else {
+                std::puts("skip Phong shadow order: package needs the live lamp shader's sky occlusion switch");
+            }
             // The sun turns while shadows are dropped.
             in.sky->light[0] = .5; in.sky->light[2] = .3;
             at_level(phong_levels);

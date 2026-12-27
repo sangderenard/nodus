@@ -41,11 +41,12 @@ public:
         due_ = !s_.lamps.empty();
         return true;
     }
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return 5; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .2f, "dials", sizeof(StudioLampOrder)};
         if (pin == 1) return {ToolPortKind::Argument, 0.f, .7f, "circuit levels", 8};
         if (pin == 3) return {ToolPortKind::Argument, 0.f, .9f, "rack levels", 8};
+        if (pin == 4) return {ToolPortKind::Return, 1.f, .8f, "filament drive", 8};
         return {ToolPortKind::Return, 1.f, .5f, "lamp levels", 8};
     }
     void execute_stack(ToolStackContext& context) override {
@@ -64,6 +65,22 @@ public:
             for (std::uint64_t tensor{}; ports.consume(ports.host, pin, &tensor, sizeof(tensor), &used);)
                 if (used == sizeof(tensor) && tensor) take(tensor, circuit_[pin == 3]);
         if (due_ && ports.can_publish(ports.host, 2, 1)) send(ports);
+        if (context.dt > 0. && std::isfinite(context.dt) && ports.connected &&
+            ports.connected(ports.host, 4) && ports.can_publish(ports.host, 4, 1)) {
+            std::ostringstream drive;
+            drive << std::setprecision(17) << context.tick_id << ' ' << context.dt << '\n';
+            for (std::size_t i = 0; i < s_.lamps.size(); ++i) {
+                const auto& lamp = s_.lamps[i];
+                if (lamp.profile != "tungsten_3200k") continue;
+                const auto supply = circuit_[0].find(lamp.group);
+                if (supply == circuit_[0].end()) continue;
+                const auto switch_level = circuit_[1].find(lamp.group);
+                const bool enabled = switch_level == circuit_[1].end() || switch_level->second > 0.;
+                drive << std::quoted(lamp.group) << ' ' << supply->second * 120. << ' '
+                      << (enabled ? kStops[std::size_t(stops_[i])] : 0.) << ' ' << lamp.full << '\n';
+            }
+            publish(ports, 4, drive.str());
+        }
     }
 
 private:
@@ -95,13 +112,16 @@ private:
             lines << std::quoted(l.group) << ' ' << std::quoted(l.profile) << ' '
                   << l.full * kStops[std::size_t(stops_[i])] * fed << '\n';
         }
-        const auto text = lines.str();
+        if (publish(ports, 2, lines.str())) due_ = false;
+    }
+    static bool publish(const ToolRowPortAccess& ports, int pin, const std::string& text) {
         const std::uint64_t shape = text.size();
         const auto tensor = nodus_tensor_create(NODUS_DTYPE_U8, 1, &shape);
-        if (!tensor) return;
-        if (nodus_tensor_write(tensor, 0, text.data(), text.size()) == std::int64_t(text.size()) && ports.publish(ports.host, 2, &tensor, sizeof(tensor)))
-            due_ = false;
-        else nodus_tensor_destroy(tensor);
+        if (!tensor) return false;
+        if (nodus_tensor_write(tensor, 0, text.data(), text.size()) == std::int64_t(text.size()) &&
+            ports.publish(ports.host, pin, &tensor, sizeof(tensor))) return true;
+        nodus_tensor_destroy(tensor);
+        return false;
     }
 
     StudioLightsSettings s_;
