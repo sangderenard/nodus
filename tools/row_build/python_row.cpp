@@ -84,8 +84,11 @@ std::string draw_bytes(std::mt19937_64& r, size_t size, size_t before) {
     return out;
 }
 
+enum class StackOutputOrder { FirstPortOnBottom, FirstPortOnTop };
+
 // One turn of a row on its stack, as a table gives it one. False: the row refused.
-bool turn(ITool& tool, const rows::Descriptor& d, const Values& in, Values& out, double& seconds) {
+bool turn(ITool& tool, const rows::Descriptor& d, const Values& in, Values& out, double& seconds,
+          StackOutputOrder order) {
     RawStackFrame raw{};
     std::vector<uint64_t> made;
     bool good = raw_stack_init_frame(raw, 1 << 16);
@@ -106,6 +109,9 @@ bool turn(ITool& tool, const rows::Descriptor& d, const Values& in, Values& out,
     if (context.succeeded) {
         std::vector<nodus::tensors::AbstractTensorHandle> pushed;
         for (nodus::tensors::AbstractTensorHandle h{}; pushed.size() < out.size() && raw_stack_pop_abstract_tensor(raw, h);) pushed.push_back(h);
+        // Read both wrappers in descriptor order. Imported tools expose port zero
+        // at the top, while the Python interpreter pushes it first.
+        if (order == StackOutputOrder::FirstPortOnTop) std::reverse(pushed.begin(), pushed.end());
         for (size_t i = 0; i < out.size(); ++i) {
             const Kind k = kind_of(d.outputs[i].type);
             const bool bytes = is_bytes(d.outputs[i].type);
@@ -205,9 +211,12 @@ void compare(ITool& python, ITool& built, const rows::Descriptor& d, const Sizes
     fresh();
     for (size_t n = 0; n < count && since(began) < 15.; ++n) {
         double apart_from_it = 0.;
-        if (sized) turn(python, d, in, made, apart_from_it);
-        const auto give = [&](ITool& row, Values& out, double& seconds) { return ticks ? turn_on_table(row, d, in, made, out, seconds) : turn(row, d, in, out, seconds); };
-        const bool said = give(python, a, t.python), answered = give(built, b, t.built);
+        if (sized) turn(python, d, in, made, apart_from_it, StackOutputOrder::FirstPortOnBottom);
+        const auto give = [&](ITool& row, Values& out, double& seconds, StackOutputOrder order) {
+            return ticks ? turn_on_table(row, d, in, made, out, seconds) : turn(row, d, in, out, seconds, order);
+        };
+        const bool said = give(python, a, t.python, StackOutputOrder::FirstPortOnBottom);
+        const bool answered = give(built, b, t.built, StackOutputOrder::FirstPortOnTop);
         ++t.turns;
         t.refused += !said && !answered;
         std::string apart = said == answered ? "" : said ? "only the built row refused" : "only the Python row refused";
