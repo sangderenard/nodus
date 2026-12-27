@@ -41,10 +41,14 @@ struct PathSumSettings {              // followed by that many pictures
 struct PathPlacesSettings {
     double near_{1.},far_{3.},soften{.25};      // metres
     std::uint32_t most{400};
-    bool serialize(OutputArchive& out) const {house::Writer w{out};return house::open_settings(w,house::magic("PPLC"),1)&&w(near_)(far_)(soften)(most).ok;}
+    bool denser{};
+    bool serialize(OutputArchive& out) const {house::Writer w{out};return house::open_settings(w,house::magic("PPLC"),denser?2:1)&&w(near_)(far_)(soften)(most).ok;}
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("PPLC"),1)&&r(near_)(far_)(soften)(most).ok&&near_>=.2&&far_>=near_&&far_<=50.&&soften>=.05&&soften<=5.&&most;
+        std::uint32_t tag{},version{};
+        if(!r(tag)(version).ok || tag!=house::magic("PPLC") || version<1 || version>2)return false;
+        denser=version==2;
+        return r(near_)(far_)(soften)(most).ok&&near_>=.2&&far_>=near_&&far_<=50.&&soften>=.05&&soften<=5.&&most;
     }
 };
 struct PathPictureSettings {

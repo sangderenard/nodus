@@ -18,10 +18,10 @@ int main() {
     const auto places=root/"places";
     std::filesystem::create_directories(places/panorama_place_name(12));
     const auto list=places/"places.txt";
-    const auto row=[&] {
+    const auto row=[&](bool timed=false) {
         auto made=std::unique_ptr<ITool>(make_panorama_places());
         MemoryOutputArchive saved;
-        assert((PanoramaPlacesSettings{list.generic_string(),root.generic_string(),64}.serialize(saved)));
+        assert((PanoramaPlacesSettings{list.generic_string(),root.generic_string(),64,timed}.serialize(saved)));
         MemoryInputArchive input(saved.bytes);
         assert(made->deserialize(input));
         return made;
@@ -99,6 +99,71 @@ int main() {
         pins.run(*chosen);
         assert(pins.outputs[0].empty());
         std::filesystem::remove_all(places/panorama_place_name(t(1)));
+    }
+    {
+        const auto coarse=studio::map_place_mark|31, extra=studio::map_place_mark|32;
+        const studio::MapPlace set[]{{coarse,1,0,{1.,1.6,0.}},{extra,1,studio::map_place_extra,{2.,1.6,0.}}};
+        const auto send_set=[&] {
+            const std::uint64_t shape[]{sizeof(set)};
+            const auto tensor=nodus_tensor_create(NODUS_DTYPE_U8,1,shape);
+            assert(nodus_tensor_write(tensor,0,set,sizeof(set))==sizeof(set));
+            pins.send(2,tensor);
+        };
+        const auto clock=[&](double days) {
+            EnvironmentReading reading;
+            reading.sky.days=days;
+            reading.sky.revision=1.;
+            pins.send(3,reading);
+            return reading.sky;
+        };
+        const auto retain=[&](const PanoramaRequest& request) {
+            const auto dir=panorama_place_directory(places,request);
+            std::filesystem::create_directories(dir);
+            const RecordedPanoramaPose saved{house::magic("VCPP"),1,request,5};
+            std::ofstream(dir/"panorama.pose",std::ios::binary).write(reinterpret_cast<const char*>(&saved),sizeof(saved));
+            std::ofstream(dir/"panorama.webp",std::ios::binary).put('W');
+        };
+        const auto accept=[&](ITool& baker,const PanoramaRequest& request) {
+            pins.send(1,PanoramaReceipt{request.ticket,1});
+            pins.run(baker);
+        };
+        auto timed=row(true);
+        send_set();
+        pins.run(*timed);
+        assert(pins.outputs[0].empty()); // cannot select a day slot before observing the house clock
+        assert(panorama_day_slot(0.,-300)==1); // noon UTC is closest to 06:00 at 75 degrees west
+        const auto first_sky=clock(.25); // 18:00
+        pins.run(*timed);
+        const auto first=pins.take<PanoramaRequest>(0);
+        assert(first.ticket==coarse && is_timed_panorama(first) && (panorama_bake(first)&15)==3);
+        assert(panorama_bake_matches(first,first_sky));
+        assert(!panorama_bake_matches(first,SkyState{}));
+        retain(first);
+        // Restart in the same period, with a completed on-disk capture.
+        timed=row(true);
+        send_set();
+        clock(.25);
+        pins.run(*timed);
+        assert(pins.outputs[0].empty()); // extra places must wait for all four base sets
+        for (const double days:{.5,.75,1.}) {
+            const auto sky=clock(days);
+            pins.run(*timed);
+            const auto request=pins.take<PanoramaRequest>(0);
+            assert(request.ticket==coarse && (panorama_bake(request)&panorama_bake_background));
+            assert(panorama_bake_matches(request,sky) && !panorama_bake_matches(request,first_sky));
+            assert(panorama_place_directory(places,request)!=panorama_place_directory(places,first));
+            accept(*timed,request);
+        }
+        pins.run(*timed);
+        const auto added=pins.take<PanoramaRequest>(0);
+        assert(added.ticket==extra && (panorama_bake(added)&15)==(2|panorama_bake_background));
+        accept(*timed,added);
+        pins.run(*timed);
+        const auto better=pins.take<PanoramaRequest>(0);
+        assert(better.ticket==coarse && better.width==4096 && better.height==2048 &&
+               (panorama_bake(better)&panorama_bake_full_quality));
+        assert(panorama_place_directory(places,better)!=panorama_place_directory(places,added));
+        std::filesystem::remove_all(panorama_place_directory(places,first).parent_path().parent_path());
     }
     std::filesystem::remove(places/panorama_place_name(12)/"panorama.pose");
     std::filesystem::remove(places/panorama_place_name(12));

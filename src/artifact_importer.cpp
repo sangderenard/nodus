@@ -1635,14 +1635,16 @@ std::string generate_buffer_wrapper_source(const BufferAbiDoc& doc,
     }
     ss << "        for (size_t i = 0; i < handles.size(); ++i) { if (mapped[i]) { nodus_tensor_unmap(handles[i].id); mapped[i] = false; } }\n";
     ss << "        for (int idx : kWorkspaces) { nodus_tensor_destroy(handles[static_cast<size_t>(idx)].id); handles[static_cast<size_t>(idx)].id = 0; }\n";
-    ss << "        int pushed = 0;\n"
-          "        for (int idx : kOutputs) {\n"
+    // Output connectors pop from the frame in port order.
+    ss << "        size_t remaining = kOutputs.size();\n"
+          "        while (remaining != 0) {\n"
+          "            const int idx = kOutputs[remaining - 1];\n"
           "            if (!raw_stack_push_abstract_tensor(frame, handles[static_cast<size_t>(idx)])) {\n"
-          "                for (int j = 0; j < pushed; ++j) { nodus::tensors::AbstractTensorHandle undo{}; if (raw_stack_pop_abstract_tensor(frame, undo)) nodus_tensor_destroy(undo.id); }\n"
-          "                for (size_t j = static_cast<size_t>(pushed); j < kOutputs.size(); ++j) nodus_tensor_destroy(handles[static_cast<size_t>(kOutputs[j])].id);\n"
+          "                for (size_t j = remaining; j < kOutputs.size(); ++j) { nodus::tensors::AbstractTensorHandle undo{}; if (raw_stack_pop_abstract_tensor(frame, undo)) nodus_tensor_destroy(undo.id); }\n"
+          "                for (size_t j = 0; j < remaining; ++j) nodus_tensor_destroy(handles[static_cast<size_t>(kOutputs[j])].id);\n"
           "                restore_inputs(); return;\n"
           "            }\n"
-          "            ++pushed;\n"
+          "            --remaining;\n"
           "        }\n"
           "        ctx.succeeded = true;\n"
           "    }\n";
