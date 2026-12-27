@@ -32,22 +32,60 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
     const auto label = [&](std::size_t index) {
         return read_text(labels + index * text_adventure_label_bytes, text_adventure_label_bytes);
     };
+    const auto* names = static_cast<const char*>(self.data("fact_names"));
+    const auto* values = static_cast<const char*>(self.data("fact_values"));
+    const auto describe = [&](std::size_t index) {
+        std::string prose;
+        for (std::size_t fact = 0; fact < text_adventure_facts_per_choice; ++fact) {
+            const auto offset = (index * text_adventure_facts_per_choice + fact) * text_adventure_label_bytes;
+            const auto predicate = read_text(names + offset, text_adventure_label_bytes);
+            const auto value = read_text(values + offset, text_adventure_label_bytes);
+            if (predicate.empty() || value.empty()) continue;
+            if (!prose.empty()) prose += " ";
+            prose += label(index);
+            prose += " ";
+            prose += predicate;
+            prose += " ";
+            prose += value;
+            prose += ".";
+        }
+        return prose;
+    };
     std::uint32_t selection{};
     std::string paragraph;
     if (input.empty() || input == "look") {
         const auto* title = static_cast<const char*>(self.data("title"));
-        const auto* noun = static_cast<const char*>(self.data(count == 1 ? "item_kind" : "items_kind"));
+        const auto* relation = static_cast<const char*>(self.data("choice_relation"));
         paragraph = read_text(title, text_adventure_label_bytes);
-        paragraph += " has " + std::to_string(count) + " ";
-        paragraph += read_text(noun, text_adventure_label_bytes);
-        paragraph += ".";
-        if (count) paragraph += "\n\nChoices";
-        for (std::uint32_t index = 0; index < count; ++index) {
-            paragraph += "\n" + std::to_string(index + 1) + ". ";
-            paragraph += label(index);
+        std::string menu;
+        if (count) {
+            menu = "\n\nChoices";
+            paragraph += " ";
+            paragraph += read_text(relation, text_adventure_label_bytes);
+            paragraph += " ";
+            for (std::uint32_t index = 0; index < count; ++index) {
+                if (index) paragraph += index + 1 == count ? (count == 2 ? " and " : ", and ") : ", ";
+                paragraph += label(index);
+                menu += "\n" + std::to_string(index + 1) + ". ";
+                menu += label(index);
+            }
         }
+        paragraph += ".";
+        // Reserve space for every numbered option and keep each description intact.
+        for (std::uint32_t index = 0; index < count; ++index) {
+            const auto detail = describe(index);
+            if (!detail.empty() && paragraph.size() + detail.size() + menu.size() + 2 < text_adventure_paragraph_bytes)
+                paragraph += " " + detail;
+        }
+        paragraph += menu;
     } else {
-        const auto choice = input.starts_with("choose ") ? trim(input.substr(7)) : input;
+        auto choice = input;
+        for (const std::string_view verb : {"choose ", "look at ", "examine "}) {
+            if (!input.starts_with(verb)) continue;
+            choice = trim(input.substr(verb.size()));
+            break;
+        }
+        if (choice.empty()) choice = input;
         const auto parsed = std::from_chars(choice.data(), choice.data() + choice.size(), selection);
         if (parsed.ec != std::errc{} || parsed.ptr != choice.data() + choice.size()) {
             selection = 0;
@@ -62,17 +100,8 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
         }
         if (selection > count) selection = 0;
         if (selection) {
-            paragraph = label(selection - 1);
-            const auto* names = static_cast<const char*>(self.data("fact_names"));
-            const auto* values = static_cast<const char*>(self.data("fact_values"));
-            for (std::size_t fact = 0; fact < text_adventure_facts_per_choice; ++fact) {
-                const auto offset = ((selection - 1) * text_adventure_facts_per_choice + fact) *
-                                    text_adventure_label_bytes;
-                const auto name = read_text(names + offset, text_adventure_label_bytes);
-                if (name.empty()) continue;
-                paragraph += "\n" + std::string(name) + ": ";
-                paragraph += read_text(values + offset, text_adventure_label_bytes);
-            }
+            paragraph = describe(selection - 1);
+            if (paragraph.empty()) paragraph = label(selection - 1);
         } else {
             paragraph = "Choose an option by number or name, or type look.";
         }
@@ -94,8 +123,7 @@ const ClassBinding& text_adventure_binding() {
         schema.origin_language = "c++";
         schema.fields = {
             {"title", "uint8", -1, text_adventure_label_bytes},
-            {"item_kind", "uint8", -1, text_adventure_label_bytes},
-            {"items_kind", "uint8", -1, text_adventure_label_bytes},
+            {"choice_relation", "uint8", -1, text_adventure_label_bytes},
             {"choice_count", "uint32"},
             {"choice_labels", "uint8", -1, text_adventure_choices * text_adventure_label_bytes},
             {"fact_names", "uint8", -1, text_adventure_choices * text_adventure_facts_per_choice * text_adventure_label_bytes},

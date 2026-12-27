@@ -15,17 +15,16 @@ int main() {
         std::memcpy(destination, text, std::strlen(text) + 1);
     };
     write(table->field("title"), "Service case");
-    write(table->field("item_kind"), "device");
-    write(table->field("items_kind"), "devices");
+    write(table->field("choice_relation"), "contains");
     *static_cast<std::uint32_t*>(table->field("choice_count")) = 2;
     auto* labels = static_cast<char*>(table->field("choice_labels"));
     write(labels, "Map Server");
     write(labels + text_adventure_label_bytes, "Worker");
     auto* names = static_cast<char*>(table->field("fact_names"));
     auto* values = static_cast<char*>(table->field("fact_values"));
-    write(names, "Role");
+    write(names, "handles");
     write(values, "Map");
-    write(names + text_adventure_facts_per_choice * text_adventure_label_bytes, "Role");
+    write(names + text_adventure_facts_per_choice * text_adventure_label_bytes, "handles");
     write(values + text_adventure_facts_per_choice * text_adventure_label_bytes, "Compute");
 
     auto* command = static_cast<char*>(table->field("command"));
@@ -37,11 +36,17 @@ int main() {
         return adventure.call("respond", {}, nullptr, &error) && *selection == expected && paragraph == text;
     };
     if (adventure.object() != table || adventure.owns_storage() ||
-        !ask("look", 0, "Service case has 2 devices.\n\nChoices\n1. Map Server\n2. Worker") ||
-        !ask("2", 2, "Worker\nRole: Compute") ||
-        !ask("choose Map Server", 1, "Map Server\nRole: Map") ||
+        !ask("look", 0, "Service case contains Map Server and Worker. Map Server handles Map. Worker handles Compute.\n\nChoices\n1. Map Server\n2. Worker") ||
+        !ask("2", 2, "Worker handles Compute.") ||
+        !ask("look at Map Server", 1, "Map Server handles Map.") ||
         !ask("Choose something else", 0, "Choose an option by number or name, or type look.")) {
         std::cerr << "Text adventure failed on '" << command << "': " << paragraph << ' ' << error << '\n';
+        return 1;
+    }
+    write(values, "Navigation");
+    if (!ask("choose Map Server", 1, "Map Server handles Navigation.") ||
+        !ask("look", 0, "Service case contains Map Server and Worker. Map Server handles Navigation. Worker handles Compute.\n\nChoices\n1. Map Server\n2. Worker")) {
+        std::cerr << "Text adventure did not use the updated table fact\n";
         return 1;
     }
     std::cout << "Text adventure dispatched through the object bound to the table's shared fields\n";

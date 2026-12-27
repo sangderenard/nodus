@@ -3,6 +3,7 @@
 #include "tcp_byte_stream_tool.h"
 #include "text_adventure.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -95,11 +96,86 @@ std::vector<Region> map_regions(NodusHeadlessGraph* map, const std::string& name
     read(read, map, name);
     return regions;
 }
+// For a terminal-only copy, leave just the canvas ancestry active. Saved
+// production listeners and simulation tables must never run in this copy.
+bool isolate(NodusHeadlessGraph* canvas, NodusHeadlessGraph* target) {
+    bool on_path = canvas == target;
+    for (int table = 0; table < nodus_headless_get_module_count(canvas); ++table) {
+        bool keep = false;
+        for (int row = 0; row < nodus_headless_get_module_row_count(canvas, table); ++row)
+            if (auto* child = nodus_headless_row_canvas(canvas, table, row))
+                keep |= isolate(child, target);
+        if (!nodus_headless_set_module_paused(canvas, table, !keep))
+            throw std::runtime_error("Cannot isolate the text terminal canvas");
+        on_path |= keep;
+    }
+    return on_path;
+}
+
+std::string display_place(std::string_view id) {
+    std::string name(id);
+    bool start = true;
+    for (char& letter : name) {
+        if (letter == '_') letter = ' ';
+        else if (start && letter >= 'a' && letter <= 'z') letter -= 'a' - 'A';
+        start = letter == ' ';
+    }
+    return name;
+}
+
+struct CrossingMap {
+    std::vector<std::string> names;
+    std::vector<std::vector<int>> neighbors;
+    int at{};
+};
+
+CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map_name,
+                              const std::string& state_identity) {
+    const int tables = nodus_headless_get_module_count(canvas);
+    CrossingMap result;
+    result.names.resize(tables);
+    result.neighbors.resize(tables);
+    const auto prefix = map_name + "/place/";
+    int state = -1;
+    for (int table = 0; table < tables; ++table) {
+        char identity[1024]{};
+        if (nodus_headless_module_identity(canvas, table, identity, sizeof(identity)) <= 0) continue;
+        const std::string_view id(identity);
+        if (id.starts_with(prefix)) result.names[table] = display_place(id.substr(prefix.size()));
+        if (id == state_identity) state = table;
+    }
+    std::uint64_t count{};
+    const char* storage{};
+    const auto* at = state < 0 ? nullptr : static_cast<const std::int64_t*>(
+        nodus_headless_module_object_field(canvas, state, "at", &count, &storage));
+    const auto is_place = [&](std::int64_t table) {
+        return table >= 0 && table < tables && !result.names[table].empty();
+    };
+    if (!at || count != 1 || !storage || std::string_view(storage) != "int64" || !is_place(*at))
+        throw std::runtime_error("The map state does not identify a starting place");
+    result.at = static_cast<int>(*at);
+
+    for (int index = 0; index < nodus_headless_get_edge_count(canvas); ++index) {
+        GP_CanvasEdgeDesc edge{};
+        int type{};
+        if (!nodus_headless_get_edge(canvas, index, &edge, &type))
+            throw std::runtime_error("Cannot read map crossing");
+        if (!is_place(edge.a_module) || !is_place(edge.b_module)) continue;
+        const auto connect = [&](int from, int to) {
+            auto& list = result.neighbors[from];
+            if (std::find(list.begin(), list.end(), to) == list.end()) list.push_back(to);
+        };
+        connect(edge.a_module, edge.b_module);
+        connect(edge.b_module, edge.a_module);
+    }
+    return result;
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc != 7) {
-        std::fprintf(stderr, "usage: nodus_text_adventure_lay <Blank.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library>\n");
+    if (argc != 7 && argc != 8) {
+        std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity]\n");
         return 2;
     }
     const std::string_view port_text = argv[4];
@@ -111,7 +187,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("Output canvas or sidecar already exists");
     const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)>
         graph(nodus_headless_create(), nodus_headless_destroy);
-    if (!graph || !nodus_headless_load_file(graph.get(), argv[1])) throw std::runtime_error("Cannot open Blank");
+    if (!graph || !nodus_headless_load_file(graph.get(), argv[1])) throw std::runtime_error("Cannot open input canvas");
 
     const std::string map_name = argv[3];
     NodusHeadlessGraph* parent{};
@@ -121,9 +197,14 @@ int main(int argc, char** argv) try {
         for (int row = 0; row < nodus_headless_get_module_row_count(parent, map) && !canvas; ++row)
             canvas = nodus_headless_row_canvas(parent, map, row);
     if (!canvas) throw std::runtime_error("The named map has no canvas");
-    const auto regions = map_regions(canvas, map_name);
-    if (regions.empty() || regions.size() > text_adventure_choices)
-        throw std::runtime_error("The map's region count does not fit the text adventure object");
+    const bool crossings = argc == 8;
+    const auto regions = crossings ? std::vector<Region>{} : map_regions(canvas, map_name);
+    const auto walking = crossings ? read_crossing_map(canvas, map_name, argv[7]) : CrossingMap{};
+    const auto count = crossings ? walking.neighbors[walking.at].size() : regions.size();
+    if (count > text_adventure_choices)
+        throw std::runtime_error("The map choices do not fit the text adventure object");
+    if (crossings && !isolate(graph.get(), canvas))
+        throw std::runtime_error("Cannot locate terminal canvas in the isolated copy");
 
     const int adventure = add_table(canvas, "Text adventure", 80);
     const auto table_class = nodus::serialize_table_class(text_adventure_binding().table_class());
@@ -140,24 +221,42 @@ int main(int argc, char** argv) try {
         std::memcpy(target, value.data(), value.size());
         static_cast<char*>(target)[value.size()] = '\0';
     };
-    write(field("title"), map_name);
-    write(field("item_kind"), "region");
-    write(field("items_kind"), "regions");
-    *static_cast<std::uint32_t*>(field("choice_count")) = static_cast<std::uint32_t>(regions.size());
+    write(field("title"), crossings ? walking.names[walking.at] : map_name);
+    write(field("choice_relation"), crossings ? "connects to" : "contains");
+    *static_cast<std::uint32_t*>(field("choice_count")) = static_cast<std::uint32_t>(count);
     auto* labels = static_cast<char*>(field("choice_labels"));
     auto* names = static_cast<char*>(field("fact_names"));
     auto* values = static_cast<char*>(field("fact_values"));
-    for (std::size_t index = 0; index < regions.size(); ++index) {
-        const auto& region = regions[index];
-        write(labels + index * text_adventure_label_bytes, region.name);
-        const auto fact = [&](std::size_t slot, std::string_view name, std::string_view value) {
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto fact = [&](std::size_t slot, std::string_view predicate, std::string_view value) {
             const auto offset = (index * text_adventure_facts_per_choice + slot) * text_adventure_label_bytes;
-            write(names + offset, name);
+            write(names + offset, predicate);
             write(values + offset, value);
         };
-        fact(0, "Dimensions", std::to_string(region.dimensions));
-        fact(1, "Extents", region.extents);
-        fact(2, "Inside", region.parent);
+        auto* label = labels + index * text_adventure_label_bytes;
+        if (crossings) {
+            const int place = walking.neighbors[walking.at][index];
+            write(label, walking.names[place]);
+            std::vector<std::string_view> others;
+            for (const int neighbor : walking.neighbors[place])
+                if (neighbor != walking.at) others.push_back(walking.names[neighbor]);
+            if (others.empty()) {
+                fact(0, "only connects to", walking.names[walking.at]);
+            } else {
+                std::string destinations;
+                for (std::size_t other = 0; other < others.size(); ++other) {
+                    if (other) destinations += other + 1 == others.size() ? (others.size() == 2 ? " and " : ", and ") : ", ";
+                    destinations += others[other];
+                }
+                fact(0, "also connects to", destinations);
+            }
+        } else {
+            const auto& region = regions[index];
+            write(label, region.name);
+            const char* dimension[] = {"zero-dimensional", "one-dimensional", "two-dimensional", "three-dimensional"};
+            fact(0, "is", std::string("a ") + dimension[region.dimensions] + " region inside " + region.parent);
+            fact(1, "spans", region.extents);
+        }
     }
     const int adventure_row = bind(canvas, adventure, argv[5]);
 
@@ -178,7 +277,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("Cannot configure terminal transport");
     wire(canvas, {peer, contact(peer_row, 1), adventure, contact(adventure_row, 0)}, sizeof(TextAdventureOrder));
     wire(canvas, {adventure, contact(adventure_row, 1), peer, contact(peer_row, 0)}, sizeof(TextAdventureReply));
-    if (!nodus_headless_save_file(graph.get(), argv[2])) throw std::runtime_error("Cannot save Blank");
+    if (!nodus_headless_save_file(graph.get(), argv[2])) throw std::runtime_error("Cannot save terminal canvas");
     std::printf("Text adventure object bound in %s, terminal on 127.0.0.1:%d\n", map_name.c_str(), port);
     return 0;
 } catch (const std::exception& error) {
