@@ -49,5 +49,34 @@ int main() {
         std::cerr << "Text adventure did not use the updated table fact\n";
         return 1;
     }
+    auto& seed = *static_cast<std::uint32_t*>(table->field("notice_seed"));
+    auto* counts = static_cast<std::uint32_t*>(table->field("notice_counts"));
+    auto* objects = static_cast<char*>(table->field("notice_labels"));
+    counts[0] = 3;
+    write(objects, "Lamp");
+    write(objects + text_adventure_label_bytes, "Bench");
+    write(objects + 2 * text_adventure_label_bytes, "Tray");
+
+    seed = 1;
+    if (!ask("1", 1, "Map Server handles Navigation.\n\nYou notice Lamp in Map Server.\n\nYou notice Bench in Map Server.")) {
+        std::cerr << "Object notice rolls failed: " << paragraph << '\n';
+        return 1;
+    }
+    counts[0] = 1;
+    seed = 182605794;
+    if (!ask("1", 1, "Map Server handles Navigation.")) {
+        std::cerr << "A missed object was reported or mistaken for emptiness: " << paragraph << '\n';
+        return 1;
+    }
+    seed = 1;
+    if (!ask("2", 2, "Worker handles Compute.\n\nYou notice there are no objects in Worker.")) {
+        std::cerr << "Empty place notice failed: " << paragraph << '\n';
+        return 1;
+    }
+    seed = 182605794;
+    if (!ask("2", 2, "Worker handles Compute.")) {
+        std::cerr << "Empty place notice appeared on a missed roll: " << paragraph << '\n';
+        return 1;
+    }
     std::cout << "Text adventure dispatched through the object bound to the table's shared fields\n";
 }

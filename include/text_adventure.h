@@ -10,8 +10,10 @@ inline constexpr std::size_t text_adventure_choices = 8;
 inline constexpr std::size_t text_adventure_label_bytes = 96;
 inline constexpr std::size_t text_adventure_facts_per_choice = 3;
 inline constexpr std::size_t text_adventure_scene_facts = text_adventure_choices;
+inline constexpr std::size_t text_adventure_places = text_adventure_choices + 1;
+inline constexpr std::size_t text_adventure_objects_per_place = 32;
 inline constexpr std::size_t text_adventure_command_bytes = 256;
-inline constexpr std::size_t text_adventure_paragraph_bytes = 2048;
+inline constexpr std::size_t text_adventure_paragraph_bytes = 16384;
 
 struct TextAdventureOrder {
     std::uint64_t ticket{};
@@ -23,7 +25,7 @@ struct TextAdventureReply {
     std::array<char, text_adventure_paragraph_bytes> paragraph{};
 };
 
-static_assert(sizeof(TextAdventureOrder) == 264 && sizeof(TextAdventureReply) == 2056);
+static_assert(sizeof(TextAdventureOrder) == 264 && sizeof(TextAdventureReply) == text_adventure_paragraph_bytes + 8);
 
 // The faculty's class binding. It can own an object or view a table's
 // existing TableObject using GenericObject's shared-storage constructor.

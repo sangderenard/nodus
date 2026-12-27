@@ -13,6 +13,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -176,6 +177,30 @@ std::string metres(double value) {
     return out.str();
 }
 
+std::vector<std::string> room_objects(NodusHeadlessGraph* map, int place) {
+    for (int row = 0; row < nodus_headless_get_module_row_count(map, place); ++row) {
+        auto* room = nodus_headless_row_canvas(map, place, row);
+        if (!room) continue;
+        std::vector<std::string> objects;
+        const int root = nodus_headless_canvas_root_module(room);
+        for (int table = 0; table < nodus_headless_get_module_count(room); ++table) {
+            if (table == root) continue;
+            char identity[1024]{};
+            if (nodus_headless_module_identity(room, table, identity, sizeof(identity)) <= 0) continue;
+            // A table that holds a machine is itself in the room. Its child
+            // canvas belongs to that machine, so traversal ends at the table.
+            std::string_view name(identity);
+            const auto separator = name.rfind('/');
+            if (separator != std::string_view::npos) name.remove_prefix(separator + 1);
+            std::string label(name);
+            std::replace(label.begin(), label.end(), '-', ' ');
+            objects.push_back(display_place(label));
+        }
+        return objects;
+    }
+    throw std::runtime_error("The map place has no room canvas for object inspection");
+}
+
 struct CrossingMap {
     std::vector<std::string> ids;
     std::vector<std::string> names;
@@ -287,6 +312,23 @@ int main(int argc, char** argv) try {
     auto* labels = static_cast<char*>(field("choice_labels"));
     auto* names = static_cast<char*>(field("fact_names"));
     auto* values = static_cast<char*>(field("fact_values"));
+    auto* notice_counts = static_cast<std::uint32_t*>(field("notice_counts"));
+    auto* notice_labels = static_cast<char*>(field("notice_labels"));
+    const auto add_room_objects = [&](std::size_t index, int place) {
+        const auto objects = room_objects(canvas, place);
+        if (objects.size() > text_adventure_objects_per_place)
+            throw std::runtime_error("The room's objects do not fit the text adventure object");
+        notice_counts[index] = static_cast<std::uint32_t>(objects.size());
+        for (std::size_t object = 0; object < objects.size(); ++object) {
+            const auto offset = (index * text_adventure_objects_per_place + object) * text_adventure_label_bytes;
+            write(notice_labels + offset, objects[object]);
+        }
+    };
+    if (crossings) {
+        add_room_objects(text_adventure_scene_facts, walking.at);
+        std::random_device entropy;
+        *static_cast<std::uint32_t*>(field("notice_seed")) = 1 + entropy() % (std::minstd_rand::max() - 1);
+    }
     const auto fact = [&](std::size_t index, std::size_t slot, std::string_view predicate, std::string_view value) {
         const auto offset = (index * text_adventure_facts_per_choice + slot) * text_adventure_label_bytes;
         write(names + offset, predicate);
@@ -307,6 +349,7 @@ int main(int argc, char** argv) try {
         if (crossings) {
             const int place = walking.neighbors[walking.at][index];
             write(label, walking.names[place]);
+            add_room_objects(index, place);
             if (place_geometry) describe_geometry(index, place);
             std::vector<std::string_view> others;
             for (const int neighbor : walking.neighbors[place])

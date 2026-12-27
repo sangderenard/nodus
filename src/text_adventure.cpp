@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstring>
+#include <random>
 #include <string_view>
 
 namespace nodus::oop {
@@ -17,6 +18,44 @@ std::string_view trim(std::string_view text) {
     const auto first = text.find_first_not_of(space);
     if (first == std::string_view::npos) return {};
     return text.substr(first, text.find_last_not_of(space) - first + 1);
+}
+
+bool append_notices(GenericObject& self, std::size_t place, std::string_view room,
+                    std::string& paragraph, std::string* error) {
+    auto& seed = *static_cast<std::uint32_t*>(self.data("notice_seed"));
+    if (seed == 0) return true;
+
+    const auto* counts = static_cast<const std::uint32_t*>(self.data("notice_counts"));
+    const auto count = counts[place];
+    if (count > text_adventure_objects_per_place) {
+        if (error) *error = "Object count exceeds the text adventure's place layout";
+        return false;
+    }
+    std::minstd_rand dice(seed);
+    const auto notice = [&] {
+        seed = static_cast<std::uint32_t>(dice());
+        return seed <= dice.max() / 2;
+    };
+    if (!count) {
+        if (notice()) {
+            paragraph += "\n\nYou notice there are no objects in ";
+            paragraph += room;
+            paragraph += ".";
+        }
+        return true;
+    }
+
+    const auto* labels = static_cast<const char*>(self.data("notice_labels"));
+    for (std::size_t object = 0; object < count; ++object) {
+        if (!notice()) continue;
+        const auto index = place * text_adventure_objects_per_place + object;
+        paragraph += "\n\nYou notice ";
+        paragraph += read_text(labels + index * text_adventure_label_bytes, text_adventure_label_bytes);
+        paragraph += " in ";
+        paragraph += room;
+        paragraph += ".";
+    }
+    return true;
 }
 
 bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std::string* error) {
@@ -80,6 +119,7 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
             if (!detail.empty() && paragraph.size() + detail.size() + menu.size() + 2 < text_adventure_paragraph_bytes)
                 paragraph += "\n\n" + detail;
         }
+        if (!append_notices(self, text_adventure_scene_facts, scene, paragraph, error)) return false;
         paragraph += menu;
     } else {
         auto choice = input;
@@ -105,6 +145,7 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
         if (selection) {
             paragraph = describe(selection - 1, label(selection - 1));
             if (paragraph.empty()) paragraph = label(selection - 1);
+            if (!append_notices(self, selection - 1, label(selection - 1), paragraph, error)) return false;
         } else {
             paragraph = "Choose an option by number or name, or type look.";
         }
@@ -129,8 +170,11 @@ const ClassBinding& text_adventure_binding() {
             {"choice_relation", "uint8", -1, text_adventure_label_bytes},
             {"choice_count", "uint32"},
             {"choice_labels", "uint8", -1, text_adventure_choices * text_adventure_label_bytes},
-            {"fact_names", "uint8", -1, (text_adventure_choices + 1) * text_adventure_facts_per_choice * text_adventure_label_bytes},
-            {"fact_values", "uint8", -1, (text_adventure_choices + 1) * text_adventure_facts_per_choice * text_adventure_label_bytes},
+            {"fact_names", "uint8", -1, text_adventure_places * text_adventure_facts_per_choice * text_adventure_label_bytes},
+            {"fact_values", "uint8", -1, text_adventure_places * text_adventure_facts_per_choice * text_adventure_label_bytes},
+            {"notice_seed", "uint32"},
+            {"notice_counts", "uint32", -1, text_adventure_places},
+            {"notice_labels", "uint8", -1, text_adventure_places * text_adventure_objects_per_place * text_adventure_label_bytes},
             {"command", "uint8", -1, text_adventure_command_bytes},
             {"paragraph", "uint8", -1, text_adventure_paragraph_bytes},
             {"selection", "uint32"},
