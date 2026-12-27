@@ -1,6 +1,7 @@
 #include "text_adventure.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cstring>
 #include <random>
@@ -18,6 +19,78 @@ std::string_view trim(std::string_view text) {
     const auto first = text.find_first_not_of(space);
     if (first == std::string_view::npos) return {};
     return text.substr(first, text.find_last_not_of(space) - first + 1);
+}
+
+TextAdventureRoom read_room(GenericObject& self, std::uint32_t room) {
+    TextAdventureRoom result;
+    const auto* rooms = static_cast<const char*>(self.data("rooms"));
+    std::memcpy(&result, rooms + room * sizeof(result), sizeof(result));
+    return result;
+}
+
+std::string normalized(std::string_view input) {
+    std::string result;
+    for (const unsigned char character : trim(input)) {
+        if (std::isspace(character) || character == '_') {
+            if (!result.empty() && result.back() != ' ') result += ' ';
+        } else {
+            result += static_cast<char>(std::tolower(character));
+        }
+    }
+    if (!result.empty() && result.back() == ' ') result.pop_back();
+    return result;
+}
+
+bool project_room(GenericObject& self, std::uint32_t count) {
+    const auto current = *static_cast<const std::uint32_t*>(self.data("current_room"));
+    if (current >= count || count > text_adventure_room_capacity) return false;
+    const auto room = read_room(self, current);
+    if (room.adjacent_count > text_adventure_choices) return false;
+    std::memcpy(self.data("title"), room.label.data(), room.label.size());
+    *static_cast<std::uint32_t*>(self.data("choice_count")) = room.adjacent_count;
+    auto* labels = static_cast<char*>(self.data("choice_labels"));
+    auto* predicates = static_cast<char*>(self.data("fact_names"));
+    auto* values = static_cast<char*>(self.data("fact_values"));
+    auto* objects = static_cast<char*>(self.data("notice_labels"));
+    auto* object_counts = static_cast<std::uint32_t*>(self.data("notice_counts"));
+    const auto place_facts = [&](std::size_t index, const TextAdventureRoom& place) {
+        const auto length = text_adventure_label_bytes;
+        const auto offset = index * text_adventure_facts_per_choice * length;
+        std::memset(predicates + offset, 0, text_adventure_facts_per_choice * length);
+        std::memset(values + offset, 0, text_adventure_facts_per_choice * length);
+        std::memcpy(predicates + offset, "spans", sizeof("spans"));
+        std::memcpy(predicates + offset + length, "has", sizeof("has"));
+        std::memcpy(values + offset, place.dimensions.data(), length);
+        std::memcpy(values + offset + length, place.ground.data(), length);
+        std::memcpy(objects + index * place.objects.size(), place.objects.data(), place.objects.size());
+        object_counts[index] = place.object_count;
+    };
+    place_facts(text_adventure_scene_facts, room);
+    for (std::uint32_t i = 0; i < room.adjacent_count; ++i) {
+        if (room.adjacent[i] >= count) return false;
+        const auto next = read_room(self, room.adjacent[i]);
+        if (next.adjacent_count > text_adventure_choices) return false;
+        place_facts(i, next);
+        std::memcpy(labels + i * text_adventure_label_bytes, next.label.data(), next.label.size());
+        std::vector<std::string> names;
+        for (std::uint32_t connection = 0; connection < next.adjacent_count; ++connection) {
+            const auto id = next.adjacent[connection];
+            if (id >= count) return false;
+            if (id != current) names.emplace_back(read_room(self, id).label.data());
+        }
+        std::string destinations;
+        for (std::size_t n = 0; n < names.size(); ++n) {
+            if (n) destinations += n + 1 == names.size() ? (n == 1 ? " and " : ", and ") : ", ";
+            destinations += names[n];
+        }
+        if (names.empty()) destinations = room.label.data();
+        if (destinations.size() >= text_adventure_label_bytes) continue;
+        const auto offset = (i * text_adventure_facts_per_choice + 2) * text_adventure_label_bytes;
+        const char* relation = names.empty() ? "only connects to" : "also connects to";
+        std::memcpy(predicates + offset, relation, std::strlen(relation));
+        std::memcpy(values + offset, destinations.data(), destinations.size());
+    }
+    return true;
 }
 
 bool append_notices(GenericObject& self, std::size_t place, std::string_view room,
@@ -113,6 +186,13 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
     const TableClassField* command_field{};
     const auto* command = static_cast<const char*>(self.data("command", &command_field));
     const auto input = trim(read_text(command, command_field->count));
+    const auto room_count = *static_cast<const std::uint32_t*>(self.data("room_count"));
+    if (room_count && !project_room(self, room_count)) {
+        if (error) *error = "The House map projection is invalid";
+        return false;
+    }
+    auto& destination = *static_cast<std::int32_t*>(self.data("destination"));
+    destination = -1;
     const auto count = *static_cast<const std::uint32_t*>(self.data("choice_count"));
     if (count > text_adventure_choices) {
         if (error) *error = "Choice count exceeds the object's layout";
@@ -145,7 +225,36 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
     scene_output[0] = 0;
     std::uint32_t selection{};
     std::string paragraph;
-    if (input.empty() || input == "look") {
+    const auto verb = normalized(input);
+    if (room_count && (verb == "go" || verb.starts_with("go "))) {
+        const auto target = trim(std::string_view(verb).substr(verb.starts_with("go to ") ? 6 : 2));
+        std::vector<std::uint32_t> partial;
+        for (std::uint32_t room = 0; room < room_count; ++room) {
+            const auto place = read_room(self, room);
+            const auto name = normalized(place.label.data());
+            if (name == target) {
+                destination = static_cast<std::int32_t>(room);
+                break;
+            }
+            if (!target.empty() && name.find(target) != std::string::npos) partial.push_back(room);
+        }
+        if (destination < 0 && partial.size() == 1) destination = static_cast<std::int32_t>(partial.front());
+        if (destination < 0) {
+            paragraph = partial.empty() ? "No House place matches that name." : "Several House places match:";
+            for (const auto room : partial) {
+                paragraph += " ";
+                paragraph += read_room(self, room).label.data();
+                paragraph += ".";
+            }
+        } else if (static_cast<std::uint32_t>(destination) == *static_cast<const std::uint32_t*>(self.data("current_room"))) {
+            destination = -1;
+            paragraph = "You are already there.";
+        }
+    } else if (verb == "where") {
+        paragraph = "You are in ";
+        paragraph += static_cast<const char*>(self.data("title"));
+        paragraph += ".";
+    } else if (verb.empty() || verb == "look") {
         const auto* title = static_cast<const char*>(self.data("title"));
         const auto* relation = static_cast<const char*>(self.data("choice_relation"));
         const auto scene = read_text(title, text_adventure_label_bytes);
@@ -178,9 +287,9 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
             !capture_scene(self, text_adventure_scene_facts, count, error)) return false;
     } else {
         auto choice = input;
-        for (const std::string_view verb : {"choose ", "look at ", "examine "}) {
-            if (!input.starts_with(verb)) continue;
-            choice = trim(input.substr(verb.size()));
+        for (const std::string_view prefix : {"choose ", "look at ", "examine "}) {
+            if (!input.starts_with(prefix)) continue;
+            choice = trim(input.substr(prefix.size()));
             break;
         }
         if (choice.empty()) choice = input;
@@ -188,7 +297,7 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
         if (parsed.ec != std::errc{} || parsed.ptr != choice.data() + choice.size()) {
             selection = 0;
             for (std::uint32_t index = 0; index < count; ++index) {
-                if (label(index) != choice) continue;
+                if (normalized(label(index)) != normalized(choice)) continue;
                 if (selection) {
                     selection = 0;
                     break;
@@ -204,7 +313,8 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
             if (*static_cast<const std::uint32_t*>(self.data("narrator_enabled")) &&
                 !capture_scene(self, selection - 1, count, error)) return false;
         } else {
-            paragraph = "Choose an option by number or name, or type look.";
+            paragraph = room_count ? "Choose a place to inspect, or type go to followed by a House place."
+                                   : "Choose an option by number or name, or type look.";
         }
     }
     TableClassField const* reply_field{};
@@ -223,6 +333,10 @@ const ClassBinding& text_adventure_binding() {
         schema.identity = "text_adventure";
         schema.origin_language = "c++";
         schema.fields = {
+            {"rooms", "uint8", -1, text_adventure_room_capacity * sizeof(TextAdventureRoom)},
+            {"room_count", "uint32"},
+            {"current_room", "uint32"},
+            {"destination", "int32"},
             {"title", "uint8", -1, text_adventure_label_bytes},
             {"choice_relation", "uint8", -1, text_adventure_label_bytes},
             {"choice_count", "uint32"},

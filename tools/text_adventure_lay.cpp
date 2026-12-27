@@ -1,4 +1,5 @@
 #include "../module_library/source/tools/house/walk_collide.h"
+#include "../module_library/source/tools/house/pather.h"
 #include "nodus_headless_abi.h"
 #include "canvas_row_tool.h"
 #include "port_empty.h"
@@ -149,13 +150,20 @@ std::vector<Region> map_regions(NodusHeadlessGraph* map, const std::string& name
 }
 // For a terminal-only copy, leave just the canvas ancestry active. Saved
 // production listeners and simulation tables must never run in this copy.
-bool isolate(NodusHeadlessGraph* canvas, NodusHeadlessGraph* target) {
+struct Board {
+    NodusHeadlessGraph* canvas{};
+    int table{-1};
+    int row{-1};
+};
+
+bool isolate(NodusHeadlessGraph* canvas, NodusHeadlessGraph* target, const Board& walker, const Board& pather) {
     bool on_path = canvas == target;
     for (int table = 0; table < nodus_headless_get_module_count(canvas); ++table) {
-        bool keep = false;
+        bool keep = (canvas == walker.canvas && table == walker.table) ||
+                    (canvas == pather.canvas && table == pather.table);
         for (int row = 0; row < nodus_headless_get_module_row_count(canvas, table); ++row)
             if (auto* child = nodus_headless_row_canvas(canvas, table, row))
-                keep |= isolate(child, target);
+                keep |= isolate(child, target, walker, pather);
         if (!nodus_headless_set_module_paused(canvas, table, !keep))
             throw std::runtime_error("Cannot isolate the text terminal canvas");
         on_path |= keep;
@@ -172,6 +180,122 @@ std::string display_place(std::string_view id) {
         start = letter == ' ';
     }
     return name;
+}
+
+Board find_board(NodusHeadlessGraph* tree, const std::string& identity, std::string_view tool) {
+    Board board;
+    board.table = nodus_headless_find_place(tree, ("@" + identity).c_str(), &board.canvas);
+    if (board.canvas && board.table >= 0) {
+        for (int row = 0; row < nodus_headless_get_module_row_count(board.canvas, board.table); ++row) {
+            GP_CanvasModuleRowInfo info{};
+            char name[512]{};
+            if (nodus_headless_get_module_row(board.canvas, board.table, row, &info, name, sizeof(name)) &&
+                std::string_view(name).starts_with(tool)) {
+                board.row = row;
+                return board;
+            }
+        }
+    }
+    throw std::runtime_error("Cannot find the House board " + identity);
+}
+
+void cable(NodusHeadlessGraph* tree, const std::string& from, const std::string& to, const std::string& contract) {
+    char error[512]{};
+    int kind{};
+    const auto pair = from + " > " + to;
+    if (nodus_headless_lay_cable(tree, pair.c_str(), contract.c_str(), &kind, error, sizeof(error)) < 0)
+        throw std::runtime_error(pair + ": " + error);
+}
+
+// A saved board can predate the appended FPS ports. For an isolated lay,
+// adopt the newer native row at the same stack index with every saved setting.
+void update_board(const Board& board, const char* library) {
+    char plugin[512]{};
+    if (!nodus_headless_load_row_library(library, plugin, sizeof(plugin)))
+        throw std::runtime_error(std::string("Cannot load navigation firmware ") + library);
+    const auto count = nodus_headless_get_module_row_count(board.canvas, board.table);
+    std::vector<GP_CanvasModuleRowDesc> rows(count);
+    std::vector<std::array<char, 512>> ids(count);
+    std::vector<std::vector<std::uint8_t>> settings(count);
+    for (int row = 0; row < count; ++row) {
+        GP_CanvasModuleRowInfo info{};
+        if (!nodus_headless_get_module_row(board.canvas, board.table, row, &info, ids[row].data(), 512))
+            throw std::runtime_error("Cannot read the navigation board's stack");
+        rows[row] = {info.kind, info.tool, info.attachment_count, info.tool_origin,
+                     row == board.row ? plugin : ids[row].data()};
+        std::size_t size{};
+        nodus_headless_get_row_state(board.canvas, board.table, row, nullptr, 0, &size);
+        if (!size) continue;
+        settings[row].resize(size);
+        if (!nodus_headless_get_row_state(board.canvas, board.table, row, settings[row].data(), size, &size))
+            throw std::runtime_error("Cannot save a navigation row setting");
+    }
+    if (!nodus_headless_set_module_rows(board.canvas, board.table, rows.data(), count))
+        throw std::runtime_error("Cannot adopt the navigation board's newer stack");
+    for (int row = 0; row < count; ++row)
+        if (!settings[row].empty() && !nodus_headless_set_row_state(
+                board.canvas, board.table, row, settings[row].data(), settings[row].size()))
+            throw std::runtime_error("Cannot restore a navigation row setting");
+}
+
+void clear_navigation_contacts(NodusHeadlessGraph* tree, const Board& board, int first_pin, int count) {
+    const int first = contact(board.row, first_pin);
+    const auto overlaps = [&](int table, int port) {
+        return table == board.table && port >= first && port < first + count;
+    };
+    // In this isolated copy the compact walk row may reuse numbers that
+    // previously belonged to another actor's ports. Local edges win over
+    // tree wires at a contact, so remove those old edges before wiring Go To.
+    for (int edge = nodus_headless_get_edge_count(board.canvas) - 1; edge >= 0; --edge) {
+        GP_CanvasEdgeDesc ends{};
+        int type{};
+        if (!nodus_headless_get_edge(board.canvas, edge, &ends, &type))
+            throw std::runtime_error("Cannot inspect the isolated navigation contacts");
+        if ((overlaps(ends.a_module, ends.a_contact_idx) || overlaps(ends.b_module, ends.b_contact_idx)) &&
+            !nodus_headless_remove_edge(board.canvas, edge))
+            throw std::runtime_error("Cannot clear an old cable from an isolated navigation contact");
+    }
+    for (int wire = 0; wire < nodus_headless_wire_count(tree); ++wire) {
+        NodusHeadlessGraph *from{}, *to{};
+        int from_table{}, from_contact{}, to_table{}, to_contact{};
+        if (!nodus_headless_wire_ends(tree, wire, &from, &from_table, &from_contact, &to, &to_table, &to_contact))
+            continue;
+        if (((from == board.canvas && overlaps(from_table, from_contact)) ||
+             (to == board.canvas && overlaps(to_table, to_contact))) && !nodus_headless_set_wire_plugged(tree, wire, 0))
+            throw std::runtime_error("Cannot unplug an old navigation wire in the isolated copy");
+    }
+}
+
+void allow_idle_ticks(const Board& board) {
+    if (!nodus_headless_set_module_empty_input(board.canvas, board.table, 1))
+        throw std::runtime_error("Cannot clock the isolated navigation board");
+    for (int pin = 0; pin < GP_CANVAS_ROW_PORT_STRIDE; ++pin) {
+        const int port = contact(board.row, pin);
+        int policy{};
+        if (nodus_headless_get_port_empty(board.canvas, board.table, port, &policy, nullptr) &&
+            (policy == nodus::kPortEmptyAny || policy == nodus::kPortEmptyWait) &&
+            !nodus_headless_set_port_empty(board.canvas, board.table, port, nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot leave inactive input optional on the isolated navigation board");
+    }
+}
+
+studio::navigation::Card isolated_pather(const Board& board) {
+    std::size_t size{};
+    nodus_headless_get_row_state(board.canvas, board.table, board.row, nullptr, 0, &size);
+    std::vector<std::uint8_t> bytes(size);
+    if (!nodus_headless_get_row_state(board.canvas, board.table, board.row, bytes.data(), bytes.size(), &size))
+        throw std::runtime_error("Cannot read the House PATHER card");
+    MemoryInputArchive archive(bytes);
+    studio::navigation::Card card;
+    if (!card.deserialize(archive)) throw std::runtime_error("Cannot deserialize the House PATHER card");
+    // This copy runs the walker with its authored geometry and live door
+    // reports. The camera that publishes pose backups is paused in this copy.
+    card.live_pose_backup = false;
+    MemoryOutputArchive settings;
+    if (!card.serialize(settings) ||
+        !nodus_headless_set_row_state(board.canvas, board.table, board.row, settings.bytes.data(), settings.bytes.size()))
+        throw std::runtime_error("Cannot configure the isolated House PATHER card");
+    return card;
 }
 
 studio::WalkCollideSettings read_walker(NodusHeadlessGraph* root, const char* identity) {
@@ -304,12 +428,12 @@ CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc < 7 || argc > 10) {
+    if (argc < 7 || argc > 12 || argc == 11) {
         std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity [walk board identity [narrator eth0 localhost port]]\n");
         return 2;
     }
     const int port = localhost_port(argv[4]);
-    const int eth_port = argc == 10 ? localhost_port(argv[9]) : 0;
+    const int eth_port = argc >= 10 && std::string_view(argv[9]) != "0" ? localhost_port(argv[9]) : 0;
     if (eth_port == port) throw std::runtime_error("Terminal and eth0 need distinct localhost ports");
     if (std::filesystem::exists(argv[2]) || std::filesystem::exists(std::string(argv[2]) + ".modules"))
         throw std::runtime_error("Output canvas or sidecar already exists");
@@ -333,7 +457,19 @@ int main(int argc, char** argv) try {
     const auto count = crossings ? walking.neighbors[walking.at].size() : regions.size();
     if (count > text_adventure_choices)
         throw std::runtime_error("The map choices do not fit the text adventure object");
-    if (crossings && !isolate(graph.get(), canvas))
+    Board walk_board, pather_board;
+    std::string walk_id, pather_id;
+    if (place_geometry) {
+        walk_id = argv[8];
+        pather_id = walk_id.substr(0, walk_id.rfind('.')) + ".pather";
+        walk_board = find_board(graph.get(), walk_id, "walk_collide");
+        pather_board = find_board(graph.get(), pather_id, "pather");
+        if (argc == 12) {
+            update_board(walk_board, argv[10]);
+            update_board(pather_board, argv[11]);
+        }
+    }
+    if (crossings && !isolate(graph.get(), canvas, walk_board, pather_board))
         throw std::runtime_error("Cannot locate terminal canvas in the isolated copy");
 
     auto* machine = add_machine(canvas);
@@ -380,23 +516,12 @@ int main(int argc, char** argv) try {
         write(names + offset, predicate);
         write(values + offset, value);
     };
-    const auto describe_geometry = [&](std::size_t index, int place) {
-        const auto span = footprint(walker, walking.ids[place]).span;
-        fact(index, 0, "spans", "about " + metres(span[0]) + " metres across and " +
-             metres(span[2]) + " metres deep");
-        if (span[1] < 0.05)
-            fact(index, 1, "has", "a nearly level walking surface");
-        else
-            fact(index, 1, "has", "about " + metres(span[1]) + " metres between its lowest and highest footing");
-    };
-    if (place_geometry) describe_geometry(text_adventure_scene_facts, walking.at);
-    for (std::size_t index = 0; index < count; ++index) {
+    for (std::size_t index = 0; !place_geometry && index < count; ++index) {
         auto* label = labels + index * text_adventure_label_bytes;
         if (crossings) {
             const int place = walking.neighbors[walking.at][index];
             write(label, walking.names[place]);
             add_room_objects(index, place);
-            if (place_geometry) describe_geometry(index, place);
             std::vector<std::string_view> others;
             for (const int neighbor : walking.neighbors[place])
                 if (neighbor != walking.at) others.push_back(walking.names[neighbor]);
@@ -418,6 +543,48 @@ int main(int argc, char** argv) try {
             fact(index, 1, "spans", region.extents);
         }
     }
+    if (place_geometry) {
+        // The isolated text seat uses only the local player. The old saved
+        // board's other actor seats would leave the appended FPS pins outside
+        // the row's available contact span.
+        auto local_walker = walker;
+        local_walker.actors.clear();
+        local_walker.keyed_live_actors = false;
+        MemoryOutputArchive walk_settings;
+        if (!local_walker.serialize(walk_settings) ||
+            !nodus_headless_set_row_state(walk_board.canvas, walk_board.table, walk_board.row,
+                                         walk_settings.bytes.data(), walk_settings.bytes.size()))
+            throw std::runtime_error("Cannot configure the isolated local Walk / Collide seat");
+        clear_navigation_contacts(graph.get(), walk_board,
+            studio::WalkCollideTool::configured_port_count(local_walker) - 3, 3);
+        clear_navigation_contacts(graph.get(), pather_board, 20, 3);
+        const auto card = isolated_pather(pather_board);
+        if (card.rooms.size() > text_adventure_room_capacity || card.rooms.size() > walking.ids.size())
+            throw std::runtime_error("The House map does not fit the text adventure");
+        for (std::size_t index = 0; index < card.rooms.size(); ++index) {
+            if (walking.ids[index] != card.rooms[index].name)
+                throw std::runtime_error("PATHER and the House traversal disagree on room " + std::to_string(index));
+            TextAdventureRoom room;
+            write(room.label.data(), walking.names[index]);
+            const auto span = footprint(walker, walking.ids[index]).span;
+            write(room.dimensions.data(), "about " + metres(span[0]) + " metres across and " + metres(span[2]) + " metres deep");
+            write(room.ground.data(), span[1] < .05 ? "a nearly level walking surface" :
+                 "about " + metres(span[1]) + " metres between its lowest and highest footing");
+            const auto objects = room_objects(canvas, static_cast<int>(index));
+            const auto& neighbors = walking.neighbors[index];
+            if (neighbors.size() > room.adjacent.size() || objects.size() > text_adventure_objects_per_place)
+                throw std::runtime_error("House room exceeds the text projection capacity");
+            room.adjacent_count = static_cast<std::uint32_t>(neighbors.size());
+            std::copy(neighbors.begin(), neighbors.end(), room.adjacent.begin());
+            room.object_count = static_cast<std::uint32_t>(objects.size());
+            for (std::size_t object = 0; object < objects.size(); ++object)
+                write(room.objects.data() + object * text_adventure_label_bytes, objects[object]);
+            auto* data = static_cast<char*>(field("rooms"));
+            std::memcpy(data + index * sizeof(room), &room, sizeof(room));
+        }
+        *static_cast<std::uint32_t*>(field("room_count")) = static_cast<std::uint32_t>(card.rooms.size());
+        *static_cast<std::uint32_t*>(field("current_room")) = static_cast<std::uint32_t>(walking.at);
+    }
     const int adventure_row = bind(machine, adventure, argv[5]);
     int peer_row{};
     const int peer = stream_board(machine, "Text adventure/terminal", 360, argv[6],
@@ -436,6 +603,24 @@ int main(int argc, char** argv) try {
             throw std::runtime_error("Cannot configure the narrator reply port");
         wire(machine, {adventure, contact(adventure_row, 2), eth, contact(eth_row, 0)}, sizeof(TextAdventureNarration));
         wire(machine, {eth, contact(eth_row, 1), adventure, contact(adventure_row, 3)}, sizeof(TextAdventureReply));
+    }
+    if (place_geometry) {
+        const auto walk = "@" + walk_id + "." + std::to_string(walk_board.row) + ":";
+        const auto path = "@" + pather_id + "." + std::to_string(pather_board.row) + ":";
+        const auto text = "@Text adventure/faculty." + std::to_string(adventure_row) + ":";
+        const auto contract = [](std::size_t bytes) {
+            return "bytes " + std::to_string(bytes) + " slots 1 empty skip";
+        };
+        cable(graph.get(), walk + "FPS navigation", path + "FPS navigation", contract(sizeof(studio::navigation::Position)) + " keep 1");
+        cable(graph.get(), text + "FPS destination", path + "FPS destination", contract(sizeof(studio::navigation::FpsDestination)));
+        cable(graph.get(), path + "FPS route", walk + "FPS route", "bytes 8 slots 1 type abstract-tensor empty skip");
+        cable(graph.get(), walk + "FPS result", text + "FPS result", contract(sizeof(studio::navigation::JourneyResult)));
+        allow_idle_ticks(walk_board);
+        allow_idle_ticks(pather_board);
+        if (!nodus_headless_set_module_empty_input(machine, adventure, 1) ||
+            !nodus_headless_set_port_empty(machine, adventure, contact(adventure_row, 0), nodus::kPortEmptySkip) ||
+            !nodus_headless_set_port_empty(machine, adventure, contact(adventure_row, 5), nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot configure the House movement receipt port");
     }
     if (!nodus_headless_save_file(graph.get(), argv[2])) throw std::runtime_error("Cannot save terminal canvas");
     std::printf("Text adventure object bound in %s, terminal on 127.0.0.1:%d\n", map_name.c_str(), port);

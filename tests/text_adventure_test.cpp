@@ -78,5 +78,22 @@ int main() {
         std::cerr << "Empty place notice appeared on a missed roll: " << paragraph << '\n';
         return 1;
     }
+    std::array<TextAdventureRoom, 3> rooms{};
+    write(rooms[0].label.data(), "Rear Path");
+    write(rooms[1].label.data(), "West Courtyard");
+    write(rooms[2].label.data(), "East Courtyard");
+    rooms[0].adjacent[0] = 1;
+    rooms[0].adjacent_count = 1;
+    rooms[1].adjacent[0] = 0;
+    rooms[1].adjacent_count = 1;
+    std::memcpy(table->field("rooms"), rooms.data(), sizeof(rooms));
+    *static_cast<std::uint32_t*>(table->field("room_count")) = 3;
+    const auto* destination = static_cast<const std::int32_t*>(table->field("destination"));
+    if (!ask("go to EAST courtyard", 0, "") || *destination != 2 ||
+        !ask("where", 0, "You are in Rear Path.") ||
+        !ask("go to courtyard", 0, "Several House places match: West Courtyard. East Courtyard.")) {
+        std::cerr << "Map-wide place resolution or observed location failed: " << paragraph << '\\n';
+        return 1;
+    }
     std::cout << "Text adventure dispatched through the object bound to the table's shared fields\n";
 }

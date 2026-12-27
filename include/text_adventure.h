@@ -21,6 +21,18 @@ struct TextAdventureOrder {
 };
 
 inline constexpr std::size_t text_adventure_state_bytes = 16384;
+inline constexpr std::size_t text_adventure_room_capacity = 64;
+
+struct TextAdventureRoom {
+    std::array<char, text_adventure_label_bytes> label{};
+    std::array<char, text_adventure_label_bytes> dimensions{};
+    std::array<char, text_adventure_label_bytes> ground{};
+    std::array<std::uint32_t, text_adventure_choices> adjacent{};
+    std::uint32_t adjacent_count{};
+    std::array<char, text_adventure_objects_per_place * text_adventure_label_bytes> objects{};
+    std::uint32_t object_count{};
+};
+
 
 struct TextAdventureNarration {
     std::uint64_t ticket{};
