@@ -82,9 +82,11 @@ extern "C" __declspec(dllexport) void row_entry(void** buffers, int64_t* extents
     auto* input = static_cast<double*>(buffers[0]);
     auto* workspace = static_cast<double*>(buffers[1]);
     auto* output = static_cast<double*>(buffers[2]);
+    auto* second = static_cast<double*>(buffers[3]);
     for (int64_t i = 0; i < extents[0]; ++i) {
         workspace[i] = input[i] * 3.0;
         output[i] = workspace[i] + 2.0;
+        second[i] = workspace[i] - 2.0;
     }
 }
 // A row with bytes ports, an int64 for each byte: `front`, the first of them; `twice`, each and 1, in memory of its own.
@@ -134,9 +136,11 @@ extern "C" __declspec(dllexport) void bytes_release(void** buffers) { delete[] *
         "VALUE INPUT \"%t1\" \"f64\" 1 3\n"
         "VALUE WORKSPACE \"%t2\" \"f64\" 1 3\n"
         "VALUE OUTPUT \"%t3\" \"f64\" 1 3\n"
+        "VALUE OUTPUT \"%t4\" \"f64\" 1 3\n"
         "BUFFER \"%t1\"\n"
         "BUFFER \"%t2\"\n"
         "BUFFER \"%t3\"\n"
+        "BUFFER \"%t4\"\n"
         "EXTENT \"%t1\" 0\n") ||
         !write_text(product / "nodus-row-tool-product.json",
                     "{\n  \"schema\": \"nodus-turing-row-tool-product-v1\",\n"
@@ -197,7 +201,7 @@ extern "C" __declspec(dllexport) void bytes_release(void** buffers) { delete[] *
     }
 
     auto tool = tool_registry_global().create(loaded_id);
-    if (!tool || tool->port_spec(0).count != 1 || tool->port_spec(1).count != 1) {
+    if (!tool || tool->port_spec(0).count != 1 || tool->port_spec(1).count != 2) {
         std::cerr << "loaded row tool was not registered\n";
         return 1;
     }
@@ -211,12 +215,17 @@ extern "C" __declspec(dllexport) void bytes_release(void** buffers) { delete[] *
     ToolStackContext stack{};
     stack.stack.raw = &raw;
     tool->execute_stack(stack);
-    nodus::tensors::AbstractTensorHandle output{};
+    nodus::tensors::AbstractTensorHandle output{}, second{};
     std::vector<double> values;
-    const bool numeric_ok = raw_stack_pop_abstract_tensor(raw, output) &&
+    const bool got_outputs = raw_stack_pop_abstract_tensor(raw, output) &&
+                             raw_stack_pop_abstract_tensor(raw, second);
+    const bool numeric_ok = got_outputs &&
                             tensor_values(output.id, &values) &&
-                            equal(values, {5.0, -4.0, 14.0});
+                            equal(values, {5.0, -4.0, 14.0}) &&
+                            tensor_values(second.id, &values) &&
+                            equal(values, {1.0, -8.0, 10.0});
     if (output.id) nodus_tensor_destroy(output.id);
+    if (second.id) nodus_tensor_destroy(second.id);
     if (input) nodus_tensor_destroy(input);
     raw_stack_free_mask(raw);
     tool->shutdown();
