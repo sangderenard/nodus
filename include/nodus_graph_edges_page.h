@@ -5,7 +5,11 @@
 #pragma once
 namespace house_load {
 // Several literals: MSVC takes at most 16,380 bytes in one.
-inline constexpr const char* graph_edges_page = R"JS(
+inline constexpr const char* graph_edges_page = "const GRAPH_GEOMETRY_WASM='"
+#include "nodus_graph_geometry_wasm.inc"
+"';\n" R"JS(
+const graphGeometry = new WebAssembly.Instance(new WebAssembly.Module(
+  Uint8Array.from(atob(GRAPH_GEOMETRY_WASM), c => c.charCodeAt(0)))).exports;
 // ---- Edges: the binary tree of canvases and tables, every metered path drawn along its branches by a shader --------
 // An edge is [from,to] or, metered, [from,to,contact,contact,R]; a wire [fc,fm,tc,tm] or [...,contact,contact,R].
 const EMPTY=['as the table','zero','wait','hold','skip','any'];
@@ -23,7 +27,7 @@ function mix(x,stops){ x=Math.max(0,Math.min(1,x));
 const css=c=>'rgb('+c.map(v=>Math.round(v)).join(',')+')';
 const metric=n=>n>=1e9?(n/1e9).toFixed(1)+'G':n>=1e6?(n/1e6).toFixed(1)+'M':n>=1e3?(n/1e3).toFixed(1)+'k':n>=100||n===Math.round(n)?n.toFixed(0):n.toFixed(1);
 // A contact's name: a row port is 20000 + row*64 + port; below that it is the row's own cell.
-function port(t,c){ const row=c>=20000?Math.floor((c-20000)/64):c, pin=c>=20000?':'+(c-20000)%64:'';
+function port(t,c){ const row=c>=20000?Math.min(Math.max(0,(t.rows||[]).length-1),Math.floor((c-20000)/64)):c, pin=c>=20000?':'+((c-20000)-row*64):'';
   return (t.rows&&t.rows[row]?t.rows[row].replace(/_ver_.*/,''):'row '+row)+pin; }
 function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
   const add=(a,b,ca,cb,r,wire,canvas,index,plugged=1,link=false)=>{ if(!a||!b||!r) return; const run=(a.inst||b.inst||p).run||0, per=v=>run>0?v/run:0;
@@ -213,13 +217,13 @@ function nameSwitches(bar,before){ const box=document.createElement('span'); box
 // The roots, each canvas's one way in and out, packed at the middle of their instance as the nucleus of an atom: the top canvas's own in
 // the middle and the others around it, on a close-packed lattice. `through`: its canvas only hands what comes in straight out again.
 const isRoot=t=>t.name==='ROOT'||t.name.endsWith('/ROOT');
-function nucleus(p,lay){ const cells=[]; for(let x=-6;x<=6;x++) for(let y=-6;y<=6;y++) for(let z=-6;z<=6;z++) if(!((x+y+z)&1)) cells.push([x,y,z].map(v=>v*Math.SQRT2));
-  cells.sort((a,b)=>Math.hypot(...a)-Math.hypot(...b)||a[2]-b[2]||a[1]-b[1]||a[0]-b[0]); const by=new Map();
+function nucleus(p,lay){ const by=new Map();
   p.canvases.forEach((c,i)=>c.tables.forEach((t,m)=>{ const x=isRoot(t)&&lay.leaf.get(t.key); if(!x) return; const ball=x.on||ORIGIN; if(!by.has(ball)) by.set(ball,[]);
     x.through=c.edges.some(e=>e[0]===m&&e[1]===m)&&!c.edges.some(e=>(e[0]===m)!==(e[1]===m)); by.get(ball).push(x); }));
-  by.forEach((xs,ball)=>{ const count=Math.min(xs.length,cells.length), reach=1+.96*Math.hypot(...cells[count-1]);
-    const s=.94*ball.r*MIN_CORE_RADIUS/reach;
-    xs.slice(0,count).forEach((x,i)=>{ x.core=s; x.out=i?cells[i]:[.6,.5,.62]; x.p=cells[i].map((v,k)=>ball.c[k]+v*s*.96); }); }); }
+  by.forEach((xs,ball)=>{ const count=Math.min(xs.length,graphGeometry.nodus_graph_nucleus_count());
+    const s=graphGeometry.nodus_graph_nucleus_radius(count,ball.r);
+    xs.slice(0,count).forEach((x,i)=>{ const cell=[0,1,2].map(k=>graphGeometry.nodus_graph_nucleus_point(i,k));
+      x.core=s; x.out=i?cell:[.6,.5,.62]; x.p=cell.map((v,k)=>ball.c[k]+v*s*.96); }); }); }
 // The curves of this graph: made once, and again only when its tables or cables change.
 // Which tables and cables are asleep inside a unit, and which have only just gone in or come out, is kept from one shape to
 // the next, so those move and the rest stay where they are.

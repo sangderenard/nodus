@@ -502,11 +502,20 @@ int HouseBuild::flow(NodusHeadlessGraph* canvas, int t, const std::string& kind,
     return row(canvas, t, kind, flow_state(condition, expect));
 }
 
-Bytes flow_state(const std::string& condition, std::uint32_t expect) {
-    Bytes b;   // flow_row.h: 'NFLW' v1, condition, expect, case, loop, commits (none)
+Bytes flow_state(const std::string& condition, std::uint32_t expect,
+                 const std::vector<std::pair<std::string, std::string>>& initial_commits) {
+    Bytes b;   // flow_row.h: 'NFLW' v1, condition, expect, case, loop, commits.
     put(b, 0x574C464Eu); put(b, 1u); put(b, std::uint32_t(condition.size()));
     b.insert(b.end(), condition.begin(), condition.end());
-    put(b, expect); put(b, 0.0); put(b, 0u); put(b, 0u); put(b, 0u);
+    put(b, expect); put(b, 0.0); put(b, 0u);
+    put(b, std::uint32_t(initial_commits.size()));
+    for (const auto& [destination, source] : initial_commits) {
+        for (const auto* field : {&destination, &source}) {
+            put(b, std::uint32_t(field->size()));
+            b.insert(b.end(), field->begin(), field->end());
+        }
+    }
+    put(b, 0u);  // No commits on the loop's back edge.
     return b;
 }
 

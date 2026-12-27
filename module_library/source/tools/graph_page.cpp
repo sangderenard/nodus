@@ -262,12 +262,20 @@ private:
     }
     void reply(Visit& v) {
         const auto text = [](std::string s) { return std::make_shared<const std::string>(std::move(s)); };
+        static constexpr auto vertex =
+#include "nodus_graph_edges_vs.inc"
+            ;
+        static constexpr auto fragment = "precision highp float;\n"
+#include "nodus_graph_edges_fs.inc"
+            ;
         const auto first = v.head.substr(0, v.head.find("\r\n"));
         if (first.rfind("GET ", 0)) return say(v, "405 Method Not Allowed", "application/json", text("{\"error\":\"This page only shows\"}"));
         std::string target = first.substr(4, first.find(' ', 4) - 4), query;
         if (const auto q = target.find('?'); q != std::string::npos) { query = "&" + target.substr(q + 1); target.resize(q); }
         const auto ends = [&](const std::string& end) { return target.size() >= end.size() && !target.compare(target.size() - end.size(), end.size(), end); };
         if (ends("/api/graph")) return reading(v, query);
+        if (target == "/graph-shader/edge.vert") return say(v, "200 OK", "text/plain; charset=utf-8", text(vertex));
+        if (target == "/graph-shader/edge.frag") return say(v, "200 OK", "text/plain; charset=utf-8", text(fragment));
         if (target == "/graph-data") return samples(v, query);
         if (ends("/graph") || target == "/") return say(v, "200 OK", "text/html; charset=utf-8", page_);
         say(v, "404 Not Found", "application/json", text("{\"error\":\"Not here\"}"));

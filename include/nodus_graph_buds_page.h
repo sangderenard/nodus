@@ -58,10 +58,10 @@ function openingOf(p,lay,t,contact){ if(!p.openings){ p.openings=new Map(); grou
 const goldOf=p=>{ const s=new Set(); groupsOf(p).forEach(g=>{ if(g.unit){ s.add(g.unit); if(!g.shell) g.tables.forEach(t=>s.add(t)); } }); kitsOf(p).forEach(g=>{ if(g.kit.handed) g.tables.forEach(t=>s.add(t)); }); return s; };
 // A unit's shell. The sphere's band is taken as a grid; the cells its tables lie on are the part it covers. Its rim is
 // where those end, and lighter ribs go over them, round and across.
-function shellOf(g,p,lay,ball){ const strips=[], NL=180, NB=12, L0=-Math.PI/2, dl=2*Math.PI/NL, db=2*BAND/NB, on=new Uint8Array(NL*NB), R=ball.r*(1+SHELL_OFF), put=(l,b,r=R)=>plus(ball.c,[Math.cos(b)*Math.cos(l),Math.cos(b)*Math.sin(l),Math.sin(b)],r);
-  const cell=(l,b)=>Math.max(0,Math.min(NL-1,Math.floor((l-L0)/dl)))*NB+Math.max(0,Math.min(NB-1,Math.floor((b+BAND)/db)));
-  g.tables.concat(g.holders).forEach(t=>{ const x=lay.leaf.get(t.key), [l0,l1,b0,b1]=x.box; on[cell((l0+l1)/2,(b0+b1)/2)]=1;
-    for(let i=Math.ceil((l0-L0)/dl-.5);L0+(i+.5)*dl<l1&&i<NL;i++) for(let j=Math.ceil((b0+BAND)/db-.5);-BAND+(j+.5)*db<b1&&j<NB;j++) if(i>=0&&j>=0) on[i*NB+j]=1; });
+function shellOf(g,p,lay,ball){ const strips=[], NL=180, NB=12, L0=-Math.PI/2, dl=2*Math.PI/NL, db=2*BAND/NB, R=ball.r*(1+SHELL_OFF), put=(l,b,r=R)=>plus(ball.c,[Math.cos(b)*Math.cos(l),Math.cos(b)*Math.sin(l),Math.sin(b)],r);
+  const on=new Uint8Array(graphGeometry.memory.buffer,graphGeometry.nodus_graph_shell_mask(),NL*NB);
+  on.fill(0);
+  g.tables.concat(g.holders).forEach(t=>graphGeometry.nodus_graph_shell_patch(...lay.leaf.get(t.key).box,BAND));
   const has=(i,j)=>j>=0&&j<NB&&on[((i+NL)%NL)*NB+j]===1, line=(pts,f0,f1,col,w)=>strips.push({pts,b0:.05+.8*f0,b1:.05+.8*f1,col,w0:w,w1:w}), DIM=GOLD.map(v=>v*.72);
   // `kind`: 0 nothing here, 1 a rib, 2 the rim. Runs of one kind are one strip.
   const runs=(n,kind,at,f)=>{ for(let i=0;i<n;){ const k=kind(i); if(!k){ i++; continue; } let e=i+1; while(e<n&&kind(e)===k&&e-i<30) e++; const pts=[]; for(let q=i;q<=e;q++) pts.push(at(q)); if(pts.length<3) pts.splice(1,0,pts[0].map((v,d)=>(v+pts[1][d])/2)); line(pts,f(i),f(e),k===2?GOLD:DIM,k===2?2.6:1); i=e; } };
