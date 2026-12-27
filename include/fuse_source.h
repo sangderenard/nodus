@@ -109,7 +109,8 @@ inline bool look_outside(const fs::path& file, const fs::path& repo, Outside& ou
             const std::string name = std::regex_search(since, m, opening) ? m[1].str() : std::string();
             std::string whole;
             for (const auto& o : open) if (!o.empty()) whole += o + "::";
-            if (!name.empty()) {                                         // and each one above it: a::b sees what is in a
+            // A member of an unnamed namespace has no global namespace to import.
+            if (!name.empty() && std::find(open.begin(), open.end(), std::string{}) == open.end()) {
                 const std::string full = whole + name;
                 for (size_t at = full.find("::"); at != std::string::npos; at = full.find("::", at + 2)) out.spaces.insert(full.substr(0, at));
                 out.spaces.insert(full);
@@ -162,7 +163,10 @@ inline std::string source_of(const Group& g, const fs::path& checkout, std::stri
     const auto repo = fs::canonical(checkout, error);
     if (error) { why = "Cannot resolve the fusing checkout " + checkout.generic_string(); return {}; }
     std::ostringstream o;
-    o << "// Several tables as one row (include/fused_rows.h). Written by nodus_headless_fuse_tables; made again, not edited.\n#include \"fused_rows.h\"\n\n";
+    o << "// Several tables as one row (include/fused_rows.h). Written by nodus_headless_fuse_tables; made again, not edited.\n";
+    // Some member rows include Windows headers before others use sockets.
+    o << "#if defined(_WIN32)\n#ifndef NOMINMAX\n#define NOMINMAX\n#endif\n#include <winsock2.h>\n#include <ws2tcpip.h>\n#endif\n";
+    o << "#include \"fused_rows.h\"\n\n";
     std::set<std::string> units;
     for (size_t i = 0; i < g.sources.size(); ++i) {
         Outside out;
