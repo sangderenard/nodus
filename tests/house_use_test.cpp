@@ -10,6 +10,9 @@
 #include "house/avatar_circulation.h"
 #include "house/vcr_capture.h"
 #include "house/inventory.h"
+#include "canvas_abi.h"
+#include "platform_library.h"
+#include "table_flow.h"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -19,12 +22,122 @@
 #include <map>
 #include <memory>
 #include <fstream>
+#include <filesystem>
+#include <iomanip>
+#include <sstream>
 
 using namespace studio;
 using namespace studio::machines;
 using house_test::Ports;
 
 namespace {
+void wide_walker_vertical(const std::filesystem::path& scene) {
+    using Columns = std::map<std::string, double>;
+    Columns fields;
+    ToolTableObject table{};
+    table.host = &fields;
+    table.field = [](void* host, const char* name, std::uint64_t* count, const char** storage) -> void* {
+        *count = 1;
+        *storage = "float64";
+        return &(*static_cast<Columns*>(host))[name];
+    };
+
+    WalkCollideSettings config;
+    config.loop_end = true;
+    config.separate_bake = true;
+    config.driven = {0};
+    config.world.curtains.resize(1);
+    config.world.curtains.front().socket = 1;
+    config.world.poses = {identity};
+    config.eye = {0., WalkActor::eye_height, 0.};
+    config.target = {1., WalkActor::eye_height, 0.};
+    config.authored_eye = WalkActor::eye_height;
+    config.world.minimum = {-5., 0., -5.};
+    config.world.maximum = {5., 6., 5.};
+    config.world.jump_speed = 4.;
+    config.world.surfaces.push_back({{-3.,0.,-3.},{6.,0.,0.},{0.,0.,6.}});
+    config.places.push_back({"test floor", config.world.surfaces});
+    for (int i = 0; i < 5; ++i) config.actors.push_back({"NN-" + std::to_string(i + 1), config.eye, 0});
+
+    std::ifstream source(scene);
+    std::vector<std::string> inputs, outputs;
+    std::string library, symbol, line;
+    while (std::getline(source, line)) {
+        std::istringstream record(line);
+        std::string kind, name;
+        record >> kind;
+        if (kind == "physics") record >> std::quoted(library) >> std::quoted(symbol);
+        else if (!library.empty() && kind == "input") {
+            double value{};
+            assert(record >> name >> value);
+            config.world.physics_in.emplace(name, inputs.size());
+            inputs.push_back(name);
+            config.world.inputs.push_back(value);
+        } else if (!library.empty() && kind == "output") {
+            assert(record >> name);
+            config.world.physics_out.emplace(name, outputs.size());
+            outputs.push_back(name);
+            config.world.outputs.push_back(0.);
+        } else if (!outputs.empty()) break;
+    }
+    assert(!inputs.empty() && !outputs.empty());
+    auto* module = platform_library_open((scene.parent_path() / library).string().c_str());
+    assert(module);
+    const auto solve = reinterpret_cast<void(*)(const double*, double*)>(platform_library_symbol(module, symbol.c_str()));
+    assert(solve);
+
+    MemoryOutputArchive bytes;
+    assert(config.serialize(bytes));
+    MemoryInputArchive saved(bytes.bytes);
+    WalkCollideTool walker;
+    assert(walker.deserialize(saved) && walker.flow_role() == ToolFlow::End);
+    assert(walker.row_port_count() == 67 && gp_canvas_row_port_span(7, 8, 67) == 67);
+    assert(std::string(walker.row_port(64).name) == "FPS navigation");
+    assert(std::string(walker.row_port(65).name) == "FPS route");
+    assert(std::string(walker.row_port(66).name) == "FPS result");
+
+    const std::vector<ToolFlow> roles{ToolFlow::Loop, ToolFlow::Break, ToolFlow::If, ToolFlow::None,
+                                      ToolFlow::End, walker.flow_role()};
+    Ports ports;
+    ports.available[5] = ports.available[WalkCollideTool::state_pin] = true;
+    double highest = config.eye[1], eye = highest;
+    std::vector<double> in(inputs.size()), out(outputs.size());
+    for (int tick = 1; tick <= 90; ++tick) {
+        ports.send(4, WalkOrder{tick, {WalkOperation::walk, {1./60., 0., 0., tick == 1 ? double(signals::player_jump) : 0.}}});
+        TableFlow flow;
+        assert(flow.pair(roles, {}, {}, nullptr));
+        int laws = 0;
+        int visits = 0;
+        for (int row = 0; row < int(roles.size());) {
+            assert(++visits < 25);
+            const int arrival = flow.arrival_at(row);
+            bool taken = true;
+            if (row == 0 && arrival == 0) fields["walk_done"] = fields["walk_physics_ask"] = 0.;
+            if (row == 1) taken = fields["walk_done"] != 0.;
+            if (row == 2) taken = fields["walk_physics_ask"] != 0.;
+            if (row == 3) {
+                ++laws;
+                for (std::size_t i = 0; i < inputs.size(); ++i) in[i] = fields[inputs[i]];
+                solve(in.data(), out.data());
+                for (std::size_t i = 0; i < outputs.size(); ++i) fields[outputs[i]] = out[i];
+            }
+            if (row == 5) ports.run(walker, &table);
+            row = flow.after(row, taken, 0., int(roles.size()));
+        }
+        assert(laws == 1 && ports.take<WalkReceipt>(5).ticket == tick);
+        assert(fields["walk_physics_ask"] == 0.);
+        if (!ports.outputs[WalkCollideTool::state_pin].empty()) {
+            const auto state = ports.take<std::uint64_t>(WalkCollideTool::state_pin);
+            assert(nodus_tensor_read(state, sizeof(double), &eye, sizeof(eye)) == sizeof(eye));
+            nodus_tensor_destroy(state);
+        }
+        highest = std::max(highest, eye);
+    }
+    assert(highest > config.eye[1] + .2 && std::abs(eye - config.eye[1]) < .02);
+    std::printf("Wide walker handled 90 turns of native gravity and returned to the floor.\n");
+    platform_library_close(module);
+}
+
 void input_press() {
     auto antenna=std::unique_ptr<ITool>(make_sdl_input());
     auto controller=std::unique_ptr<ITool>(make_game_controller());
@@ -877,6 +990,10 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
 }
 
 int main(int argc,char** argv) {
+    if (argc == 3 && std::string_view(argv[1]) == "--walker-law") {
+        wide_walker_vertical(argv[2]);
+        return 0;
+    }
     input_press();
     signs_toggle();
     fire_input();
