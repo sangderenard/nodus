@@ -164,7 +164,8 @@ void wire_rocker_circuits(HouseBuild&);
 // The place of the table that holds `board`'s supply outlet: a canvas port of its power machine, "" when it has none.
 std::string mains_source(HouseBuild&, const std::string& board);
 // A flow row's settings (flow_row.h 'NFLW' v1) on a table-object field, as HouseBuild::flow lays them.
-Bytes flow_state(const std::string& condition, std::uint32_t expect);
+Bytes flow_state(const std::string& condition, std::uint32_t expect,
+                 const std::vector<std::pair<std::string, std::string>>& initial_commits = {});
 
 // A table's own timing card, the standard card a socketed board has (build_timing.cpp): `timed_class` is the table's class
 // text with the card's fields and the step field "dt" added; `lay_timing_card` appends the card's rows to the table (after its

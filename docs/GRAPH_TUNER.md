@@ -118,6 +118,16 @@ The Meowdoku website and the head's F9 display must present the same graph with 
 should be a configurable capability of that display. On December 26 the owner reported two parity regressions.
 The web display omits clone shells, and F9 omits the nucleus of home nodes.
 
+The root lattice, nucleus sizing, and shell coverage now use `include/nodus_graph_geometry.h`.
+Native F9 includes this code directly. `python tools/build_graph_geometry.py --clang <clang>` embeds the
+WebAssembly build in the web page. The graph-page row also serves the shared edge shader sources as
+`graph-shader/edge.vert` and `graph-shader/edge.frag`. The Meowdoku proxy exposes these under
+`/marble-studio/`.
+
+The signed-in own-graph feed includes local clone shell progress. Graph actions sent from the Meowdoku
+web console require the Meowdoku admin role and the Nodus editing capability. The browser and head
+still have separate presentation and interaction code outside these shared geometry and shader functions.
+
 GPU dispatch can adapt render quality to load through the tensor state's job budget. A nonzero budget lets the library
 use worker completion times and outstanding orders to pick a faster level for programs that declare levels. A zero budget
 leaves level selection to the configured quality policy. House maps lay the live Phong frame with a 30 fps deadline by

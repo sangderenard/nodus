@@ -1407,7 +1407,7 @@ void lay_go_to(HouseBuild& h,NodusHeadlessGraph* head,const std::string& board) 
     if (walkers.size()!=1) throw std::runtime_error("Go To needs one Walk / Collide board");
     const auto walk=word(walkers.front(),"Walk / Collide board");
     const auto pather="@"+walk.substr(0,walk.rfind('.'))+".pather.pather:";
-    const auto walker="@"+walk+".walk_collide:";
+    const auto connector="@"+walk+"/Go To connector.0:";
     const auto go="@"+board+".go_to:";
     constexpr auto tensor="bytes 8 slots 1 type abstract-tensor empty skip";
     const auto position=cable_text(sizeof(Position),1)+" keep 1 empty skip medium fiber";
@@ -1418,11 +1418,11 @@ void lay_go_to(HouseBuild& h,NodusHeadlessGraph* head,const std::string& board) 
     const std::string link="@Native head Go To.tcp_byte_stream:";
     h.cable(link+"receive > "+go+"select",order);
     h.cable(go+"order > "+pather+"FPS destination",order);
-    h.cable(walker+"FPS navigation > "+go+"position",position);
+    h.cable(connector+"fps_position > "+go+"position",position);
     h.cable(go+"observation > "+pather+"FPS navigation",position);
     h.cable(pather+"FPS route > "+go+"plan",std::string(tensor)+" medium fiber");
-    h.cable(go+"route > "+walker+"FPS route",std::string(tensor)+" medium fiber");
-    h.cable(walker+"FPS result > "+go+"arrival",receipt);
+    h.cable(go+"route > "+connector+"fps_route",std::string(tensor)+" medium fiber");
+    h.cable(connector+"fps_result > "+go+"arrival",receipt);
     h.cable(go+"status > "+link+"send",receipt);
 }
 

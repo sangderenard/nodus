@@ -233,7 +233,7 @@ inline Bud copy_bud(const Reading::Copy& c, const Ball& ball, const Ball* bed, V
 // A unit's shell. The sphere's band is taken as a grid; the cells its tables lie on are the part it covers. Its rim is where
 // those end, and lighter ribs go over them, round and across.
 inline Bud shell_of(const Shape& shape, const Reading::Unit& group, const Ball& ball) {
-    constexpr int nl = 180, nb = 12;
+    constexpr int nl = nodus_shell_longitudes, nb = nodus_shell_latitudes;
     constexpr float l0 = -1.5707963f, dl = 6.2831853f / nl, db = 2 * band / nb;
     Bud out;
     out.tables = group.tables; out.unit_table = group.unit; out.unit = out.shell = true; out.key = group.key(); out.ink = gold_ink;
@@ -244,13 +244,10 @@ inline Bud shell_of(const Shape& shape, const Reading::Unit& group, const Ball& 
     }
     const float R = ball.r * (1 + shell_out);
     const auto put = [&](float l, float b) { return ball.c + V{std::cos(b) * std::cos(l), std::cos(b) * std::sin(l), std::sin(b)} * R; };
-    std::vector<char> on(nl * nb, 0);
+    std::vector<unsigned char> on(nl * nb, 0);
     for (const auto* list : {&group.tables, &group.holders}) for (const int t : *list) {
         const auto& x = shape.nodes[std::size_t(shape.leaf[std::size_t(t)])].box;
-        const auto cell = [](float at, float from, float size, int n) { return std::clamp(int(std::floor((at - from) / size)), 0, n - 1); };
-        on[std::size_t(cell((x[0] + x[1]) / 2, l0, dl, nl) * nb + cell((x[2] + x[3]) / 2, -band, db, nb))] = 1;
-        for (int i = std::max(0, int(std::ceil((x[0] - l0) / dl - .5f))); l0 + (float(i) + .5f) * dl < x[1] && i < nl; ++i)
-            for (int j = std::max(0, int(std::ceil((x[2] + band) / db - .5f))); -band + (float(j) + .5f) * db < x[3] && j < nb; ++j) on[std::size_t(i * nb + j)] = 1;
+        nodus_graph_shell_mark(on.data(), x[0], x[1], x[2], x[3], band);
     }
     const auto has = [&](int i, int j) { return j >= 0 && j < nb && on[std::size_t(((i + nl) % nl) * nb + j)]; };
     const auto line = [&](std::vector<V> pts, float f0, float f1, Ink3 ink, float w) { out.strips.push_back({std::move(pts), .05f + .8f * f0, .05f + .8f * f1, ink, w, w}); };

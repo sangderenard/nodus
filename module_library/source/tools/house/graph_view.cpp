@@ -845,6 +845,13 @@ private:
         std::vector<std::pair<V, int>> dots;
         for (std::size_t t = 0; t < g->tables.size(); ++t) dots.emplace_back(seen(placed(int(t))), int(t));
         for (const auto& [q, t] : dots) {
+            const auto& node = shape_->nodes[std::size_t(shape_->leaf[std::size_t(t)])];
+            if (node.core > 0) {
+                const float r = node.core * radius_ * 3.4f / (3.4f - q[2]);
+                s.disc(q[0], q[1], std::max(1.f, r), node.through ? Color{.38f, .59f, .92f, .93f}
+                                                                  : Color{.78f, .78f, .85f, .93f});
+                continue;
+            }
             const auto& v = dots_[std::size_t(t)];
             s.disc(q[0], q[1], std::min(2.4f, .7f + room * .03f) + 5 * (v[1] + (v[3] - v[1]) * share),
                    cost_ink(v[0] + (v[2] - v[0]) * share, focused && !near_to.count(t) ? .14f : (deep_[std::size_t(t)] ? .5f : 1.f) * std::clamp(.62f + .5f * q[2], .22f, 1.f)));

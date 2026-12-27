@@ -9,7 +9,7 @@
 // map_compute_*, and the scene's walk lines in file order (h.ordered).
 //
 //   <map machine> (canvas)
-//     <walk board>   power | loop | walk_collide | break(walk_done) | if walk_physics_ask | vertical law | end | end
+//     <walk board>   power | loop | break(walk_done) | if walk_physics_ask | vertical law | end | walk_collide (loop end)
 //   House (canvas)
 //     spring.network.curtain.<i> (canvas, one per curtain whose card socket is declared)
 //       <id> card   power | loop | fabric_spring_state | break(spring_done) | if spring_ask | spring law | end | end
@@ -561,11 +561,13 @@ void lay_walker(HouseBuild& h) {
     // The machine and its table.
     int holder = -1, holder_row = -1;
     auto* canvas = h.machine(h.house, walk_board.substr(0,walk_board.rfind('/')), &holder, &holder_row);
+    if (h.has("map_go_to"))
+        canvas = h.machine(canvas, walk_board + "/Go To connector", &holder, &holder_row);
     const int t = h.table(canvas, walk_board);
     std::string cls = "nodus.table-class.v1\nclass WalkCollide\n";
     cls += kPowerBoardFields;
     cls += "field operation int64 1\nfield parameters float64 4\nfield result int64 1\nfield ai_sequence int64 1\n";
-    cls += "field walk_done float64 1\nfield walk_physics_ask float64 1\n";
+    cls += "field walk_done float64 1\nfield walk_physics_ask float64 1\nfield walk_initial_zero float64 1\n";
     const auto& state = settings.world;
     for (const auto& name : scene.input_names) cls += "field " + name + " float64 1\n";
     for (const auto& name : scene.output_names) cls += "field " + name + " float64 1\n";
@@ -589,16 +591,20 @@ void lay_walker(HouseBuild& h) {
     law.columns = scene.input_names;
     law.columns.insert(law.columns.end(), scene.output_names.begin(), scene.output_names.end());
 
-    // flow_loop | walk_collide | flow_break walk_done | flow_if walk_physics_ask | vertical law | flow_end | flow_end
-    if(WalkCollideTool::configured_port_count(settings)>GP_CANVAS_ROW_PORT_STRIDE)
-        throw std::runtime_error("Walk / Collide contacts exceed the canvas row port ABI");
-    h.flow(canvas, t, "flow_loop");
-    const int row = h.row(canvas, t, "walk_collide", saved(settings));
+    // Run the same law on the next pass of this table turn, immediately before the walker consumes its answer.
+    // The loop header clears last turn's flags on entry only. Its back edge preserves the walker's request.
+    settings.loop_end = true;
+    h.row(canvas, t, "flow_loop", flow_state("", 1, {
+        {"walk_done", "walk_initial_zero"}, {"walk_physics_ask", "walk_initial_zero"}}));
     h.flow(canvas, t, "flow_break", "walk_done", 1);
     h.flow(canvas, t, "flow_if", "walk_physics_ask", 1);
     h.row(canvas, t, "cpu_fabric_dispatch", saved(law));
     h.flow(canvas, t, "flow_end");
-    h.flow(canvas, t, "flow_end");
+    const int row = h.row(canvas, t, "walk_collide", saved(settings));
+    const int row_count = nodus_headless_get_module_row_count(canvas, t);
+    const int contacts = WalkCollideTool::configured_port_count(settings);
+    if (row + 1 != row_count || gp_canvas_row_port_span(row, row_count, contacts) != contacts)
+        throw std::runtime_error("Walk / Collide needs the last row's full contact span");
 
     // The walker's boundary ports (the shell's end of its wires), each on its pin.
     using Tool = WalkCollideTool;
@@ -617,6 +623,17 @@ void lay_walker(HouseBuild& h) {
     boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
     if (!settings.driven.empty())
         boundary_in(canvas, "curtain_seat", t, port(row, 10), fifo(sizeof(Tool::CurtainSeat), 64));
+    if (h.has("map_go_to")) {
+        // The connector is only the carrier's boundary traces. The same powered walker owns every contact.
+        const int fps = contacts - 3;
+        boundary_out(canvas, "fps_position", t, port(row, fps), fifo(sizeof(navigation::Position), 1, 1));
+        boundary_in(canvas, "fps_route", t, port(row, fps + 1), tensor_fifo(1, 0));
+        boundary_out(canvas, "fps_result", t, port(row, fps + 2), fifo(sizeof(navigation::JourneyResult), 1));
+        for (int p = fps; p < contacts; ++p) {
+            if (!nodus_headless_set_port_empty(canvas, t, port(row, p), nodus::kPortEmptySkip))
+                throw std::runtime_error("Cannot set Go To connector readiness");
+        }
+    }
     int parent_module = -1, parent_row = -1;
     (void)state;
     walker = {canvas, t, row, settings.driven};

@@ -143,9 +143,10 @@ struct WalkCollideSettings {
     std::vector<ActorSeat> actors;
     std::int64_t local_room{-1};
     bool keyed_live_actors{};
+    bool loop_end{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("WALK"), keyed_live_actors?7:6)) return false;
+        if (!house::open_settings(w, house::magic("WALK"), loop_end ? 8 : keyed_live_actors ? 7 : 6)) return false;
         walk_collide_detail::write_world(w, world);
         w(resident)(controller)(player)(avatar_pose)(eye)(target)(authored_eye)(driven);
         w(std::uint64_t(places.size()));
@@ -155,13 +156,14 @@ struct WalkCollideSettings {
         w(lift)(ladder)(separate_bake);
         w(std::uint64_t(actors.size()));
         for(const auto& actor:actors)w(actor.identity)(actor.eye)(actor.room);
-        w(local_room);if(keyed_live_actors)w(keyed_live_actors);
+        w(local_room);
+        if (keyed_live_actors || loop_end) w(keyed_live_actors);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>7) return false;
+        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>8) return false;
         WalkCollideSettings read;
         walk_collide_detail::read_world(r, read.world);
         r(read.resident)(read.controller)(read.player)(read.avatar_pose)(read.eye)(read.target)(read.authored_eye)(read.driven);
@@ -189,7 +191,8 @@ struct WalkCollideSettings {
         }
         if (version>=6 && (!r(read.local_room).ok || read.local_room < -1 ||
             (read.local_room >= 0 && std::size_t(read.local_room) >= read.places.size()))) return false;
-        if(version>=7 && (!r(read.keyed_live_actors).ok || !read.keyed_live_actors))return false;
+        if (version >= 7 && (!r(read.keyed_live_actors).ok || (version == 7 && !read.keyed_live_actors))) return false;
+        read.loop_end = version == 8;
         if (read.lift.enabled()) for (int pose:{read.lift.car,read.lift.gate,read.lift.west,read.lift.east})
             if (pose<1 || size_t(pose)>=read.world.poses.size()) return false;
         if (!r.ok) return false;
@@ -252,6 +255,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
+    ToolFlow flow_role() const override { return settings_.loop_end ? ToolFlow::End : ToolFlow::None; }
     static constexpr int32_t state_pin=14, edit_pin=15, player_pin=16, avatar_pin=17, resident_place_pin=18,
                              resident_move_pin=19, ai_receipt_pin=20, poses_pin=21, samples_pin=22, cloth_pin=23, first_drive=24;
     int32_t pickup_pin() const { return first_drive+2*int32_t(drives_.size()); }
