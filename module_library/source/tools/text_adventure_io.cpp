@@ -170,7 +170,8 @@ public:
                     std::memcpy(request.scene.data(), scene, request.scene.size());
                     if (ports.publish(ports.host, 2, &request, sizeof(request))) {
                         waiting_ = reply;
-                        deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(235);
+                        // Give the relay time to report its 720-second launcher deadline.
+                        deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(730);
                         TextAdventureReply progress;
                         progress.ticket = order.ticket | text_adventure_progress;
                         constexpr char message[] = "Waiting for narration.";

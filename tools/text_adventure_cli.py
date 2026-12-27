@@ -18,7 +18,8 @@ def receive(sock, size):
 
 def run(port):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
-        sock.settimeout(245)
+        # Allow the adapter to deliver its fallback after 730 seconds.
+        sock.settimeout(740)
         sock.sendall(struct.pack("<II8Q", 0x31434E4E, 5, 1, port, 2, 0, 0, 0, 0, 0))
         ticket = 0
 

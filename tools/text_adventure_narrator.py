@@ -21,7 +21,8 @@ HELLO = struct.pack("<II8Q", 0x31434E4E, 5, 1, 1, 2, 0, 0, 0, 0, 0)
 REQUEST = struct.Struct("<Q256s16384s16384s")
 REPLY = struct.Struct("<Q16384s")
 MENU = "\n\nChoices\n"
-LAUNCH_TIMEOUT_SECONDS = 225
+# Hermes narrate allows 90 seconds for startup and 600 for inference by default.
+LAUNCH_TIMEOUT_SECONDS = 720
 
 
 def markers(nonce):
