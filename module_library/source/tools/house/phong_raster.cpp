@@ -1097,6 +1097,7 @@ struct DrawRequest {
 struct PhongDiagnostics {
     bool shadows=true, lighting=true, sky=true, optics=true, msaa=true, glass=true, specular=true;
     bool direct=true, skylight=true, background=true, blur=true, emission=true;
+    bool fast_shader=false, sky_occlusion=true;
     bool profile = nodus::video_profile::enabled();
     bool sweep = profile && std::getenv("NODUS_PHONG_SWEEP") != nullptr;
     PhongDiagnostics() {
@@ -1119,6 +1120,8 @@ struct PhongDiagnostics {
         else if (name=="blur") blur=false;
         else if (name=="emission") emission=false;
         else if (name=="specular") specular=false;
+        else if (name=="fast shader") fast_shader=true;
+        else if (name=="sky occlusion") sky_occlusion=false;
         else return false;
         return true;
     }
@@ -1850,6 +1853,11 @@ void main() {
     }
     // How many shadow pictures the live feeds' lamps have had drawn.
     std::uint64_t lamp_shadow_passes() const { return lamp_shadow_passes_; }
+    int shadow_passes() const { return shadow_passes_; }
+    std::uint64_t sky_shadow_draws() const { return sky_shadow_draws_; }
+    bool can_skip_live_sky_occlusion() {
+        return live_ && live_->lamps.location("uSkipSkyOcclusion") >= 0;
+    }
     void draw(const DrawRequest& request) {
         if(bound_geometry_ && bound_cpu_poses_.empty())
             throw std::runtime_error("Archive draw requires its exact borrowed pose and mesh metadata");
@@ -1910,6 +1918,10 @@ void main() {
         if (panel_.layers > 0) passes_.off(phong_layer_names[panel_.layers]);
         if (strips(request))
             for (std::uint64_t k = 0; k < std::min(request.level,phong_levels); ++k) passes_.off_all(phong_level_steps[k].drops);
+        if (passes_.fast_shader) {
+            if (live_) panel_.shader = phong_shader_base;
+            panel_.full_shadows = false;
+        }
         double ev = request.ev;
         if (plan.present) ev = plan.exposure; else if (in_.have_lanes) ev += panel_.exposure_trim;
         if (request.feed != last_feed_) { last_feed_ = request.feed; filter_revision_ = -1.; }
@@ -2583,7 +2595,9 @@ private:
         const bool density_changed = std::exchange(mesh_changed_,false);
         const bool direction_changed = sync_sun();
         // A frame drawn without shadows leaves the sun's map as it was; the next one with them draws it again.
-        frame.sun = changed || hull_changed || density_changed || direction_changed || sun_owed_;
+        const bool shadow_changed = changed || hull_changed || density_changed || direction_changed;
+        if (shadow_changed) sky_shadow_ready_ = false;
+        frame.sun = shadow_changed || sun_owed_;
         sun_owed_ = frame.sun && !passes_.shadows;
         // What casts changed (the sun turning, or a photograph drawn between two frames, is not that): the lamps' shadow
         // pictures are of the casters.
@@ -3169,7 +3183,7 @@ void main(){
         const bool project_wall = shadows.projector;
         const auto& passes = passes_;
         const bool sky_light = passes.sky && passes.skylight && passes.lighting && in_.sky_texture && in_.sky;
-        if (passes.shadows && sky_light && (shadows.sun || !sky_shadow_ready_)) {
+        if (passes.shadows && sky_light && !sky_shadow_ready_) {
             // The sky's top-down map: what has open sky above it, redrawn with the sun's map.
             draw_sky_shadow();
         }
@@ -3358,7 +3372,7 @@ void main(){
             ++live.shadow_sets;
         }
     }
-    void live_fill_lamps() {
+    void live_fill_lamps(bool sky_occlusion) {
         auto& live = *live_;
         live_order_lamps();
         live_lamp_shadows();
@@ -3376,7 +3390,9 @@ void main(){
                                     float(rgb[0]),float(rgb[1]),float(rgb[2]),
                                     shadows && rank < live.shadowed ? float(6*rank) : -1.f});
         }
-        if (live.filled && rows == live.lamp_rows && live.sky_draws == sky_shadow_draws_ && live.filled_shadows == shadows) return;
+        // A completed sky map has a nonzero draw count. Zero keys a box filled with open sky.
+        const auto sky_draws = sky_occlusion ? sky_shadow_draws_ : 0;
+        if (live.filled && rows == live.lamp_rows && live.sky_draws == sky_draws && live.filled_shadows == shadows) return;
         for (std::size_t i = 0; i < 3; ++i) {
             live.low[i] = scene_.minimum[i]-.5;
             live.size[i] = std::max(1.,scene_.maximum[i]-scene_.minimum[i]+1.);
@@ -3400,6 +3416,7 @@ void main(){
         gl_.UseProgram(live.lamps.id);
         live.lamps.integer("uLamps",live_lamp_table_unit);
         live.lamps.integer("uSkyDepth",live_sky_compare_unit);
+        live.lamps.integer("uSkipSkyOcclusion",!sky_occlusion);
         live.lamps.integer("uLampCount",int(rows.size()/8));
         live.lamps.integer("uLampShadows",live_lamp_shadow_unit);
         live.lamps.integer("uShadowedLamps",shadows ? 1 : 0);
@@ -3422,7 +3439,7 @@ void main(){
         gl_.DepthMask(GL_TRUE);
         gl_.Enable(GL_DEPTH_TEST);
         live.lamp_rows = std::move(rows);
-        live.sky_draws = sky_shadow_draws_;
+        live.sky_draws = sky_draws;
         live.filled_shadows = shadows;
         live.filled = true;
     }
@@ -3583,8 +3600,10 @@ void main(){
         const auto& passes = passes_;
         const bool cel = panel_.shader == phong_shader_cartoon;
         const GLenum both[2]{GL_COLOR_ATTACHMENT0,GL_COLOR_ATTACHMENT1}, paint_only[2]{GL_COLOR_ATTACHMENT0,GL_NONE};
-        if (!sky_shadow_ready_) draw_sky_shadow();
-        live_fill_lamps();
+        // Older packages always read sky depth when filling the lamps. Keep their map current.
+        const bool sky_occlusion = passes.sky_occlusion || !can_skip_live_sky_occlusion();
+        if (sky_occlusion && !sky_shadow_ready_) draw_sky_shadow();
+        live_fill_lamps(sky_occlusion);
         // The lens pass takes the base shader's light as it takes Studio Phong's. The cartoon's picture is paint, not
         // light: the lens blurs it before the ink goes on, and when nothing is to blur it is not asked.
         const bool lens = passes.optics && lens_ && plan.has_optics;

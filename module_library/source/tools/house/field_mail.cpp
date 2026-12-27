@@ -21,13 +21,14 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    // Settings: the drained mailbox names, then each watch's source, index and target (magic 'HFML', version 1).
-    bool serialize(OutputArchive& out) const override { return FieldMailSettings{drained_, watches_}.serialize(out); }
+    bool serialize(OutputArchive& out) const override { return FieldMailSettings{drained_, watches_, packets_}.serialize(out); }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
+        std::uint32_t magic{}, version{};
         std::vector<std::string> drained;
         std::uint64_t count{};
-        if (!house::open_settings(r, house::magic("HFML"), 1) || !r(drained)(count).ok || count > house::Reader::kMaxCount)
+        if (!r(magic)(version).ok || magic != house::magic("HFML") || (version != 1 && version != 2)
+            || !r(drained)(count).ok || count > house::Reader::kMaxCount)
             return false;
         std::vector<FieldWatch> watches; watches.resize(std::size_t(count));
         for (auto& watch : watches) {
@@ -35,9 +36,16 @@ public:
             r(watch.source)(index)(watch.target);
             watch.index = std::size_t(index);
         }
+        std::vector<FieldPacket> packets;
+        if (version == 2) {
+            if (!r(count).ok || count > house::Reader::kMaxCount) return false;
+            packets.resize(std::size_t(count));
+            for (auto& packet : packets) r(packet.source)(packet.target);
+        }
         if (!r.ok) return false;
         drained_ = std::move(drained);
         watches_ = std::move(watches);
+        packets_ = std::move(packets);
         sent_.assign(watches_.size(), NAN);
         return true;
     }
@@ -134,11 +142,24 @@ public:
             mail.d = value;
             if (ports.can_publish(ports.host, 2, 1) && ports.publish(ports.host, 2, &mail, sizeof(mail))) sent_[w] = value;
         }
+        for (const auto& packet : packets_) {
+            auto bytes = field(packet.source.c_str(), "uint8");
+            FieldMail mail{};
+            if (bytes.empty() || bytes.size() > mail.text.size() || packet.target.size() >= mail.field.size()
+                || std::ranges::all_of(bytes, [](char value) { return value == 0; })) continue;
+            std::memcpy(mail.field.data(), packet.target.data(), packet.target.size());
+            std::memcpy(mail.text.data(), bytes.data(), bytes.size());
+            mail.op = FieldMail::write_bytes;
+            mail.length = std::uint32_t(bytes.size());
+            if (ports.can_publish(ports.host, 2, 1) && ports.publish(ports.host, 2, &mail, sizeof(mail)))
+                std::ranges::fill(bytes, 0);
+        }
     }
 
 private:
     std::vector<std::string> drained_;
     std::vector<FieldWatch> watches_;
+    std::vector<FieldPacket> packets_;
     std::vector<double> sent_;
 };
 

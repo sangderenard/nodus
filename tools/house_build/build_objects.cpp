@@ -43,6 +43,7 @@
 #include "house/walk_world.h"
 #include "house/wall_press.h"
 #include "machine_table.h"
+#include "python_row_workflow.h"
 #include "table_object.h"
 
 #include <algorithm>
@@ -1184,7 +1185,17 @@ void lay_photo_desk(HouseBuild& h) {
     };
     numbers("photo_room", desk.room);
     numbers("photo_lens", desk.lens);
+    if (auto cameras = h.lines_of("map_inventory_camera"); !cameras.empty()) {
+        std::string identity;
+        if (cameras.size() != 1 || !(cameras.front() >> std::quoted(identity)) || identity.empty())
+            throw invalid("handheld camera");
+        const auto parts = read_parts(h);
+        const auto item = std::ranges::find(parts, identity, &Part::identity);
+        if (item == parts.end() || !item->tool) throw invalid("handheld camera inventory tool");
+        desk.handheld = item - parts.begin() + 1;
+    }
     desk.head = -1;
+    std::string firing_head;
     if (std::ifstream input(h.package / "camera-heads.txt"); input) {
         std::string owner, camera_board;
         for (std::int32_t k = 0; input >> std::quoted(owner) >> std::quoted(camera_board); ++k) {
@@ -1193,6 +1204,7 @@ void lay_photo_desk(HouseBuild& h) {
             if (!input) throw invalid("camera head");
             if (owner != "photo_studio/studio_camera") continue;
             desk.head = k;
+            firing_head = camera_board;
             std::copy_n(pose.begin(), 3, desk.eye.begin());
             std::copy_n(pose.begin() + 3, 3, desk.direction.begin());
         }
@@ -1217,7 +1229,8 @@ void lay_photo_desk(HouseBuild& h) {
     h.table_class(canvas, table, timed_class(h, timing, std::string("nodus.table-class.v1\nclass PhotoDesk\n") + kPowerBoardFields));
     h.machine_power_board(canvas, table, board, always_on(), {});
     lay_timing_card(h, canvas, table, timing, "dt", crystal);
-    h.row(canvas, table, "photo_desk", saved(desk));
+    const int desk_row = h.row(canvas, table, "photo_desk", saved(desk));
+    port_in(canvas, "house.photo_command", table, desk_row, 0, packets(sizeof(PhotoCommand), 8));
 
     std::string walker, camera;
     const auto raster = h.raster_board();
@@ -1225,6 +1238,7 @@ void lay_photo_desk(HouseBuild& h) {
     if (auto lines = h.lines_of("map_view_rack"); !lines.empty()) lines.front() >> std::quoted(camera);
     if (walker.empty() || camera.empty() || raster.empty()) throw std::runtime_error("The photo desk needs the walk board, the view rack and the Phong renderer");
     const auto at = "@" + board + ".photo_desk:";
+    auto spectral = h.lines_of("map_studio_spectral_photo");
     // Where its stands go: the walker moves them, and the control desk presses the controls on them where they now are.
     h.split(board, "photo_desk", {"stands"}, sizeof(WalkEdit), false, false);
     const std::string tensors = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
@@ -1238,12 +1252,13 @@ void lay_photo_desk(HouseBuild& h) {
     h.cable(at + "print > @" + board + " album.photo_album:prints", "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty wait");
     // Its second chip holds the lamps' dials: what each gives goes to the light board, from what its circuit delivers.
     StudioLightsSettings lamps;
+    int studio_lights = -1;
     for (auto& line : h.lines_of("studio_lamp")) {
         auto& l = lamps.lamps.emplace_back();
         if (!(line >> std::quoted(l.group) >> std::quoted(l.profile) >> l.full >> l.level)) throw invalid("lamp " + l.group);
     }
     if (!lamps.lamps.empty()) {
-        h.row(canvas, table, "studio_lights", saved(lamps));
+        studio_lights = h.row(canvas, table, "studio_lights", saved(lamps));
         std::string light;
         for (auto& line : h.lines_of("map_compute_board")) {
             std::string name, chip;
@@ -1251,14 +1266,133 @@ void lay_photo_desk(HouseBuild& h) {
         }
         if (light.empty()) throw std::runtime_error("The studio's lamps need the light board");
         const std::string text = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+        if (!spectral.empty()) h.split(board, "studio_lights", {"lamp levels"}, 8, true, true);
         h.cable("@" + board + ".studio_lights:lamp levels > @" + light + ".light_in:11", text);
         h.cable("@House power work.house_power_publish:light levels > @" + board + ".studio_lights:circuit levels", text);
     }
     h.cable(at + "stands > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
     h.cable(at + "camera head > @" + camera + ".rack_camera:4", tensors);
-    const std::string shutter = "@" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin),
-                      picture = "@" + raster + ".phong_raster:" + std::to_string(raster_photo_pin),
+    const auto head = "@" + firing_head + ".camera_head:";
+    const std::string shutter = head + "photo order", picture = head + "photo taken",
                       photos = "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 4 empty skip";
+    if (spectral.empty()) {
+        h.cable(head + "shutter > @" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin), tensors);
+        h.cable("@" + raster + ".phong_raster:" + std::to_string(raster_photo_pin) + " > " + head + "image", photos);
+    } else {
+        h.cable("@" + camera + ".rack_camera:29 > " + at + "player pose",
+                "bytes " + std::to_string(sizeof(PlayerPhotoPose)) + " slots 1 empty skip");
+        if (auto readers = h.lines_of("map_joystick_reader"); desk.handheld && !readers.empty()) {
+            std::string reader, controller;
+            if (!(readers.front() >> std::quoted(reader) >> std::quoted(controller)) || controller.empty())
+                throw invalid("player shutter controller");
+            h.cable("@" + controller + ".game_controller:camera controls > " + at + "commands",
+                    "bytes " + std::to_string(sizeof(PhotoCommand)) + " slots 4 empty skip");
+        }
+        if (desk.handheld) {
+            const auto menu = "bytes " + std::to_string(sizeof(PlayerCameraMenu)) + " slots 1 keep 1 empty skip";
+            if (h.has("map_native_head_peer"))
+                h.cable(at + "camera menu > @Native head camera menu.tcp_byte_stream:send", menu);
+            else
+                port_out(canvas, "house.player_camera_menu", table, desk_row, 10, packets(sizeof(PlayerCameraMenu), 1));
+        }
+        std::string descriptor, retouch_descriptor, filament_descriptor;
+        if (spectral.size() != 1 || !(spectral.front() >> std::quoted(descriptor)) || lamps.lamps.empty())
+            throw invalid("Spectral exposure card");
+        auto& recipe = spectral.front();
+        recipe >> std::ws;
+        if (!recipe.eof() && !(recipe >> std::quoted(retouch_descriptor)))
+            throw invalid("Spectral HDR retouch card");
+        recipe >> std::ws;
+        if (!recipe.eof() && !(recipe >> std::quoted(filament_descriptor)))
+            throw invalid("Fresnel chips");
+        NodusHeadlessGraph* head_canvas = nullptr;
+        const auto head_table = nodus_headless_find_place(h.top, ("@" + firing_head).c_str(), &head_canvas);
+        if (head_table < 0 || !head_canvas) throw invalid("Spectral camera head");
+        int head_row = -1;
+        for (int r = 0; r < nodus_headless_get_module_row_count(head_canvas, head_table); ++r) {
+            GP_CanvasModuleRowInfo info{};
+            char id[512]{};
+            if (nodus_headless_get_module_row(head_canvas, head_table, r, &info, id, sizeof(id)) &&
+                std::string_view(id).starts_with("camera_head")) { head_row = r; break; }
+        }
+        if (head_row < 0) throw invalid("Spectral shutter row");
+        const auto row_library = h.home / "spectral-module-library";
+        const auto python_card = [&](NodusHeadlessGraph* canvas, const std::string& name, const std::string& source) {
+            const auto table = h.table(canvas, name);
+            GP_PythonRowDeploymentReport report{};
+            char tool[1024]{};
+            if (!nodus_headless_deploy_python_row(h.packaged(source).string().c_str(), "cpython", nullptr, nullptr, nullptr, nullptr,
+                    NODUS_REPO_ROOT, row_library.string().c_str(), &report, tool, sizeof(tool), nullptr, 0, nullptr, 0))
+                throw invalid("Python firmware for " + name);
+            const GP_CanvasModuleRowDesc rows[]{{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, tool}, {2, 0, 1, 0, nullptr}};
+            if (!nodus_headless_set_module_rows(canvas, table, rows, 3) ||
+                !nodus_headless_set_module_exec_mode(canvas, table, 3))
+                throw invalid(name);
+            return table;
+        };
+        const auto worker = python_card(head_canvas, firing_head + " Spectral exposure", descriptor);
+        const NodusHeadlessFifoConfig bytes{8, 2, 0, nodus_headless_abstract_tensor_type_id(), 2, 7, 0};
+        wire(head_canvas, {head_table, board_port(head_row, 6), worker, 0}, bytes, "Spectral shutter");
+        if (!filament_descriptor.empty()) {
+            constexpr std::array groups{"photo_studio/key_left", "photo_studio/key_right", "photo_studio/background"};
+            auto channels = h.lines_of("photo_rack_fresnel");
+            if (channels.size() != groups.size()) throw invalid("three Fresnel dimmer channels");
+            for (std::size_t k = 0; k < channels.size(); ++k) {
+                std::string group;
+                std::size_t channel{};
+                if (!(channels[k] >> std::quoted(group) >> channel) || group != groups[k] || channel != k + 1)
+                    throw invalid("Fresnel dimmer channel");
+            }
+            const std::string dimmer = "photo_studio/photo_rack/dimmer";
+            auto* dimmer_canvas = h.machine(h.place_parent(dimmer), dimmer, nullptr);
+            const auto chip = python_card(dimmer_canvas, dimmer + " Fresnel chips", filament_descriptor);
+            port_in(canvas, "house.photo_dim", table, studio_lights, 0, packets(sizeof(StudioLampOrder), 8));
+            port_out(head_canvas, "house.photo_exposure_started", head_table, head_row, 9,
+                     packets(sizeof(std::uint64_t), 4));
+            char error[512]{};
+            if (nodus_headless_connect_across(canvas, table, board_port(studio_lights, 4), dimmer_canvas, chip, 0,
+                    "Fresnel supply and dimmer controls", &bytes, error, sizeof(error)) < 0 ||
+                nodus_headless_connect_across(dimmer_canvas, chip, 1, head_canvas, head_table, board_port(head_row, 8),
+                    "Firing camera filament state", &bytes, error, sizeof(error)) < 0)
+                throw std::runtime_error(std::string("Cannot wire Fresnel dimmer and filament chips: ") + error);
+        }
+        if (retouch_descriptor.empty()) {
+            wire(head_canvas, {worker, 1, head_table, board_port(head_row, 7)}, bytes, "Spectral image return");
+        } else {
+            std::string hdr_board;
+            for (auto& line : h.lines_of("map_compute_board")) {
+                std::string board_name, tool;
+                if ((line >> std::quoted(board_name) >> std::quoted(tool)) && tool == "nodus.studio.hdr") {
+                    hdr_board = board_name;
+                    break;
+                }
+            }
+            NodusHeadlessGraph* rack_canvas = nullptr;
+            if (hdr_board.empty() || nodus_headless_find_place(h.top, ("@" + hdr_board).c_str(), &rack_canvas) < 0 ||
+                !rack_canvas)
+                throw invalid("HDR rack board for Marble Studio retouch");
+            const auto retouch = python_card(rack_canvas, hdr_board + " retouch", retouch_descriptor);
+            char error[512]{};
+            if (nodus_headless_connect_across(head_canvas, worker, 1, rack_canvas, retouch, 0,
+                    "Marble Studio completed HDR", &bytes, error, sizeof(error)) < 0 ||
+                nodus_headless_connect_across(rack_canvas, retouch, 1, head_canvas, head_table, board_port(head_row, 7),
+                    "Marble Studio retouched image", &bytes, error, sizeof(error)) < 0)
+                throw std::runtime_error(std::string("Cannot wire Marble Studio HDR retouch: ") + error);
+        }
+        h.cable("@" + board + ".studio_lights:lamp levels > " + head + "lamp levels",
+                "bytes 8 slots 2 type abstract-tensor dtype 7 empty skip");
+        if (h.has("map_record_geometry")) {
+            auto dishes = h.lines_of("map_data_dish");
+            std::string dish;
+            if (dishes.size() != 1 || !(dishes.front() >> std::quoted(dish)) || filament_descriptor.empty())
+                throw invalid("archived camera geometry and shutter timing");
+            const auto settings = saved(CameraHeadSettings{true});
+            if (!nodus_headless_set_row_state(head_canvas, head_table, head_row, settings.data(), settings.size()))
+                throw invalid("archived camera head settings");
+            h.cable("@" + dish + ".data_dish:source geometry reference > " + head + "archive reference",
+                    "bytes 16 slots 1 keep 1 empty skip");
+        }
+    }
     if (const auto rack = photo_rack_board(h); !rack.empty() && !lamps.lamps.empty()) {
         lay_photo_rack(h, rack);
         const auto sync = "@" + rack + ".photo_sync:";
@@ -1410,9 +1544,20 @@ void lay_control_desk(HouseBuild& h) {
     const auto fire_contract="bytes "+std::to_string(sizeof(studio::machines::AdmittedFire))+" slots 8 empty skip";
     const auto hands_contract="bytes "+std::to_string(sizeof(studio::machines::ActorHand))+" slots 64 empty skip";
     std::string hand="@"+inventory+".inventory:";
-    if (lays_wall_press(h)) {
+    const bool wall_press = lays_wall_press(h);
+    const bool handheld = !inventory.empty() && h.has("map_inventory_camera") &&
+                          h.has("map_studio_spectral_photo") && !photo_desk_board(h).empty();
+    if ((wall_press && ground) || (handheld && (wall_press || ground)))
+        h.split(inventory,"inventory",{"hands"},sizeof(studio::machines::ActorHand),false,false);
+    if (handheld) {
+        if (wall_press || ground)
+            h.split(inventory,"inventory",{"unclaimed fire"},sizeof(studio::machines::AdmittedFire),false,false);
+        const auto desk = "@" + photo_desk_board(h) + ".photo_desk:";
+        h.cable(hand+"hands > "+desk+"player hands",hands_contract);
+        h.cable(hand+"unclaimed fire > "+desk+"camera use",fire_contract);
+    }
+    if (wall_press) {
         const std::string press=std::string("@")+kWallPress+".wall_press:";
-        if (ground) h.split(inventory,"inventory",{"hands"},sizeof(studio::machines::ActorHand),false,false);
         h.cable(hand+"hands > "+press+"hands",hands_contract);
         h.cable(hand+"unclaimed use > "+press+"use ray",ray_contract+" empty skip");
         h.cable(hand+"unclaimed fire > "+press+"trigger",fire_contract);
@@ -1626,13 +1771,17 @@ void lay_control_desk(HouseBuild& h) {
         if (!line || face.pose<0 || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
         desk.faces.push_back(std::move(face));
     }
-    if (!desk.faces.empty() && desk.boards+8+int(native_targets.size())>GP_CANVAS_ROW_PORT_STRIDE)
-        throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     const int table = h.table(h.house, "Control desk");
     h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
     h.power_board(h.house, table, always_on(), {});
     const int row = h.row(h.house, table, "control_desk",
                           saved(desk));
+    if (!desk.faces.empty()) {
+        const int contacts = desk.boards + 8 + int(native_targets.size());
+        const int rows = nodus_headless_get_module_row_count(h.house, table);
+        if (gp_canvas_row_port_span(row, rows, contacts) != contacts)
+            throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
+    }
     port_in(h.house, "board_controls", table, row, 0,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControlOrder)), 256));
     const auto controls = packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControl)), 32);

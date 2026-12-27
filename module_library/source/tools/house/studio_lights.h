@@ -5,6 +5,8 @@
 // "<group>" <level>), 2 lamp levels out (the light board's "emitter light levels": U8 text, a line each,
 // "<group>" "<profile>" <gain>), 3 rack levels in (the photo rack's switches and sync, as pin 1). Nothing arrives, nothing is sent: each lamp's level leaves once at the start, then only
 // when one changes.
+// Pin 4 publishes the graph tick, its duration, and each Fresnel's supply RMS, fader level and rated light gain
+// to the photo rack's dimmer and filament chips. It uses the switched circuit feed and excludes flash heads.
 #include "row_settings.h"
 
 #include <cstdint>
