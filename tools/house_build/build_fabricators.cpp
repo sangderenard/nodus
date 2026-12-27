@@ -185,7 +185,15 @@ void build_fabricators(HouseBuild& h) {
     for (auto& line : h.lines_of("map_sheet_motion")) {
         const auto board = word(line, "sheet motion board");
         const auto slash = board.rfind('/');
-        if (slash != std::string::npos) card_of[board.substr(0, slash)] = board;
+        if (slash != std::string::npos) {
+            const auto owner = board.substr(0, slash);
+            card_of[owner] = board;
+            if (board.ends_with("/filament-printer.motion_board")) {
+                const auto entry = by_identity.find(owner);
+                if (entry == by_identity.end() || fabricators[entry->second].name != "printer")
+                    throw std::runtime_error("No printer production record for installed motion board " + board);
+            }
+        }
         std::string schema,descriptor,source;
         if (line >> std::quoted(schema) >> std::quoted(descriptor) >> std::quoted(source) && !source.empty() &&
             job_product[source.substr(0,source.rfind('/'))]["cover"] == "sheet/cover-blank")
