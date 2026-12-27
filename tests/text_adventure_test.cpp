@@ -36,7 +36,7 @@ int main() {
         return adventure.call("respond", {}, nullptr, &error) && *selection == expected && paragraph == text;
     };
     if (adventure.object() != table || adventure.owns_storage() ||
-        !ask("look", 0, "Service case contains Map Server and Worker. Map Server handles Map. Worker handles Compute.\n\nChoices\n1. Map Server\n2. Worker") ||
+        !ask("look", 0, "Service case contains Map Server and Worker.\n\nMap Server handles Map.\n\nWorker handles Compute.\n\nChoices\n1. Map Server\n2. Worker") ||
         !ask("2", 2, "Worker handles Compute.") ||
         !ask("look at Map Server", 1, "Map Server handles Map.") ||
         !ask("Choose something else", 0, "Choose an option by number or name, or type look.")) {
@@ -45,7 +45,7 @@ int main() {
     }
     write(values, "Navigation");
     if (!ask("choose Map Server", 1, "Map Server handles Navigation.") ||
-        !ask("look", 0, "Service case contains Map Server and Worker. Map Server handles Navigation. Worker handles Compute.\n\nChoices\n1. Map Server\n2. Worker")) {
+        !ask("look", 0, "Service case contains Map Server and Worker.\n\nMap Server handles Navigation.\n\nWorker handles Compute.\n\nChoices\n1. Map Server\n2. Worker")) {
         std::cerr << "Text adventure did not use the updated table fact\n";
         return 1;
     }

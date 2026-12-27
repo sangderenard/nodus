@@ -1,3 +1,4 @@
+#include "../module_library/source/tools/house/walk_collide.h"
 #include "nodus_headless_abi.h"
 #include "port_empty.h"
 #include "tcp_byte_stream_tool.h"
@@ -9,6 +10,8 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <iomanip>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -123,7 +126,58 @@ std::string display_place(std::string_view id) {
     return name;
 }
 
+studio::WalkCollideSettings read_walker(NodusHeadlessGraph* root, const char* identity) {
+    NodusHeadlessGraph* canvas{};
+    const int table = nodus_headless_find_place(root, ("@" + std::string(identity)).c_str(), &canvas);
+    if (canvas && table >= 0) {
+        for (int row = 0; row < nodus_headless_get_module_row_count(canvas, table); ++row) {
+            std::size_t size{};
+            nodus_headless_get_row_state(canvas, table, row, nullptr, 0, &size);
+            if (size < sizeof(std::uint32_t)) continue;
+            std::vector<std::uint8_t> bytes(size);
+            if (!nodus_headless_get_row_state(canvas, table, row, bytes.data(), bytes.size(), &size))
+                continue;
+            MemoryInputArchive archive(bytes);
+            studio::WalkCollideSettings settings;
+            if (settings.deserialize(archive)) return settings;
+        }
+    }
+    throw std::runtime_error("Cannot read the walker's saved place geometry");
+}
+
+struct Footprint {
+    studio::Vec span{};
+};
+
+Footprint footprint(const studio::WalkCollideSettings& walker, std::string_view id) {
+    const auto place = std::find_if(walker.places.begin(), walker.places.end(),
+        [&](const auto& item) { return item.name == id; });
+    if (place == walker.places.end() || place->surfaces.empty())
+        throw std::runtime_error("No walking surfaces for " + std::string(id));
+
+    const double infinity = std::numeric_limits<double>::infinity();
+    studio::Vec low{infinity, infinity, infinity};
+    studio::Vec high{-infinity, -infinity, -infinity};
+    using studio::operator+;
+    for (const auto& surface : place->surfaces)
+        for (const auto& corner : {surface.origin, surface.origin + surface.u,
+                                  surface.origin + surface.v, surface.origin + surface.u + surface.v})
+            for (std::size_t axis = 0; axis < corner.size(); ++axis) {
+                if (!std::isfinite(corner[axis])) throw std::runtime_error("Invalid walking surface");
+                low[axis] = std::min(low[axis], corner[axis]);
+                high[axis] = std::max(high[axis], corner[axis]);
+            }
+    return {{high[0] - low[0], high[1] - low[1], high[2] - low[2]}};
+}
+
+std::string metres(double value) {
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(1) << value;
+    return out.str();
+}
+
 struct CrossingMap {
+    std::vector<std::string> ids;
     std::vector<std::string> names;
     std::vector<std::vector<int>> neighbors;
     int at{};
@@ -133,6 +187,7 @@ CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map
                               const std::string& state_identity) {
     const int tables = nodus_headless_get_module_count(canvas);
     CrossingMap result;
+    result.ids.resize(tables);
     result.names.resize(tables);
     result.neighbors.resize(tables);
     const auto prefix = map_name + "/place/";
@@ -141,7 +196,10 @@ CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map
         char identity[1024]{};
         if (nodus_headless_module_identity(canvas, table, identity, sizeof(identity)) <= 0) continue;
         const std::string_view id(identity);
-        if (id.starts_with(prefix)) result.names[table] = display_place(id.substr(prefix.size()));
+        if (id.starts_with(prefix)) {
+            result.ids[table] = id.substr(prefix.size());
+            result.names[table] = display_place(result.ids[table]);
+        }
         if (id == state_identity) state = table;
     }
     std::uint64_t count{};
@@ -174,8 +232,8 @@ CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc != 7 && argc != 8) {
-        std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity]\n");
+    if (argc < 7 || argc > 9) {
+        std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity [walk board identity]]\n");
         return 2;
     }
     const std::string_view port_text = argv[4];
@@ -197,7 +255,9 @@ int main(int argc, char** argv) try {
         for (int row = 0; row < nodus_headless_get_module_row_count(parent, map) && !canvas; ++row)
             canvas = nodus_headless_row_canvas(parent, map, row);
     if (!canvas) throw std::runtime_error("The named map has no canvas");
-    const bool crossings = argc == 8;
+    const bool crossings = argc >= 8;
+    const bool place_geometry = argc == 9;
+    const auto walker = place_geometry ? read_walker(graph.get(), argv[8]) : studio::WalkCollideSettings{};
     const auto regions = crossings ? std::vector<Region>{} : map_regions(canvas, map_name);
     const auto walking = crossings ? read_crossing_map(canvas, map_name, argv[7]) : CrossingMap{};
     const auto count = crossings ? walking.neighbors[walking.at].size() : regions.size();
@@ -227,35 +287,46 @@ int main(int argc, char** argv) try {
     auto* labels = static_cast<char*>(field("choice_labels"));
     auto* names = static_cast<char*>(field("fact_names"));
     auto* values = static_cast<char*>(field("fact_values"));
+    const auto fact = [&](std::size_t index, std::size_t slot, std::string_view predicate, std::string_view value) {
+        const auto offset = (index * text_adventure_facts_per_choice + slot) * text_adventure_label_bytes;
+        write(names + offset, predicate);
+        write(values + offset, value);
+    };
+    const auto describe_geometry = [&](std::size_t index, int place) {
+        const auto span = footprint(walker, walking.ids[place]).span;
+        fact(index, 0, "spans", "about " + metres(span[0]) + " metres across and " +
+             metres(span[2]) + " metres deep");
+        if (span[1] < 0.05)
+            fact(index, 1, "has", "a nearly level walking surface");
+        else
+            fact(index, 1, "has", "about " + metres(span[1]) + " metres between its lowest and highest footing");
+    };
+    if (place_geometry) describe_geometry(text_adventure_scene_facts, walking.at);
     for (std::size_t index = 0; index < count; ++index) {
-        const auto fact = [&](std::size_t slot, std::string_view predicate, std::string_view value) {
-            const auto offset = (index * text_adventure_facts_per_choice + slot) * text_adventure_label_bytes;
-            write(names + offset, predicate);
-            write(values + offset, value);
-        };
         auto* label = labels + index * text_adventure_label_bytes;
         if (crossings) {
             const int place = walking.neighbors[walking.at][index];
             write(label, walking.names[place]);
+            if (place_geometry) describe_geometry(index, place);
             std::vector<std::string_view> others;
             for (const int neighbor : walking.neighbors[place])
                 if (neighbor != walking.at) others.push_back(walking.names[neighbor]);
             if (others.empty()) {
-                fact(0, "only connects to", walking.names[walking.at]);
+                fact(index, 2, "only connects to", walking.names[walking.at]);
             } else {
                 std::string destinations;
                 for (std::size_t other = 0; other < others.size(); ++other) {
                     if (other) destinations += other + 1 == others.size() ? (others.size() == 2 ? " and " : ", and ") : ", ";
                     destinations += others[other];
                 }
-                fact(0, "also connects to", destinations);
+                fact(index, 2, "also connects to", destinations);
             }
         } else {
             const auto& region = regions[index];
             write(label, region.name);
             const char* dimension[] = {"zero-dimensional", "one-dimensional", "two-dimensional", "three-dimensional"};
-            fact(0, "is", std::string("a ") + dimension[region.dimensions] + " region inside " + region.parent);
-            fact(1, "spans", region.extents);
+            fact(index, 0, "is", std::string("a ") + dimension[region.dimensions] + " region inside " + region.parent);
+            fact(index, 1, "spans", region.extents);
         }
     }
     const int adventure_row = bind(canvas, adventure, argv[5]);

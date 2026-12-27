@@ -9,6 +9,7 @@ namespace nodus::oop {
 inline constexpr std::size_t text_adventure_choices = 8;
 inline constexpr std::size_t text_adventure_label_bytes = 96;
 inline constexpr std::size_t text_adventure_facts_per_choice = 3;
+inline constexpr std::size_t text_adventure_scene_facts = text_adventure_choices;
 inline constexpr std::size_t text_adventure_command_bytes = 256;
 inline constexpr std::size_t text_adventure_paragraph_bytes = 2048;
 
