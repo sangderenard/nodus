@@ -156,13 +156,18 @@ inline std::set<std::string> kept_as_built(const fs::path& repo) {
 inline std::string quoted(const std::string& s) { std::string o = "\""; for (const char c : s) { if (c == '"' || c == '\\') o += '\\'; if (c >= ' ') o += c; } return o + "\""; }
 
 // The whole source, or "" with why. The same group gives the same text, and the same id, wherever it is written.
-inline std::string source_of(const Group& g, const fs::path& repo, std::string& id, std::string& why) {
+inline std::string source_of(const Group& g, const fs::path& checkout, std::string& id, std::string& why) {
+    // Module source paths can use a junction to keep the build paths short.
+    std::error_code error;
+    const auto repo = fs::canonical(checkout, error);
+    if (error) { why = "Cannot resolve the fusing checkout " + checkout.generic_string(); return {}; }
     std::ostringstream o;
     o << "// Several tables as one row (include/fused_rows.h). Written by nodus_headless_fuse_tables; made again, not edited.\n#include \"fused_rows.h\"\n\n";
     std::set<std::string> units;
     for (size_t i = 0; i < g.sources.size(); ++i) {
         Outside out;
-        const fs::path file = fs::absolute(g.sources[i]).lexically_normal();
+        const auto file = fs::canonical(g.sources[i], error);
+        if (error) { why = "Cannot resolve row source " + g.sources[i].generic_string(); return {}; }
         if (!look_outside(file, repo, out, why)) return {};
         const std::string at = file.lexically_relative(repo).generic_string(), n = std::to_string(i);
         if (at.empty() || at.rfind("..", 0) == 0) { why = file.generic_string() + " is outside the checkout"; return {}; }
