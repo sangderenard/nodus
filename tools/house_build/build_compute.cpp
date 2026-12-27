@@ -200,6 +200,7 @@ struct Layout {
     std::vector<Row> bios, work;
     std::vector<Row> dark;            // rows that run without power too, above the break: they read `powered` themselves
     std::optional<bool> rocker;       // on the mains behind a rear rocker, which starts closed or open; none: always on
+    bool switched_supply = false;   // supplied by a rear rocker on another table
 };
 // The power latch of a compute board: always on (the rack's boards are fed from the rack itself).
 Bytes board_latch() { return latch_settings(3, 1., 0., 1); }
@@ -234,7 +235,7 @@ template <class T> Row row_of(const std::string& tool, const T& settings) { retu
 int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
     std::vector<Row> rows;
     if (spec.rocker) rows.push_back({"power_switch", switch_settings(*spec.rocker)});
-    rows.push_back({"power_latch", spec.rocker ? on_mains() : board_latch()});
+    rows.push_back({"power_latch", spec.rocker || spec.switched_supply ? on_mains() : board_latch()});
     for (const auto& r : spec.dark) rows.push_back(r);
     rows.push_back(flow(h, "flow_break", "powered", 0));
     rows.push_back(flow(h, "flow_if", "boot", 1));
@@ -1311,10 +1312,21 @@ Matrix lay_matrix(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& 
 // A receiver machine (the Lab TV, the Lab VCR): its boundary takes the DVI frame in. A receiver with a screen holds the
 // newest frame on a "pixel_hold" row and passes it out on its "screen" port: the Lab TV's, which the raster draws.
 struct Receiver { int holder = -1, row = -1; };
+bool lay_recorder_mains(HouseBuild& h, NodusHeadlessGraph* recorder, const std::string& name) {
+    const auto circuit = rocker_circuit(h, name + " mains");
+    if (!circuit) return false;
+    // The switch must still see presses when the DVI or capture queues stop moving.
+    Layout mains;
+    mains.rocker = circuit->closed;
+    board(h, recorder, name + " mains", cls("VcrMains"), mains);
+    return true;
+}
+
 Receiver lay_receiver(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& name, bool screen = false) {
     Receiver r;
     auto* canvas = h.machine(parent, name, &r.holder, &r.row);
     if (!screen) {
+        lay_recorder_mains(h, canvas, name);
         declare(canvas, "dvi_in", true);
         return r;
     }
@@ -1430,12 +1442,15 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             if (player_recording_path) throw std::runtime_error("The player DVI has two VCRs");
             int holder=-1, row=-1;
             auto* recorder=h.machine(parent,name,&holder,&row);
+            const bool switched_supply = lay_recorder_mains(h, recorder, name);
             Layout tap_layout;
+            tap_layout.switched_supply = switched_supply;
             const bool archive_geometry=h.has("map_data_dish");
             tap_layout.work.push_back(row_of("vcr_tap",studio::machines::VcrTapSettings{std::uint8_t(archive_geometry?3:2)}));
             int tap_pin=-1;
             const auto tap=board(h,recorder,name+"/DVI",cls("VcrDvi"),tap_layout,&tap_pin);
             Layout capture_layout;
+            capture_layout.switched_supply = switched_supply;
             auto ffmpeg=std::filesystem::u8path(nodus::exec::process_environment("NODUS_VCR_FFMPEG"));
             if (ffmpeg.empty()) {
 #ifdef _WIN32
@@ -1452,6 +1467,7 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             const auto capture=board(h,recorder,name+"/Capture",cls("VcrCapture"),capture_layout,&capture_pin);
             if(rack->archive) {
                 Layout candidates;
+                candidates.switched_supply = switched_supply;
                 ArchiveRefinementCandidateSettings settings{rack->archive->workspace.archive,1,0,2048,1024,true};
                 candidates.work.push_back(row_of("archive_refinement_candidates",settings));
                 int candidate_row=-1;
@@ -1471,12 +1487,14 @@ void lay_video(HouseBuild& h, const Rack* rack) {
                         ".archive_workspace:variant receipt","bytes "+std::to_string(sizeof(PanoramaVariantReceipt))+" slots 1 keep 0 empty skip");
             }
             Layout session_layout;
+            session_layout.switched_supply = switched_supply;
             session_layout.work.push_back(row_of("remote_session",studio::machines::VcrSettings{(h.home/"vcr").generic_string()}));
             int session_pin=-1;
             const auto session=board(h,recorder,name+"/Remote decision",cls("RemoteDecision"),session_layout,&session_pin);
             // The map's places, pictured whenever no journey is on: the list beside the takes says which, and without
             // one the row has nothing to ask for.
             Layout places_layout;
+            places_layout.switched_supply = switched_supply;
             places_layout.work.push_back(row_of("panorama_places",studio::machines::PanoramaPlacesSettings{
                 (h.home/"vcr"/"places"/"places.txt").generic_string(),(h.home/"vcr").generic_string()}));
             int places_pin=-1;
@@ -1489,6 +1507,7 @@ void lay_video(HouseBuild& h, const Rack* rack) {
                !nodus_headless_set_port_empty(recorder,session,pin(session_pin,19),nodus::kPortEmptySkip))
                 throw std::runtime_error("Cannot schedule the map's places");
             Layout clock_layout;
+            clock_layout.switched_supply = switched_supply;
             clock_layout.work.push_back({"timing_system_clock",{}});
             int clock_pin=-1;
             const auto clock=board(h,recorder,name+"/Decision clock",cls("DecisionClock"),clock_layout,&clock_pin);

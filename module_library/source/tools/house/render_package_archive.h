@@ -37,7 +37,8 @@ inline constexpr RenderAsset assets[]{
     // Exact native geometry filter inputs for later arbitrary archived views.
     {"blueprint-geometry-bounds.f64",false},{"blueprint-geometry-layout.f64",false},
     {"blueprint-geometry-occluders.f64",false},{"blueprint-geometry-group-members.f64",false},
-    {"blueprint-geometry-groups.txt",false},{"blueprint-geometry-excluded-labels.txt",false}
+    {"blueprint-geometry-groups.txt",false},{"blueprint-geometry-excluded-labels.txt",false},
+    {"blueprint-geometry-rooms.txt",false}
 };
 inline std::string hex(const std::array<std::uint8_t,32>& digest) {
     std::string value;

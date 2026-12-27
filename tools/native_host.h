@@ -64,6 +64,8 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <array>
+#include <optional>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -146,6 +148,9 @@ struct Options {
     std::string link_route_map;           // --link-route-map: the front's route map for routed links (LINK_HOST flag 1)
     long long console_port = -1;          // --console-port (0: the system picks); -1: no console
     std::string console_token_file;
+    std::string photo_command;
+    std::optional<std::array<std::int32_t, 2>> photo_dim;
+    std::int64_t photo_delay_ticks{};
     bool offscreen = false;
     bool save_state_on_exit=false;
     bool new_canvas = false;
@@ -230,7 +235,8 @@ inline std::string json_string(const std::string& s) {
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
         "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--offer-tuning", "--tune-first", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
-        "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift"};
+        "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift", "--photo-command",
+        "--photo-dim", "--photo-delay-ticks"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
     if (argc > 0 && argv[0]) o.beside = std::filesystem::absolute(argv[0]).parent_path().string();
@@ -321,6 +327,19 @@ inline bool parse(int argc, char** argv, Options& o) {
         }
         else if (name == "--watched-by") o.watched_by += value + "\n";
         else if (name == "--serve-graph") o.serve_graph = std::stoi(value);
+        else if (name == "--photo-command") o.photo_command = value;
+        else if (name == "--photo-dim") {
+            int lamp{}, step{};
+            char trailing{};
+            if (std::sscanf(value.c_str(), "%d:%d%c", &lamp, &step, &trailing) != 2 ||
+                lamp < 0 || lamp >= 4096 || step < -6 || step > 6 || !step)
+                throw std::invalid_argument("--photo-dim requires a lamp index and signed step count, e.g. 1:-1");
+            o.photo_dim = std::array<std::int32_t, 2>{lamp, step};
+        }
+        else if (name == "--photo-delay-ticks") {
+            o.photo_delay_ticks = std::stoll(value);
+            if (o.photo_delay_ticks < 0) throw std::invalid_argument("--photo-delay-ticks must be nonnegative");
+        }
         else if (name == "--fuse-hold") o.fuse_hold += value + "\n";
         else if (name == "--share-graph") o.share_graphs.push_back(value);
         else if (name == "--share-samples") o.share_samples.push_back(value);
@@ -528,6 +547,18 @@ public:
             if (o_.tune_minutes) call_tuner();
             clock_port_=nodus::shell::find_port(g_,nodus_shell_clock);
             gpu_port_=nodus::shell::find_port(g_,nodus_shell_gpu);
+            if (!o_.photo_command.empty()) {
+                photo_port_ = nodus::shell::find_port(g_, "house.photo_command");
+                if (!photo_port_ || o_.photo_command.size() >= sizeof(photo_command_))
+                    throw std::runtime_error("The canvas has no photo command port, or the command exceeds 127 bytes");
+                std::memcpy(photo_command_, o_.photo_command.data(), o_.photo_command.size());
+            }
+            if (o_.photo_dim) {
+                photo_dim_port_ = nodus::shell::find_port(g_, "house.photo_dim");
+                photo_started_port_ = nodus::shell::find_port(g_, "house.photo_exposure_started");
+                if (!photo_dim_port_ || !photo_started_port_)
+                    throw std::runtime_error("--photo-dim needs the firing camera's timed Fresnel ports");
+            }
             if(gpu_port_) {
                 // The same physical adapter enumeration used by the native Vulkan backend.
                 // Merely report a device capability. The placed library still chooses work placement.
@@ -592,6 +623,19 @@ public:
         const auto start=next;
         auto save_after = next;
         while (!stop_requested().load() && (o_.ticks < 0 || ticks_ < o_.ticks)) {
+            if (photo_port_ && ticks_ >= o_.photo_delay_ticks &&
+                nodus_headless_canvas_port_publish(photo_port_, "house.photo_command", photo_command_, sizeof(photo_command_)))
+                photo_port_ = nullptr;
+            if (photo_dim_port_) {
+                std::uint64_t ticket{};
+                std::size_t bytes{};
+                photo_started_ = photo_started_ || (nodus_headless_canvas_port_consume(
+                    photo_started_port_, "house.photo_exposure_started", &ticket, sizeof(ticket), &bytes) &&
+                    bytes == sizeof(ticket));
+                if (photo_started_ && nodus_headless_canvas_port_publish(
+                    photo_dim_port_, "house.photo_dim", o_.photo_dim->data(), sizeof(*o_.photo_dim)))
+                    photo_dim_port_ = nullptr;
+            }
             if(gpu_port_ && !gpu_sent_ && gpu_.adapter[0])
                 gpu_sent_=nodus_headless_canvas_port_publish(gpu_port_,nodus_shell_gpu,&gpu_,sizeof(gpu_))!=0;
             nodus::shell::give_clock(clock_port_,
@@ -765,6 +809,11 @@ private:
     NodusHeadlessGraph* g_ = nullptr;
     NodusHeadlessGraph* clock_port_=nullptr;
     NodusHeadlessGraph* gpu_port_=nullptr;
+    NodusHeadlessGraph* photo_port_=nullptr;
+    NodusHeadlessGraph* photo_dim_port_=nullptr;
+    NodusHeadlessGraph* photo_started_port_=nullptr;
+    bool photo_started_{};
+    char photo_command_[128]{};
     NodusShellGpu gpu_{};
     bool gpu_sent_=false;
     bool graph_report_=false;

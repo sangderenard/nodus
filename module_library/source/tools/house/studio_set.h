@@ -74,6 +74,10 @@ struct Room {
 };
 struct Lens { double shortest_mm{}, longest_mm{}, gate_width_mm{}, gate_height_mm{}, nearest_m{}; };
 
+inline Place forward_fill_place(double floor, const Place& camera) {
+    return {{camera.at[0], std::max(floor + .48, camera.at[1] - .66), camera.at[2] - .64}, camera.yaw};
+}
+
 // The face to be shot: its middle, size and bearing on the machine where it stands now, and the machine's own box.
 struct Face {
     Place middle;
@@ -87,7 +91,7 @@ struct Set {
     double focal_mm{}, distance{};
 };
 
-inline Set plan(const Room& room, const Lens& lens, const Face& face, double margin = .06) {
+inline Set plan(const Room& room, const Lens& lens, const Face& face, double margin = .06, bool allow_table = true) {
     Set set;
     const auto refuse = [&](std::string why) { set.why = std::move(why); return set; };
     if (!(face.width > 0.) || !(face.height > 0.)) return refuse("the face has no size");
@@ -100,7 +104,8 @@ inline Set plan(const Room& room, const Lens& lens, const Face& face, double mar
         z0 = std::min(z0, c * z - s * x); z1 = std::max(z1, c * z - s * x);
     }
     const double below = face.middle.at[1] - face.low[1], above = face.high[1] - face.middle.at[1];
-    set.on_table = x1 - x0 <= room.table_width && z1 - z0 <= room.table_depth && room.floor + room.table_height + below + above < room.ceiling;
+    set.on_table = allow_table && x1 - x0 <= room.table_width && z1 - z0 <= room.table_depth &&
+                   room.floor + room.table_height + below + above < room.ceiling;
     const double stand = room.floor + (set.on_table ? room.table_height : 0.), middle = stand + below;
     if (middle + above >= room.ceiling) return refuse("the machine is taller than the studio");
     // Its box is over the middle of the set, so the face stands before it.

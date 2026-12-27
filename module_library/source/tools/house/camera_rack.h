@@ -24,6 +24,21 @@ namespace studio::machines {
 using RackVec = std::array<double,3>;
 using RackMat = std::array<float,16>;
 
+struct CameraHeadSettings {
+    bool archive_exposure{};
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w, house::magic("HRCH"), archive_exposure ? 2 : 1);
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version).ok || tag != house::magic("HRCH") || (version != 1 && version != 2)) return false;
+        archive_exposure = version == 2;
+        return true;
+    }
+};
+
 // The Blueprint appends one flag word per placement to its layout on the bounds fiber.
 // Rigid bounds use the walker matrices with the inventory overlay applied by the camera.
 inline constexpr double indexed_layout_packet = -10.;
