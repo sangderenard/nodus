@@ -714,6 +714,20 @@ void save_map(NodusHeadlessGraph* map, const char* destination, const char* map_
         throw std::runtime_error(std::string("Cannot save map ") + destination);
 }
 
+void mount_saved_objects(house_build::HouseBuild& build) {
+    for (auto& mount : build.lines_of("map_mount_canvas")) {
+        std::string name, file;
+        if (!(mount >> std::quoted(name) >> std::quoted(file)) || name.empty() || file.empty())
+            throw std::runtime_error("A mounted canvas needs a name and a saved file");
+        if (nodus_headless_find_place(build.top, ("@" + name).c_str(), nullptr) >= 0)
+            throw std::runtime_error("Duplicate mounted object " + name);
+        const auto source = build.packaged(file);
+        auto* child = build.machine(build.house, name);
+        if (!nodus_headless_load_file(child, source.string().c_str()))
+            throw std::runtime_error("Cannot mount " + source.string());
+    }
+}
+
 void save_blank_map(house_build::HouseBuild& build, const char* destination, const char* map_builder) {
     // A map starts from the existing walker, with just the declarations this mode uses.
     static const std::set<std::string> keys{
@@ -738,17 +752,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     if (playable) house_build::build_compute(build);
     house_build::build_walk(build);
 
-    for (auto& mount : build.lines_of("map_mount_canvas")) {
-        std::string name, file;
-        if (!(mount >> std::quoted(name) >> std::quoted(file)) || name.empty() || file.empty())
-            throw std::runtime_error("A mounted canvas needs a name and a saved file");
-        if (nodus_headless_find_place(root.get(), ("@" + name).c_str(), nullptr) >= 0)
-            throw std::runtime_error("Duplicate blank map machine " + name);
-        const auto source = build.packaged(file);
-        auto* child = build.machine(root.get(), name);
-        if (!nodus_headless_load_file(child, source.string().c_str()))
-            throw std::runtime_error("Cannot mount " + source.string());
-    }
+    mount_saved_objects(build);
     place_flock(build);
     house_build::build_plants(build);
     if (playable) {
@@ -842,6 +846,7 @@ int main(int argc, char** argv) {
             {"power", build_power, "build_power.cpp"},            {"outdoors", build_outdoors, "build_outdoors.cpp"},
             {"timing", build_timing, "build_timing.cpp"},         {"walk", build_walk, "build_walk.cpp"},
             {"offices", build_offices, "build_offices.cpp"},      {"objects", build_objects, "build_objects.cpp"},
+            {"mounted objects", mount_saved_objects, "house_build.cpp"},
             {"fabricators", build_fabricators, "build_fabricators.cpp"}, {"records", build_records, "build_records.cpp"},
             {"benches", build_benches, "build_compute.cpp"},
             {"plants", build_plants, "build_compute.cpp"},
@@ -878,6 +883,24 @@ int main(int argc, char** argv) {
             mix(read_all(argv[1]));
             if(network_head)mix("network-head");
             mix(read_all(h.packaged("blueprint-geometry-rooms.txt")));
+            for (auto& mount : h.lines_of("map_mount_canvas")) {
+                std::string name, file;
+                if (!(mount >> std::quoted(name) >> std::quoted(file)))
+                    throw std::runtime_error("A mounted canvas needs a name and a saved file");
+                const auto source = h.packaged(file);
+                if (!fs::is_regular_file(source)) throw std::runtime_error("Missing mounted object " + source.string());
+                mix(read_all(source));
+                const auto sidecar = fs::path(source.string() + ".modules");
+                if (fs::is_directory(sidecar)) {
+                    std::set<fs::path> files;
+                    for (const auto& entry : fs::recursive_directory_iterator(sidecar))
+                        if (entry.is_regular_file()) files.insert(entry.path());
+                    for (const auto& asset : files) {
+                        mix(fs::relative(asset, sidecar).generic_string());
+                        mix(read_all(asset));
+                    }
+                }
+            }
             // The chips compiled for the sockets are put into the package by themselves: one more or another one is another house.
             if (const fs::path chips = h.packaged("workbench/chips"); fs::is_directory(chips)) {
                 std::set<fs::path> fitted;
