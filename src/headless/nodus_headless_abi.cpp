@@ -5070,7 +5070,7 @@ int32_t take_peer_graph(NodusHeadlessGraph* top, const nodus::canvas_hook::Reque
 
 // Somebody looks for so many ticks of a sixtieth of a second; 0 ends it. `until` is one of the top's watched_... times.
 void see_watcher(uint64_t& until, int32_t ticks) {
-    until = ticks > 0 ? std::max(until, steady_ns() + uint64_t(ticks) * 1000000000ull / 60) : 0;
+    until = ticks > 0 ? std::max(until, steady_ns() + uint64_t(ticks) * uint64_t{1000000000} / 60) : 0;
 }
 // The page's viewers, by what each has on it: lines "all", "here" and "feed <name>".
 void see_viewers(NodusHeadlessGraph* top, int32_t ticks, const std::string& text) {
