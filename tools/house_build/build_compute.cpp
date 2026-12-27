@@ -1495,12 +1495,26 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             // one the row has nothing to ask for.
             Layout places_layout;
             places_layout.switched_supply = switched_supply;
-            places_layout.work.push_back(row_of("panorama_places",studio::machines::PanoramaPlacesSettings{
-                (h.home/"vcr"/"places"/"places.txt").generic_string(),(h.home/"vcr").generic_string()}));
+            PanoramaPlacesSettings place_settings{
+                (h.home/"vcr"/"places"/"places.txt").generic_string(),(h.home/"vcr").generic_string()};
+            if(auto heavens=h.lines_of("map_heavens");!heavens.empty()) {
+                std::string law;
+                VaneSettings vane;
+                heavens.front()>>std::quoted(law)>>vane.heading_deg>>vane.latitude_deg>>vane.longitude_deg;
+                if(!heavens.front() || !std::isfinite(vane.longitude_deg) || std::abs(vane.longitude_deg)>180.)
+                    throw std::runtime_error("Invalid longitude for the panorama clock");
+                place_settings.timed=true;
+                place_settings.longitude_minutes=int(std::lround(vane.longitude_deg*4.));
+            }
+            places_layout.work.push_back(row_of("panorama_places",place_settings));
             int places_pin=-1;
             const auto places=board(h,recorder,name+"/Places",cls("PanoramaPlaces"),places_layout,&places_pin);
             edge(recorder,places,pin(places_pin,0),session,pin(session_pin,19),bytes_fifo(sizeof(PanoramaRequest),1));
             edge(recorder,session,pin(session_pin,20),places,pin(places_pin,1),bytes_fifo(sizeof(PanoramaReceipt),1));
+            if(place_settings.timed) {
+                h.cable("@"+rack->phong_name+".phong_resolve:panorama deferred > @"+name+"/Remote decision.remote_session:panorama deferred",
+                        "bytes "+std::to_string(sizeof(PanoramaReceipt))+" slots 1 empty skip");
+            }
             if(!nodus_headless_set_module_exec_mode(recorder,places,0) ||
                !nodus_headless_set_module_empty_input(recorder,places,1) ||
                !nodus_headless_set_port_empty(recorder,places,pin(places_pin,1),nodus::kPortEmptySkip) ||

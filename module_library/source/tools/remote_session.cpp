@@ -45,7 +45,7 @@ public:
         archive_=std::move(settings);
         return true;
     }
-    int32_t row_port_count() const override { return 21; }
+    int32_t row_port_count() const override { return 22; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
             case 0:return {ToolPortKind::Argument,0.f,.2f,"decision request",sizeof(navigation::JourneyRequest)};
@@ -69,6 +69,7 @@ public:
             case 18:return {ToolPortKind::Argument,0.f,.99f,"recorded mode anchor",sizeof(RecordedModeAnchor)};
             case 19:return {ToolPortKind::Argument,0.f,.995f,"place request",sizeof(PanoramaRequest)};
             case 20:return {ToolPortKind::Return,1.f,.995f,"place receipt",sizeof(PanoramaReceipt)};
+            case 21:return {ToolPortKind::Argument,0.f,.995f,"panorama deferred",sizeof(PanoramaReceipt)};
             default:return {};
         }
     }
@@ -150,7 +151,7 @@ public:
                         // A picture of one place comes after every journey, and holds the next for that one picture.
                         PanoramaRequest place{};
                         if(p.can_publish(p.host,8,1)&&p.can_publish(p.host,20,1)&&take(19,place)) {
-                            if(place.standalone==panorama_place&&place.ticket&&std::ranges::all_of(place.eye,[](double v){return std::isfinite(v);})) {
+                            if(is_panorama_place(place)&&place.ticket&&std::ranges::all_of(place.eye,[](double v){return std::isfinite(v);})) {
                                 request_={place.ticket,place.room,-1,0};background_=false;
                                 send(8,place);state_=State::place;
                             } else send(20,PanoramaReceipt{place.ticket,0});
@@ -293,7 +294,7 @@ public:
             }
             case State::place: {
                 PanoramaReceipt receipt{};
-                if(!p.can_publish(p.host,20,1)||!take(9,receipt)||receipt.ticket!=request_.ticket)break;
+                if(!p.can_publish(p.host,20,1)||(!take(9,receipt)&&!take(21,receipt))||receipt.ticket!=request_.ticket)break;
                 send(20,receipt);state_=State::idle;break;
             }
             case State::stopping: {

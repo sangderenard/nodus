@@ -4,6 +4,8 @@
 #include "heavens_ephemeris.h"
 #include "data_dish.h"
 #include "playback_signals.h"
+#include <cmath>
+#include <filesystem>
 
 namespace studio::machines {
 // Finished takes roll: after each take the oldest finished takes are dropped
@@ -130,13 +132,37 @@ struct PanoramaRequest {
     std::array<double,3> eye{};
     std::int32_t room{-1};
     std::uint32_t width{4096}, height{2048};
-    std::uint32_t standalone{}; // 1: an explicitly requested stationary node, without traversal frames; 2: panorama_place
+    std::uint32_t standalone{}; // low four bits: 1 stationary node, 2 legacy place, 3 timed place; upper bits are timed bake settings
 };
 // A place of the walkable map, pictured with the base shader at the live view's exposure. The recorder keeps it as
 // places/place-<ticket>, beside the takes: it is not a journey's node, so it is neither rolled away with old takes nor
 // drawn again by the archive refinement.
 inline constexpr std::uint32_t panorama_place=2;
 inline std::string panorama_place_name(std::uint64_t ticket) { return "place-"+std::to_string(ticket); }
+inline constexpr std::uint32_t panorama_timed_place=3;
+inline bool is_timed_panorama(const PanoramaRequest& request) { return (request.standalone&15)==panorama_timed_place; }
+inline unsigned panorama_bake(const PanoramaRequest& request) { return request.standalone>>4; }
+inline bool is_panorama_place(const PanoramaRequest& request) {
+    return request.standalone==panorama_place || is_timed_panorama(request);
+}
+inline constexpr unsigned panorama_bake_background=4, panorama_bake_full_quality=8;
+inline unsigned panorama_day_slot(double days, int longitude_minutes) {
+    // J2000 starts at noon UTC. Round local solar time to the nearest six-hour slot.
+    const double day=days+.5+double(longitude_minutes)/1440.;
+    return unsigned(std::floor((day-std::floor(day))*4.+.5))%4;
+}
+inline bool panorama_bake_matches(const PanoramaRequest& request, const SkyState& sky) {
+    return sky.revision>0. && std::isfinite(sky.days) && (panorama_bake(request)>>4)<=1440 &&
+        panorama_day_slot(sky.days,int(panorama_bake(request)>>4)-720)==(panorama_bake(request)&3);
+}
+inline std::filesystem::path panorama_place_directory(std::filesystem::path places, const PanoramaRequest& request) {
+    if (is_timed_panorama(request)) {
+        constexpr const char* times[]{"00","06","12","18"};
+        places/=times[panorama_bake(request)&3];
+        places/=(panorama_bake(request)&panorama_bake_full_quality)?"full":"base";
+    }
+    return places/panorama_place_name(request.ticket);
+}
 static_assert(sizeof(PanoramaRequest)==48);
 struct RecordedModeAnchor {PanoramaRequest request{};std::array<double,3> direction{};};
 static_assert(sizeof(RecordedModeAnchor)==72);

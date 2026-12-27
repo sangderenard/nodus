@@ -222,6 +222,7 @@ void lay_heavens(HouseBuild& h) {
     // The data dish sends explicit environment samples, rather than a running
     // room tick. Evaluate every changed sample, including a small rewind.
     if(h.has("map_data_dish"))setup.period_s=0.;
+    setup.follow_shell=h.has("map_video_lab_vcr");
     const auto ephemeris_law = read_law(h, table_file, "heavens' ephemeris law", 1);
 
     // The ephemeris: the weather vane and the shell clock in, the sky out.
@@ -241,6 +242,14 @@ void lay_heavens(HouseBuild& h) {
         // Game time (pin 0) is the house clock's, wired with the clock.
         boundary_in(house, "weather_vane", t, port(heavens.ephemeris_in, 1), sizeof(VaneSettings), 2, true);
         boundary_in(house, nodus_shell_clock, t, port(heavens.ephemeris_in, 2), sizeof(NodusShellClock), 2, true);
+    }
+    for(auto& line:h.lines_of("map_video_lab_vcr")) {
+        std::string recorder;
+        line>>std::quoted(recorder);
+        if(nodus_headless_find_place(h.top,("@"+recorder+"/Places").c_str(),nullptr)<0)continue;
+        h.split("Heavens","heavens_ephemeris_out",{"environment state"},sizeof(EnvironmentReading),false,true);
+        h.cable("@Heavens.heavens_ephemeris_out:environment state > @"+recorder+"/Places.panorama_places:house environment",
+                "bytes "+std::to_string(sizeof(EnvironmentReading))+" slots 2 keep 1 empty skip");
     }
     int sky_from_table = heavens.ephemeris, sky_from_contact = port(heavens.ephemeris_out, 0);
     int sky_bytes = int(sizeof(SkyState));
