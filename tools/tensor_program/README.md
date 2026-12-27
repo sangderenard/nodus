@@ -20,8 +20,14 @@ recorder is retained as comments.
 
 `turing/tools/signal_graph_to_nodus.py` retains the Spectral Analyzer demo topology: three sources, two delayed echoes,
 a feedback ring, a mixer, nonlinear detector and limiter, a loudspeaker and a spectrum. The old forward-capture builder
-is commented out. A saved canvas made by that builder is part of the historical experiment. The launcher retains
-`-Stop` for an old instance. Restarting the demo requires a native row for the solved signal program.
+is commented out. The script uses Spectral's GraphSolver to solve the fixed transfer coefficients, then builds one
+native LLVM row through Turing's public compiler. The row accepts real and imaginary columns for the three live feeds
+and the Fourier matrix. It returns the real and imaginary columns for each of the eleven computed nodes.
+
+    python -B <turing>/tools/signal_graph_to_nodus.py --spectral-root <spectral-analyzer> --nodus-root <nodus> --output-dir <scratch>
+
+Add `--headless-library <nodus_headless.dll>` to load the product in a detached Nodus graph and check it against
+GraphSolver. The launcher still retains `-Stop` for the historical canvas.
 
 Historical run on 2026-12-25, 512 samples a tick: 1,099 recorded steps, of them 242 on signals, became 20 tables (35 with the three sources, their states and the ends). Laid as
 rows they stay within 2.4e-07 of the solver. About 0.86 ms a tick: twelve times faster than the signal at 48 kHz.
