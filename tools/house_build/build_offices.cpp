@@ -1195,7 +1195,11 @@ void lay_player_controls(HouseBuild& h) {
     if (dishes.size()>1 || antennas.size()>1) throw std::runtime_error("Expected one A/V dish and radio mast");
     auto machines = h.lines_of("map_walk_board");
     if (machines.empty()) throw std::runtime_error("The player's controls need the Walk / Collide map machine");
-    const auto walker = machine_of(h, h.house, owner_of(word(machines[0], "walk board")));
+    const auto board = word(machines[0], "walk board");
+    const auto map_machine = machine_of(h, h.house, owner_of(board));
+    const auto walker = h.has("map_go_to")
+        ? machine_of(h, map_machine.canvas, board + "/Go To connector")
+        : map_machine;
     auto* canvas = walker.canvas;
     std::string mast,antenna;
     if (!antennas.empty()) mast = word(antennas[0], "Radio mast board");
