@@ -1,6 +1,7 @@
 // nodus_house_build <scene file> <package folder> <module library root> <out canvas>
 // See house_build.h.
 #include "house_build.h"
+#include "house/map_region.h"
 #include "machine_table.h"
 #include "port_split.h"
 #include "../../tests/headless_rows.h"
@@ -115,6 +116,14 @@ void HouseBuild::bind_place(NodusHeadlessGraph* canvas, int module, const std::s
 }
 
 std::string HouseBuild::room_of(const std::string& name) const {
+    const std::string* region = nullptr;
+    std::size_t length = 0;
+    for (const auto& [owner, place] : bounded_placement_rooms)
+        if (owner.size() > length && (name == owner || name.starts_with(owner + "/"))) {
+            region = &place;
+            length = owner.size();
+        }
+    if (region) return *region;
     const auto it=placement_rooms.find(name.substr(0,name.find('/')));
     return it==placement_rooms.end() ? std::string{} : it->second;
 }
@@ -767,6 +776,66 @@ void mount_in_saved_map(const char* map, const char* declaration, const char* de
         throw std::runtime_error(std::string("Cannot save map ") + destination);
 }
 
+using studio::machines::MapRegionBounds;
+
+MapRegionBounds read_region_bounds(std::istream& line) {
+    MapRegionBounds bounds;
+    for (double& coordinate : bounds.minimum) line >> coordinate;
+    for (double& coordinate : bounds.maximum) line >> coordinate;
+    if (!line || !bounds.valid() || !(line >> std::ws).eof())
+        throw std::runtime_error("Invalid map bounds");
+    return bounds;
+}
+
+void lay_blank_regions(house_build::HouseBuild& build) {
+    if (!build.has("map_place")) return;
+    build.read_places();
+    auto* map = build.machine(build.house, build.map_identity);
+    studio::machines::MapRegions regions;
+    for (auto& line : build.lines_of("map_place")) {
+        std::string name;
+        line >> std::quoted(name);
+        const auto bounds = read_region_bounds(line);
+        if (bounds.minimum == bounds.maximum) throw std::runtime_error("A map region needs at least one extent");
+        regions.emplace(name, bounds);
+    }
+    std::map<std::string, NodusHeadlessGraph*> placed;
+    const auto lay = [&](auto&& self, const std::string& name) -> NodusHeadlessGraph* {
+        if (const auto known = placed.find(name); known != placed.end()) return known->second;
+        const auto& bounds = regions.at(name);
+        studio::machines::MapRegions enclosing;
+        for (const auto& [other, outer] : regions)
+            if (outer.strictly_contains(bounds)) enclosing.emplace(other, outer);
+        const auto parent = studio::machines::map_region_parent(enclosing, bounds);
+        auto* canvas = parent.empty() ? map : self(self, parent);
+        const int table = build.table(canvas, name);
+        build.bind_place(canvas, table, name);
+        build.table_class(canvas, table, "nodus.table-class.v1\nclass MapRegion\nfield minimum float64 3\nfield maximum float64 3\n");
+        for (const auto& [field, point] : {std::pair{"minimum", &bounds.minimum}, std::pair{"maximum", &bounds.maximum}}) {
+            std::uint64_t count{};
+            const char* storage{};
+            auto* target = nodus_headless_module_object_field(canvas, table, field, &count, &storage);
+            if (!target || count != point->size() || !storage || std::string_view(storage) != "float64")
+                throw std::runtime_error("Invalid map region table");
+            std::memcpy(target, point->data(), sizeof(*point));
+        }
+        auto* child = nodus_headless_row_canvas(canvas, table, 0);
+        if (!child) throw std::runtime_error("Cannot open map region " + name);
+        placed.emplace(name, child);
+        return child;
+    };
+    for (const auto& region : regions) lay(lay, region.first);
+    for (auto& line : build.lines_of("map_placement_bounds")) {
+        std::string owner;
+        if (!(line >> std::quoted(owner)) || owner.empty() || owner == build.map_identity)
+            throw std::runtime_error("Invalid bounded map placement");
+        const auto bounds = read_region_bounds(line);
+        const auto parent = studio::machines::map_region_parent(regions, bounds);
+        if (!parent.empty() && !build.bounded_placement_rooms.emplace(owner, parent).second)
+            throw std::runtime_error("Duplicate bounded map placement " + owner);
+    }
+}
+
 void save_blank_map(house_build::HouseBuild& build, const char* destination, const char* map_builder) {
     // A map starts from the existing walker, with just the declarations this mode uses.
     static const std::set<std::string> keys{
@@ -775,7 +844,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber", "map_phong_target_fps",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
-        "face_control", "door", "hinge", "cabinet_leaf",
+        "face_control", "door", "hinge", "cabinet_leaf", "map_place", "map_placement_bounds",
     };
     for (const auto& [key, value] : build.ordered)
         if (!keys.contains(key)) throw std::runtime_error("Unexpected blank map declaration " + key);
@@ -788,6 +857,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     if (!root) throw std::runtime_error("Cannot create the blank map canvas");
     build.top = build.house = root.get();
     const bool playable = build.has("map_native_head_peer");
+    lay_blank_regions(build);
     if (playable) house_build::build_compute(build);
     house_build::build_walk(build);
 
