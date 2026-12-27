@@ -1,6 +1,10 @@
 """Terminal client for a native Nodus text adventure on a loopback byte stream."""
 
 import argparse
+import json
+from pathlib import Path
+import random
+import re
 import socket
 import struct
 import sys
@@ -16,7 +20,37 @@ def receive(sock, size):
     return answer
 
 
-def run(port):
+def render_baked_prose(reply, catalog):
+    # Only replace exact native fact and notice text. The graph still selects the
+    # rooms and notices and writes the current connection sentence and menu.
+    prose, separator, menu = reply.partition("\n\nChoices\n")
+    paragraphs = prose.split("\n\n")
+    notices = {}
+    for index, paragraph in enumerate(paragraphs):
+        dimensions, marker, rest = paragraph.partition(". It has ")
+        if not marker:
+            continue
+        ground, _, next_sentence = rest.partition(". ")
+        key = dimensions + marker + ground.removesuffix(".") + "."
+        variants = catalog.get(key)
+        if not variants:
+            continue
+        variant = random.choice(variants)
+        room = dimensions.partition(" spans ")[0]
+        description = variant["room"]
+        heading, _, detail = description.partition(". ")
+        if heading.casefold() in (room.casefold(), "the " + room.casefold()):
+            # Keep the room name in the first descriptive sentence.
+            subject = re.match(r"(?:It|(?:This|The) (?:room|area|space))\b", detail)
+            if subject:
+                description = heading + detail[subject.end():]
+        paragraphs[index] = description + (" " + next_sentence if next_sentence else "")
+        for name, description in variant["objects"].items():
+            notices[f"You notice {name} in {room}."] = description
+    return "\n\n".join(notices.get(paragraph, paragraph) for paragraph in paragraphs) + separator + menu
+
+
+def run(port, catalog=None):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
         # Allow the adapter to deliver its fallback after 730 seconds.
         sock.settimeout(740)
@@ -40,7 +74,10 @@ def run(port):
                 reply_ticket, paragraph = struct.unpack(f"<Q{size - 8}s", receive(sock, size))
                 if (reply_ticket & ~progress_flag) != ticket:
                     raise OSError(f"Unexpected reply ticket {reply_ticket}")
-                print(paragraph.split(b"\0", 1)[0].decode("utf-8"), flush=True)
+                text = paragraph.split(b"\0", 1)[0].decode("utf-8")
+                if catalog and not (reply_ticket & progress_flag):
+                    text = render_baked_prose(text, catalog)
+                print(text, flush=True)
                 if not (reply_ticket & progress_flag):
                     break
         ask("look")
@@ -57,9 +94,11 @@ def run(port):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", type=int)
+    parser.add_argument("--prose", type=Path, help="pre-baked House prose catalog")
     args = parser.parse_args()
     try:
-        run(args.port)
+        catalog = json.loads(args.prose.read_text(encoding="utf-8")) if args.prose else None
+        run(args.port, catalog)
     except (OSError, ValueError, KeyboardInterrupt) as error:
         print(f"Text adventure: {error}", file=sys.stderr)
         sys.exit(1)
