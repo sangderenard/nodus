@@ -179,12 +179,13 @@ inline constexpr const char* phong_layer_names[]{"","direct","shadows","specular
 inline constexpr int phong_layer_count = int(sizeof(phong_layer_names)/sizeof(*phong_layer_names));
 // A frame order's levels: what level k drops for speed on top of the levels before it, by the raster row's own pass
 // names, and the share of the picture's width and of its height it is drawn at. Passes go first: samples and the lens's
-// blur (the exposure stays), then the lamps' and the sun's highlights, then every shadow, so light passes through walls.
-// After them the pixels: 9 of 16, then 1 of 4. The picture handed on keeps its size, for the smaller one is enlarged into
-// it. Only a live feed's own draw is stripped: a recorded exposure, a panorama, a still and a view wider than a lens are
-// whole.
+// blur (the exposure stays), then highlights, then Base with unshadowed lamps. After the direct shadows go, the sky's
+// occlusion stays through both reductions in size. The smaller picture is enlarged into the original target.
+// Only a live feed's display draw is stripped.
 struct PhongLevel { const char* drops; double size; };
-inline constexpr PhongLevel phong_level_steps[]{{"msaa,blur",1.},{"specular",1.},{"shadows",1.},{"",.75},{"",.5}};
+inline constexpr PhongLevel phong_level_steps[]{
+    {"msaa,blur",1.},{"specular",1.},{"fast shader",1.},{"shadows",1.},{"",.75},{"",.5},{"sky occlusion",.5}
+};
 inline constexpr std::uint64_t phong_levels = sizeof(phong_level_steps)/sizeof(*phong_level_steps);
 // The MARKS switch's positions: what the cartoon shader draws its shade with. `mix` is how much of each of its eight
 // marks (pen strokes, dots, big dots, leopard, cheetah, zebra, tiger, giraffe: spectral-analyzer live_cel.frag.glsl);
