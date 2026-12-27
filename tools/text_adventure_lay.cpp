@@ -1,5 +1,6 @@
 #include "../module_library/source/tools/house/walk_collide.h"
 #include "nodus_headless_abi.h"
+#include "canvas_row_tool.h"
 #include "port_empty.h"
 #include "tcp_byte_stream_tool.h"
 #include "text_adventure.h"
@@ -35,6 +36,31 @@ int add_table(NodusHeadlessGraph* canvas, const char* label, int x) {
     return table;
 }
 
+NodusHeadlessGraph* add_machine(NodusHeadlessGraph* parent) {
+    const int table = add_table(parent, "Text adventure", 80);
+    const int row = nodus_headless_bind_plugin_tool(parent, table, nodus::canvas_row::kCanvasRowToolId);
+    constexpr std::string_view empty_canvas = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+    MemoryOutputArchive state;
+    const std::uint32_t header[] = {0x3152434E, 1}; // Canvas row's NCR1 v1 record.
+    const std::uint64_t bytes = empty_canvas.size();
+    if (row < 0 || !state.write(header, sizeof(header)) || !state.write(&bytes, sizeof(bytes)) ||
+        !state.write(empty_canvas.data(), empty_canvas.size()) ||
+        !nodus_headless_set_row_state(parent, table, row, state.bytes.data(), state.bytes.size()) ||
+        !nodus_headless_set_module_empty_input(parent, table, 1))
+        throw std::runtime_error("Cannot create the text adventure machine");
+    auto* machine = nodus_headless_row_canvas(parent, table, row);
+    if (!machine) throw std::runtime_error("The text adventure machine has no canvas");
+    return machine;
+}
+
+int localhost_port(std::string_view text) {
+    int port{};
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), port);
+    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() || port < 1024 || port > 65535)
+        throw std::runtime_error("Specify a localhost port from 1024 to 65535");
+    return port;
+}
+
 int bind(NodusHeadlessGraph* canvas, int table, const char* library) {
     char id[512]{};
     if (!nodus_headless_load_row_library(library, id, sizeof(id)))
@@ -53,6 +79,27 @@ void wire(NodusHeadlessGraph* canvas, GP_CanvasEdgeDesc ends, int bytes) {
     const NodusHeadlessFifoConfig fifo{bytes, 4, 0, -1, 2, 0, 0};
     if (edge < 0 || !nodus_headless_configure_edge_fifo(canvas, edge, &fifo))
         throw std::runtime_error("Cannot wire text adventure");
+}
+
+int stream_board(NodusHeadlessGraph* canvas, const char* name, int x, const char* library,
+                 int port, int send, int receive, bool dial, int& row) {
+    const int board = add_table(canvas, name, x);
+    row = bind(canvas, board, library);
+    nodus::net::TcpByteStreamConfig stream;
+    stream.id = "tcp_byte_stream";
+    stream.port = static_cast<std::uint16_t>(port);
+    stream.send_bytes = send;
+    stream.receive_bytes = receive;
+    stream.maximum_frame_bytes = std::max(send, receive);
+    stream.reconnectable = true;
+    stream.dial = dial;
+    MemoryOutputArchive settings;
+    if (!stream.serialize(settings) ||
+        !nodus_headless_set_row_state(canvas, board, row, settings.bytes.data(), settings.bytes.size()) ||
+        !nodus_headless_set_module_empty_input(canvas, board, 1) ||
+        !nodus_headless_set_port_empty(canvas, board, contact(row, 0), nodus::kPortEmptySkip))
+        throw std::runtime_error(std::string("Cannot configure ") + name);
+    return board;
 }
 
 struct Region {
@@ -257,15 +304,13 @@ CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc < 7 || argc > 9) {
-        std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity [walk board identity]]\n");
+    if (argc < 7 || argc > 10) {
+        std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity [walk board identity [narrator eth0 localhost port]]\n");
         return 2;
     }
-    const std::string_view port_text = argv[4];
-    int port{};
-    const auto parsed = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port);
-    if (parsed.ec != std::errc{} || parsed.ptr != port_text.data() + port_text.size() || port < 1024 || port > 65535)
-        throw std::runtime_error("Specify a loopback port from 1024 to 65535");
+    const int port = localhost_port(argv[4]);
+    const int eth_port = argc == 10 ? localhost_port(argv[9]) : 0;
+    if (eth_port == port) throw std::runtime_error("Terminal and eth0 need distinct localhost ports");
     if (std::filesystem::exists(argv[2]) || std::filesystem::exists(std::string(argv[2]) + ".modules"))
         throw std::runtime_error("Output canvas or sidecar already exists");
     const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)>
@@ -281,7 +326,7 @@ int main(int argc, char** argv) try {
             canvas = nodus_headless_row_canvas(parent, map, row);
     if (!canvas) throw std::runtime_error("The named map has no canvas");
     const bool crossings = argc >= 8;
-    const bool place_geometry = argc == 9;
+    const bool place_geometry = argc >= 9;
     const auto walker = place_geometry ? read_walker(graph.get(), argv[8]) : studio::WalkCollideSettings{};
     const auto regions = crossings ? std::vector<Region>{} : map_regions(canvas, map_name);
     const auto walking = crossings ? read_crossing_map(canvas, map_name, argv[7]) : CrossingMap{};
@@ -291,12 +336,13 @@ int main(int argc, char** argv) try {
     if (crossings && !isolate(graph.get(), canvas))
         throw std::runtime_error("Cannot locate terminal canvas in the isolated copy");
 
-    const int adventure = add_table(canvas, "Text adventure", 80);
+    auto* machine = add_machine(canvas);
+    const int adventure = add_table(machine, "Text adventure/faculty", 80);
     const auto table_class = nodus::serialize_table_class(text_adventure_binding().table_class());
-    if (!nodus_headless_set_module_class(canvas, adventure, table_class.c_str()))
+    if (!nodus_headless_set_module_class(machine, adventure, table_class.c_str()))
         throw std::runtime_error("Cannot bind the text adventure object");
     const auto field = [&](const char* name) {
-        auto* data = nodus_headless_module_object_field(canvas, adventure, name, nullptr, nullptr);
+        auto* data = nodus_headless_module_object_field(machine, adventure, name, nullptr, nullptr);
         if (!data) throw std::runtime_error(std::string("Missing text adventure field ") + name);
         return data;
     };
@@ -372,27 +418,28 @@ int main(int argc, char** argv) try {
             fact(index, 1, "spans", region.extents);
         }
     }
-    const int adventure_row = bind(canvas, adventure, argv[5]);
+    const int adventure_row = bind(machine, adventure, argv[5]);
+    int peer_row{};
+    const int peer = stream_board(machine, "Text adventure/terminal", 360, argv[6],
+                                  port, sizeof(TextAdventureReply), sizeof(TextAdventureOrder), false, peer_row);
+    wire(machine, {peer, contact(peer_row, 1), adventure, contact(adventure_row, 0)}, sizeof(TextAdventureOrder));
+    wire(machine, {adventure, contact(adventure_row, 1), peer, contact(peer_row, 0)}, sizeof(TextAdventureReply));
 
-    const int peer = add_table(canvas, "Text adventure terminal", 360);
-    const int peer_row = bind(canvas, peer, argv[6]);
-    nodus::net::TcpByteStreamConfig stream;
-    stream.id = "tcp_byte_stream";
-    stream.port = static_cast<std::uint16_t>(port);
-    stream.send_bytes = sizeof(TextAdventureReply);
-    stream.receive_bytes = sizeof(TextAdventureOrder);
-    stream.maximum_frame_bytes = sizeof(TextAdventureReply);
-    stream.reconnectable = true;
-    MemoryOutputArchive settings;
-    if (!stream.serialize(settings) ||
-        !nodus_headless_set_row_state(canvas, peer, peer_row, settings.bytes.data(), settings.bytes.size()) ||
-        !nodus_headless_set_module_empty_input(canvas, peer, 1) ||
-        !nodus_headless_set_port_empty(canvas, peer, contact(peer_row, 0), nodus::kPortEmptySkip))
-        throw std::runtime_error("Cannot configure terminal transport");
-    wire(canvas, {peer, contact(peer_row, 1), adventure, contact(adventure_row, 0)}, sizeof(TextAdventureOrder));
-    wire(canvas, {adventure, contact(adventure_row, 1), peer, contact(peer_row, 0)}, sizeof(TextAdventureReply));
+    if (eth_port) {
+        *static_cast<std::uint32_t*>(field("narrator_enabled")) = 1;
+        int eth_row{};
+        const int eth = stream_board(machine, "Text adventure/eth0", 640, argv[6], eth_port,
+                                     sizeof(TextAdventureNarration), sizeof(TextAdventureReply), true, eth_row);
+        if (!nodus_headless_set_module_empty_input(machine, adventure, 1) ||
+            !nodus_headless_set_port_empty(machine, adventure, contact(adventure_row, 0), nodus::kPortEmptySkip) ||
+            !nodus_headless_set_port_empty(machine, adventure, contact(adventure_row, 3), nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot configure the narrator reply port");
+        wire(machine, {adventure, contact(adventure_row, 2), eth, contact(eth_row, 0)}, sizeof(TextAdventureNarration));
+        wire(machine, {eth, contact(eth_row, 1), adventure, contact(adventure_row, 3)}, sizeof(TextAdventureReply));
+    }
     if (!nodus_headless_save_file(graph.get(), argv[2])) throw std::runtime_error("Cannot save terminal canvas");
     std::printf("Text adventure object bound in %s, terminal on 127.0.0.1:%d\n", map_name.c_str(), port);
+    if (eth_port) std::printf("Narrator eth0 dials 127.0.0.1:%d\n", eth_port);
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());

@@ -2,6 +2,7 @@
 #include "tool_api.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <optional>
 
@@ -17,10 +18,12 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .5f, "text order", sizeof(TextAdventureOrder)};
         if (pin == 1) return {ToolPortKind::Return, 1.f, .5f, "text reply", sizeof(TextAdventureReply)};
+        if (pin == 2) return {ToolPortKind::Return, 1.f, .75f, "narration request", sizeof(TextAdventureNarration)};
+        if (pin == 3) return {ToolPortKind::Argument, 0.f, .75f, "narration result", sizeof(TextAdventureReply)};
         return {};
     }
 
@@ -29,6 +32,24 @@ public:
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
         if (pending_) {
+            if (!ports.publish(ports.host, 1, &*pending_, sizeof(TextAdventureReply))) return;
+            pending_.reset();
+        }
+        TextAdventureReply narration;
+        std::size_t received{};
+        const bool heard = ports.consume(ports.host, 3, &narration, sizeof(narration), &received) &&
+                           received == sizeof(narration);
+        if (waiting_) {
+            if (heard && narration.ticket == request_id_) {
+                if (!narration.paragraph.front()) narration = *waiting_;
+                narration.ticket = waiting_->ticket;
+                pending_ = narration;
+            } else if (std::chrono::steady_clock::now() >= deadline_) {
+                pending_ = *waiting_;
+            } else {
+                return;
+            }
+            waiting_.reset();
             if (!ports.publish(ports.host, 1, &*pending_, sizeof(TextAdventureReply))) return;
             pending_.reset();
         }
@@ -50,9 +71,22 @@ public:
                 std::shared_ptr<nodus::TableObject>{}, table));
             std::memcpy(adventure.data("command"), order.command.data(), order.command.size());
             std::string error;
-            if (adventure.call("respond", {}, nullptr, &error))
+            if (adventure.call("respond", {}, nullptr, &error)) {
                 std::memcpy(reply.paragraph.data(), adventure.data("paragraph"), reply.paragraph.size());
-            else
+                const auto* scene = static_cast<const char*>(adventure.data("narrator_scene"));
+                if (*scene) {
+                    TextAdventureNarration request;
+                    request.ticket = ++request_id_;
+                    request.command = order.command;
+                    request.draft = reply.paragraph;
+                    std::memcpy(request.scene.data(), scene, request.scene.size());
+                    if (ports.publish(ports.host, 2, &request, sizeof(request))) {
+                        waiting_ = reply;
+                        deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(35);
+                        return;
+                    }
+                }
+            } else
                 std::memcpy(reply.paragraph.data(), error.data(), std::min(error.size(), reply.paragraph.size() - 1));
         } else {
             constexpr char message[] = "This table has no bound text adventure object.";
@@ -63,6 +97,9 @@ public:
 
 private:
     std::optional<TextAdventureReply> pending_;
+    std::optional<TextAdventureReply> waiting_;
+    std::chrono::steady_clock::time_point deadline_{};
+    std::uint64_t request_id_{};
 };
 } // namespace
 

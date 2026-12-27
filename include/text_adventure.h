@@ -20,11 +20,21 @@ struct TextAdventureOrder {
     std::array<char, text_adventure_command_bytes> command{};
 };
 
+inline constexpr std::size_t text_adventure_state_bytes = 16384;
+
+struct TextAdventureNarration {
+    std::uint64_t ticket{};
+    std::array<char, text_adventure_command_bytes> command{};
+    std::array<char, text_adventure_paragraph_bytes> draft{};
+    std::array<char, text_adventure_state_bytes> scene{};
+};
+
 struct TextAdventureReply {
     std::uint64_t ticket{};
     std::array<char, text_adventure_paragraph_bytes> paragraph{};
 };
 
+static_assert(sizeof(TextAdventureNarration) == 33032);
 static_assert(sizeof(TextAdventureOrder) == 264 && sizeof(TextAdventureReply) == text_adventure_paragraph_bytes + 8);
 
 // The faculty's class binding. It can own an object or view a table's
