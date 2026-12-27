@@ -826,8 +826,9 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
     decode_lock = threading.Lock()
 
     photos = house_photos.Album(recordings.parent / "photos", map_path)
+    controls = house_photos.read_controls(map_path)
     cameras = [] if map_path is None else house_photos.standing_cameras(
-        Path(map_path).with_name("camera-heads.txt"), house_photos.read_controls(Path(map_path)))
+        map_path.with_name("camera-heads.txt"), controls)
     objects = house_objects.read(map_path)
 
     def recording_route(ticket):
@@ -1315,7 +1316,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
             if self.path == "/api/objects":
                 return self.json(200, objects)
             if self.path == "/api/objects/map":
-                return self.json(200, {"map": house_objects.living_map(objects)})
+                return self.json(200, {"map": house_objects.living_map(objects, controls)})
             if self.path == "/api/cameras":
                 return self.json(200, {"cameras": cameras})
             if self.path.split("?", 1)[0] == "/api/photos" or self.path.startswith("/api/photos/"):

@@ -173,6 +173,13 @@ private:
             }
             return pass(bytes);
         }
+        case hook::Op::FuseGroup: {
+            if (h.b != tuning::kOriginalTables || h.data_bytes || h.text_bytes || h.a < 0 || h.a > tuning::kLongestLease)
+                return answer(h, false, "only a request for the original tables is offered");
+            const bool allowed_to_restore = may_hold_ && program_.value_or(may_hold_ == uint32_t(tuning::MayHold::whenever_asked));
+            const int32_t seconds = h.a && !allowed_to_restore ? -1 : h.a;
+            return pass(hook::request(hook::Op::FuseGroup, h.tag, -1, -1, seconds, h.b, link_, nullptr, 0));
+        }
         case hook::Op::InstanceKit:
             if (h.data_bytes || h.a < 0 || h.a > 3) return answer(h, false, "no such part of the kit");
             return pass(hook::request(hook::Op::InstanceKit, h.tag, -1, h.row, h.a, h.b, h.a ? "" : folder_, nullptr, 0));

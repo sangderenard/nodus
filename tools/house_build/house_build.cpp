@@ -699,7 +699,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination) {
         "map_machine", "map_walk_board", "physics", "input", "output", "surface",
         "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
-        "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber",
+        "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber", "map_phong_target_fps",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
     };

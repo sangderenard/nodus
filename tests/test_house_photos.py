@@ -68,6 +68,25 @@ class Photos(unittest.TestCase):
     def test_no_album_yet(self):
         self.assertEqual(house_photos.Album(Path("nowhere-at-all")).photos(), [])
 
+    def test_living_map_lists_authored_controls_without_photos(self):
+        import house_objects
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "map.txt"
+            path.write_text(
+                'map_place "lab"\n'
+                'photo_subject "lab/vcr" "Lab VCR" "front" ' + "0 " * 12 + '1 5 6 "lab"\n' +
+                control("lab/vcr", "vcr.power", (4., 1., 2.), (0, 0, -1))
+                    .replace('"GAIN" "" ""', '"POWER" "power" "on"')
+                    .replace('0.01 0.02 0', '0.01 0.02 1') +
+                control("lab/vcr", "unbound", (4., 1., 2.), (0, 0, 1)),
+                encoding="utf-8")
+            controls = house_photos.read_controls(path)
+            house = house_objects.living_map(house_objects.read(path), controls)
+        machine = house["world"]["objects"][1]
+        self.assertEqual(machine["extensions"]["machine-sim"]["controls"], [
+            {"id": "vcr.power", "label": "POWER", "action": "on", "drag": False, "rear": True}])
+
     def test_the_object_list(self):
         import house_objects
         with tempfile.TemporaryDirectory() as folder:

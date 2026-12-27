@@ -141,10 +141,11 @@ function followable(p,t,many,cable){ const mine=pathsOf(p).filter(e=>!e.link&&!e
   return mine.map(e=>['each packet of '+cableName(e)+' ('+metric(e.pps||0)+'/s)',followPath(e.canvas,e.index)]).concat(t.canvas?[['each tick of the whole house',followTick(0)]]:[],holds.flatMap(x=>x.kids.map(k=>['each tick of '+x.name,followTick(k)]))); }
 function followed(p,v){ if(v>-(2**24)){ const h=p.all.find(x=>!x.inst&&x.kids.includes(-16-v)); return 'each tick of '+(h?h.name:'the whole house'); }
   const n=-(2**24)-v, c=Math.floor(n/32768)-1, e=pathsOf(p).find(e=>!e.link&&!e.a.inst&&e.canvas===c&&e.index===n%32768); return 'each packet of '+(e?cableName(e):'a cable'); }
+const MIN_CORE_RADIUS=.06;
 function coresOf(p,lay){ const asleep=asleepOf(p), moving=pathsOf(p).filter(e=>e.on&&e.pps>0), unit=v=>Math.max(0,Math.min(1,v));
   return ballsOf(lay).map((ball,i)=>{ const inst=i?p.instances[i-1].inst:undefined, clock=inst||p, ts=p.all.filter(t=>t.inst===inst&&!t.kids.length), of=moving.filter(e=>!e.link&&e.a.inst===inst), up=ts.filter(t=>!asleep.has(t)).length;
     const time=ts.reduce((a,t)=>a+perTick(p,t),0), rate=clock.run>0?clock.ticks/clock.run:0, bytes=of.reduce((a,e)=>a+e.bps,0), full=of.length?of.filter(e=>e.alert).length/of.length:0, awake=ts.length?up/ts.length:0;
-    const stack=stackOf(p,inst); return {key:inst?inst.name:'',c:ball.c,r:ball.r,stack,look:[ball.r*(.06+.18*unit(Math.sqrt(time/50))),unit(Math.sqrt(full)),unit(rate/60),unit(Math.log10(1+bytes)/9),awake,stack.all/TICK],
+    const stack=stackOf(p,inst); return {key:inst?inst.name:'',ball:lay.root.own?.[i]?.ball||ORIGIN,c:ball.c,r:ball.r,stack,look:[ball.r*(MIN_CORE_RADIUS+.18*unit(Math.sqrt(time/50))),unit(Math.sqrt(full)),unit(rate/60),unit(Math.log10(1+bytes)/9),awake,stack.all/TICK],
       name:ms(time)+' a tick, '+rate.toFixed(0)+' ticks/s, '+(100*full).toFixed(full&&full<.1?1:0)+'% full, '+metric(bytes)+'B/s, '+up+' of '+ts.length+' tables awake'}; }); }
 // The spheres the instances sit on, this one first; each kit's bud, rooting in the sphere of the instance it is for, at its own
 // table there once that is laid; each unit's; and for a group that could become a kit, its label.

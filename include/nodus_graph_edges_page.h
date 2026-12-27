@@ -217,7 +217,9 @@ function nucleus(p,lay){ const cells=[]; for(let x=-6;x<=6;x++) for(let y=-6;y<=
   cells.sort((a,b)=>Math.hypot(...a)-Math.hypot(...b)||a[2]-b[2]||a[1]-b[1]||a[0]-b[0]); const by=new Map();
   p.canvases.forEach((c,i)=>c.tables.forEach((t,m)=>{ const x=isRoot(t)&&lay.leaf.get(t.key); if(!x) return; const ball=x.on||ORIGIN; if(!by.has(ball)) by.set(ball,[]);
     x.through=c.edges.some(e=>e[0]===m&&e[1]===m)&&!c.edges.some(e=>(e[0]===m)!==(e[1]===m)); by.get(ball).push(x); }));
-  by.forEach((xs,ball)=>{ const s=ball.r*Math.min(.034,.13/Math.cbrt(xs.length)); xs.slice(0,cells.length).forEach((x,i)=>{ x.core=s; x.out=i?cells[i]:[.6,.5,.62]; x.p=cells[i].map((v,k)=>ball.c[k]+v*s*.96); }); }); }
+  by.forEach((xs,ball)=>{ const count=Math.min(xs.length,cells.length), reach=1+.96*Math.hypot(...cells[count-1]);
+    const s=.94*ball.r*MIN_CORE_RADIUS/reach;
+    xs.slice(0,count).forEach((x,i)=>{ x.core=s; x.out=i?cells[i]:[.6,.5,.62]; x.p=cells[i].map((v,k)=>ball.c[k]+v*s*.96); }); }); }
 // The curves of this graph: made once, and again only when its tables or cables change.
 // Which tables and cables are asleep inside a unit, and which have only just gone in or come out, is kept from one shape to
 // the next, so those move and the rest stay where they are.
@@ -282,17 +284,40 @@ function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.get
 R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,0,0,dpr,0,0); g.clearRect(0,0,w,H); });
     const strands=[new Path2D(),new Path2D()]; (function branch(x,a){ if(!x.kids) return; x.kids.forEach(c=>{ const b=seen(c.p), g=strands[x.canvas||x.holder?1:0]; g.moveTo(a[0],a[1]); g.lineTo(b[0],b[1]); branch(c,b); }); })(root,seen(root.p));
     o2.lineWidth=1; o2.strokeStyle='rgba(120,120,150,.13)'; o2.stroke(strands[0]); o2.strokeStyle='rgba(150,150,190,.28)'; o2.stroke(strands[1]);
-    cores.forEach(o=>{ const v=coresTo.get(o.key), at=k=>v[k]+(v[k+6]-v[k])*share, q=seen(o.c), r=at(0)*cam.r*EYE/(EYE-q[2]), a=(.1+.55*at(4))*(focus?.5:1), ink=[1,2,3].map(k=>Math.round(36+219*at(k))).join(','), g=o2.createRadialGradient(q[0]-r*.12,q[1]-r*.14,0,q[0],q[1],r);
-      [[0,.2],[.55,.26],[.82,.5],[.95,1],[1,0]].forEach(([d,f])=>g.addColorStop(d,'rgba('+ink+','+(a*f).toFixed(3)+')')); o2.fillStyle=g; o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.fill(); const rim=tickRing(o2,o,q,cam.r*o.r*.3*EYE/(EYE-q[2]),at(5),focus?.35:1); o.seen=[q[0],q[1]+Math.max(r,rim)]; });
     const near=new Set(); if(focus) paths.forEach(e=>{ if(inFocus(e)){ near.add(e.a); near.add(e.b); } }); if(focus&&focus.table) near.add(focus.table);
     const room=Math.sqrt(4*Math.PI*Math.sin(BAND)/lay.n)*cam.r, used=[], dots=[];
     const label=(text,x,y,strong,keep)=>{ n2.font=(strong?'600 12px':'11px')+' system-ui,sans-serif'; const tw=n2.measureText(text).width; x=Math.max(3,Math.min(w-tw-3,strong?x-tw/2:x));
       const taken=()=>used.some(u=>Math.abs(u[1]-y)<15&&x<u[0]+u[2]+5&&u[0]<x+tw+5);
       if(keep) for(let up=0;up<32&&taken();up++) y-=17; if(taken()) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(placed(t,x)); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
-    dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const v=dotsTo.get(t.key), n=lay.leaf.get(t.key);
-      if(n.core){ const s=Math.max(2,n.core*cam.r*EYE/(EYE-q[2])), k=n.through?[96,150,235]:[232,92,70], hot=v[1]+(v[3]-v[1])*share, a=focus&&!near.has(t)?.2:.96, g=n2.createRadialGradient(q[0]-s*.36,q[1]-s*.4,s*.05,q[0],q[1],s), tone=(f,w)=>'rgba('+k.map(c=>Math.round(Math.min(255,c*f+(255-c*f)*w))).join(',')+','+a+')';
-        g.addColorStop(0,tone(1,.72)); g.addColorStop(.35,tone(1+.3*hot,.1)); g.addColorStop(1,tone(.34,0)); n2.fillStyle=g; n2.beginPath(); n2.arc(q[0],q[1],s,0,7); n2.fill(); return; }
+    const nuclei=new Map();
+    dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const n=lay.leaf.get(t.key);
+      if(!n.core) return; const ball=n.on||ORIGIN;
+      if(!nuclei.has(ball)) nuclei.set(ball,[]); nuclei.get(ball).push([t,q,n]); });
+    cores.map(o=>[o,seen(o.c)]).sort((a,b)=>a[1][2]-b[1][2]).forEach(([o,q])=>{
+      const v=coresTo.get(o.key), at=k=>v[k]+(v[k+6]-v[k])*share, r=at(0)*cam.r*EYE/(EYE-q[2]), a=(.1+.55*at(4))*(focus?.5:1);
+      const ink=[1,2,3].map(k=>Math.round(36+219*at(k))).join(','), shell=front=>{
+        const g=o2.createRadialGradient(q[0]-r*.12,q[1]-r*.14,0,q[0],q[1],r);
+        [[0,.2],[.55,.26],[.82,.5],[.95,1],[1,0]].forEach(([d,f])=>{ const opacity=a*f, face=opacity*.55;
+          g.addColorStop(d,'rgba('+ink+','+(front?face:(opacity-face)/(1-face)).toFixed(3)+')'); });
+        o2.fillStyle=g; o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.fill();
+      };
+      // Paint the far side of the glass, the nucleus in depth order, then the near side.
+      shell(false);
+      o2.save(); o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.clip();
+      for(const [t,p,n] of nuclei.get(o.ball)||[]){
+        const s=n.core*cam.r*EYE/(EYE-p[2]), k=n.through?[96,150,235]:[232,92,70], d=dotsTo.get(t.key);
+        const hot=d[1]+(d[3]-d[1])*share, alpha=focus&&!near.has(t)?.2:.96;
+        const g=o2.createRadialGradient(p[0]-s*.36,p[1]-s*.4,s*.05,p[0],p[1],s);
+        const tone=(f,w)=>'rgba('+k.map(c=>Math.round(Math.min(255,c*f+(255-c*f)*w))).join(',')+','+alpha+')';
+        g.addColorStop(0,tone(1,.72)); g.addColorStop(.35,tone(1+.3*hot,.1)); g.addColorStop(1,tone(.34,0));
+        o2.fillStyle=g; o2.beginPath(); o2.arc(p[0],p[1],s,0,7); o2.fill();
+      }
+      o2.restore(); shell(true);
+      const rim=tickRing(o2,o,q,cam.r*o.r*.3*EYE/(EYE-q[2]),at(5),focus?.35:1); o.seen=[q[0],q[1]+Math.max(r,rim)];
+    });
+    dots.forEach(([t,q])=>{ const v=dotsTo.get(t.key), n=lay.leaf.get(t.key);
+      if(n.core) return;
       const r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
       n2.fillStyle='rgba('+(grad?grad.of.has(t)?mix(grad.of.get(t).x,RAINBOW):IDLE:mix(v[0]+(v[2]-v[0])*share,COST)).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     if(!focus&&NAMES.roots) cores.forEach(o=>{ if(cam.r>150) { label(o.name,o.seen[0],o.seen[1]+12,true,false); if(o.stack.all) label(o.stack.name,o.seen[0],o.seen[1]+29,true,false); } });

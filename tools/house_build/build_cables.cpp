@@ -102,9 +102,9 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
                 if (walk) {
                     int32_t configured=nodus::kPortEmptyTable;
                     nodus_headless_get_port_empty(g,m,contact,&configured,nullptr);
-                    // The remote decision clock and its plan are explicit
-                    // wake inputs. Interactive input remains a wake source.
-                    wake=pin==6 || configured==nodus::kPortEmptyAny;
+                    // Pin 6 is player control. Pin 18 is the Resident's entry from the map.
+                    // Either can wake the board before the camera has its first pose.
+                    wake=pin==6 || pin==18 || configured==nodus::kPortEmptyAny;
                 }
                 if (camera) wake=pin==10 || pin==11 || pin==24 || pin==25 || pin==1 || (!recording && pin==13);
                 // A render card keeps an accepted order across its timing
@@ -215,7 +215,7 @@ void interactive_tables(HouseBuild& h, NodusHeadlessGraph* g) {
 void recording_path_policy(HouseBuild& h) {
     if (!h.has("map_video_lab_vcr") || !h.has("map_video_matrix")) return;
     using Table = std::pair<NodusHeadlessGraph*,int>;
-    std::set<Table> scheduled, polling, decision, own;   // `own`: runs Free, since in the tick a picture on the card would hold the whole house
+    std::set<Table> scheduled, polling, decision, walker, own;   // `own`: runs Free, since in the tick a picture on the card would hold the whole house
     std::vector<NodusHeadlessGraph*> canvases;
     const auto raster=h.raster_board();
     const auto visit=[&](auto&& self,NodusHeadlessGraph* g)->void {
@@ -235,6 +235,7 @@ void recording_path_policy(HouseBuild& h) {
                         tool=="panorama_places";
                     if(capture || session || tap || archive || tool=="render_timing_card" || tool=="rack_camera" || tool=="walk_collide")polling.emplace(g,m);
                     if(session)decision.emplace(g,m);
+                    if(tool=="walk_collide")walker.emplace(g,m);
                     // In the tick each of these would add a tick to every picture: the plan, its poses and the board that orders it.
                     if(tool=="nodus.tensor.state.library" || tool=="archive_library_session" || tool=="rack_filter" || tool=="rack_pose" || tool=="phong_resolve") {
                         own.emplace(g,m);
@@ -265,9 +266,10 @@ void recording_path_policy(HouseBuild& h) {
             int existing{};
             if(!nodus_headless_get_port_empty(b,bm,bc,&existing,nullptr))
                 throw std::runtime_error("Cannot inspect recording input");
-            // The decision's clock is the only input which requires time to
-            // be available. Other work is polled on that existing clock.
-            if(!decision.contains(to) || existing!=nodus::kPortEmptyWait)input=nodus::kPortEmptySkip;
+            // Retain the decision's clock and the inputs that wake the walker.
+            const bool required_clock=decision.contains(to) && existing==nodus::kPortEmptyWait;
+            const bool wakes_walker=walker.contains(to) && existing==nodus::kPortEmptyAny;
+            if(!required_clock && !wakes_walker)input=nodus::kPortEmptySkip;
         }
         path.push_back({owner,index,wire,source&&target?0:-1,input,source&&!own.contains(from)?0:-2,target&&!own.contains(to)?0:-2});
     };

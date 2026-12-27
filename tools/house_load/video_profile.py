@@ -8,6 +8,10 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median, mean
 import math
+import argparse
+from bisect import bisect_left, bisect_right
+import csv
+import json
 import re
 import sys
 
@@ -16,7 +20,7 @@ PROFILE = re.compile(r'\[shader profile\] off=(\S+) index=(\d+) lights=(\d+) sam
                      r'gpu_ms=([\d.,]+) cpu_ms=([\d.,]+) wait_ms=([\d.]+)')
 DRAWS = re.compile(r'\[video profile\] feed=0 draw_ms=([\d.]+) output_ms=([\d.]+) gap_ms=([\d.]+)')
 PASSES = ('setup', 'shadow', 'sky/clear', 'materials', 'resolve', 'lens')
-FRAME_EVENTS = {'mixer_in', 'copy', 'mixer_out', 'antenna_in', 'antenna_out', 'display'}
+FRAME_EVENTS = {'mixer_in', 'copy', 'mixer_out', 'antenna_in', 'antenna_out', 'head_packet', 'display'}
 JOB_EVENTS = {'board_order', 'library_order', 'dispatch', 'worker', 'ticket', 'receipt', 'library_ack', 'board_ack'}
 
 
@@ -81,7 +85,9 @@ def paths(events):
                 continue
             if event == 'mixer_out':
                 handles[value] = job
-            if event == 'display':
+            if event == 'head_packet':
+                job['wire_key'] = value
+            if event in ('display', 'head_packet'):
                 del handles[key]
         else:
             job = raster.get(key)
@@ -89,6 +95,8 @@ def paths(events):
                 continue
             if event == 'pixels':
                 handles[value] = job
+            elif event == 'player_frame':
+                job['frame_key'] = value
         job[event] = us
     return sorted((j for j in jobs.values() if 'draw' in j), key=lambda j: j['draw'])
 
@@ -132,8 +140,93 @@ def path_report(frames):
                'antenna to output', 'output to shell', 'total delivery'), video)
 
 
+def presented_frames(frames, events):
+    """Match actual swaps to a single preceding render with the same picture key."""
+    by_key = defaultdict(list)
+    for frame in frames:
+        key = frame.get('wire_key', frame.get('frame_key'))
+        if key and 'pixels' in frame:
+            by_key[key].append(frame)
+    packet_time = lambda frame: frame.get('head_packet', frame['pixels'])
+    for candidates in by_key.values():
+        candidates.sort(key=packet_time)
+    takes = {}
+    last_swap = 0
+    for us, event, key, _ in events:
+        if event == 'head_take':
+            takes[key] = us
+        elif event == 'head_present':
+            take = takes.pop(key, None)
+            if take is None:
+                continue
+            candidates = by_key.get(key, ())
+            first = bisect_left(candidates, max(last_swap, take - 2_000_000), key=packet_time)
+            past = bisect_right(candidates, take, lo=first, key=packet_time)
+            matching = [f for f in candidates[first:past] if 'head_present' not in f and take <= us]
+            if len(matching) == 1:
+                matching[0]['head_take'] = take
+                matching[0]['head_present'] = us
+            last_swap = us
+
+
+def configuration_timings(frames, window_file, head_log=None):
+    swaps = []
+    if head_log:
+        _, head_events = read_log(head_log)
+        presented_frames(frames, head_events)
+        pending = {}
+        for us, event, key, _ in head_events:
+            if event == 'head_take':
+                pending[key] = us
+            elif event == 'head_present':
+                taken = pending.pop(key, None)
+                if taken is not None and taken <= us:
+                    swaps.append((taken, us))
+    phases = defaultdict(list)
+    head_phases = defaultdict(list)
+    bounds = []
+    with Path(window_file).open(encoding='utf-8', errors='replace') as source:
+        for row in csv.reader(source, delimiter='\t'):
+            if row and row[0] == 'segment' and len(row) == 16:
+                _, index, layout, profile, *_rest, begin, end = row
+                selected = [f for f in frames if int(begin) <= f['draw'] and f.get('rendered', float('inf')) <= int(end)]
+                phases[layout, profile].extend(selected)
+                head_phases[layout, profile].extend((swap - take) / 1e3 for take, swap in swaps if int(begin) <= take <= swap <= int(end))
+                bounds.append((index, layout, profile, len(selected)))
+    metrics = {'queue': ('board_order', 'draw'),
+               'library_queue': ('board_order', 'dispatch'),
+               'worker_queue': ('dispatch', 'draw'),
+               'render': ('draw', 'rendered'),
+               'frame_output': ('rendered', 'pixels'),
+               'render_to_packet': ('rendered', 'head_packet'),
+               'packet_transport': ('head_packet', 'head_take'),
+               'transport_and_display_queue': ('pixels', 'head_take'),
+               'head_swap': ('head_take', 'head_present'),
+               'display_after_render': ('rendered', 'head_present')}
+    results = []
+    def statistics_ms(values):
+        values = sorted(values)
+        return dict(count=len(values), median_ms=median(values) if values else None,
+                    p95_ms=values[math.ceil(.95 * len(values)) - 1] if values else None)
+    for (layout, profile), jobs in phases.items():
+        summary = {}
+        for name, (start, end) in metrics.items():
+            summary[name] = statistics_ms((j[end] - j[start]) / 1e3 for j in jobs if start in j and end in j and j[end] >= j[start])
+        summary['observed_head_swap'] = statistics_ms(head_phases[layout, profile])
+        results.append(dict(layout=layout, profile=profile, renders=len(jobs), **summary))
+    return dict(segments=bounds, results=results)
+
+
 if __name__ == '__main__':
-    rows, events = read_log(sys.argv[1])
+    parser = argparse.ArgumentParser()
+    parser.add_argument('trace')
+    parser.add_argument('--windows')
+    parser.add_argument('--head')
+    args = parser.parse_args()
+    rows, events = read_log(args.trace)
+    if args.windows:
+        print(json.dumps(configuration_timings(paths(events), args.windows, args.head), indent=2))
+        sys.exit(0)
     shader_report(rows)
     if events:
         counts = Counter(event for _, event, _, _ in events)

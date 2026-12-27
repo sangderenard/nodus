@@ -43,6 +43,7 @@ public:
     void configure(TcpByteStreamConfig config);
     bool serialize(OutputArchive& out) const override;
     bool deserialize(InputArchive& in) override;
+    const TcpByteStreamConfig& config() const noexcept { return config_; }
     ~TcpByteStreamTool() noexcept override;
     const char* id_cstr() const noexcept override{return config_.id.empty()?"tcp_byte_stream":config_.id.c_str();}
     const char* name_cstr() const noexcept override{return config_.broadcast_readers?"TCP broadcast exit":"TCP byte stream";}

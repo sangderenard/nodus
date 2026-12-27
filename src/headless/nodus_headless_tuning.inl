@@ -6,7 +6,7 @@
 
 struct InstanceKit {
     struct Piece { std::string name, path, hash; uint64_t bytes = 0; };
-    std::string folder;
+    std::string folder, viewer_key;
     std::vector<Piece> pieces;                              // the state first, then the libraries
     std::vector<uint8_t> state;
     std::string why;
@@ -15,7 +15,9 @@ struct InstanceKit {
 };
 
 namespace {
-constexpr const char* kKitCopy = "tuning.kit";
+constexpr const char* kKitCopy = "Tuning-copy";
+constexpr const char* kKitViewer = "copy.Tuning-copy";
+constexpr const char* kKitViewerKey = "copy-graph.key";
 
 std::string kit_hash(const std::vector<uint8_t>& bytes) { return nodus::graph_tuning::piece_hash(bytes.data(), bytes.size()); }
 bool whole_file(const std::filesystem::path& path, std::vector<uint8_t>& out) {
@@ -36,7 +38,12 @@ void read_instance_kit(std::shared_ptr<InstanceKit> kit, std::vector<std::string
     std::error_code e;
     for (const auto& f : fs::recursive_directory_iterator(root / "copy.canvas.modules", e)) if (f.is_regular_file(e)) files.push_back(f.path());
     w.u(nodus::graph_tuning::kKitMagic, 4);
-    w.u(files.size());
+    w.u(files.size() + !kit->viewer_key.empty());
+    if (!kit->viewer_key.empty()) {
+        if (!whole_file(kit->viewer_key, bytes) || bytes.size() != 32) kit->why = "its copy link key could not be read";
+        w.str(kKitViewerKey);
+        w.blob(bytes);
+    }
     for (const auto& f : files) {
         if (!whole_file(f, bytes)) { kit->why = "its state could not be read back"; break; }
         w.str(f.lexically_relative(root).generic_string());
@@ -61,10 +68,22 @@ int32_t run_instance_kit_request(NodusHeadlessGraph* g, const nodus::canvas_hook
     if (h.a == 0) {
         if (text.empty()) { said = "no folder to write it in"; return -1; }
         if (kit && kit->reading.valid() && !kit->ready) { said = "the last one is still being read"; return -1; }
+        const auto viewer = std::find_if(g->link_hosts.begin(), g->link_hosts.end(), [](const auto& link) { return link.id == kKitViewer; });
+        const std::string viewer_key = viewer == g->link_hosts.end() ? "" : viewer->key_file;
+        nodus::link::EndpointReport endpoint;
+        if (!viewer_key.empty() && (!nodus::link::link_endpoint_report(kKitViewer, &endpoint) || !endpoint.listen_port)) {
+            said = "the copy graph link is not listening";
+            return -1;
+        }
+        // The kit's host arguments are the same graph-sharing arguments a native linked copy uses.
+        const std::string args = viewer_key.empty() ? "" :
+            "--keep-link\n" + std::string(kKitViewer) + ":ws:127.0.0.1:" + std::to_string(endpoint.listen_port) +
+            ":" + viewer->name + ":" + kKitViewerKey + "\n--share-graph\n" + kKitViewer + "\n";
         char why[1024] = {};
-        if (!nodus_headless_copy_instance(g, kKitCopy, text.c_str(), "", "", "", 2 | 4, "", why, sizeof(why))) { said = why; return -1; }
+        if (!nodus_headless_copy_instance(g, kKitCopy, text.c_str(), "", "", "", 2 | 4, args.c_str(), why, sizeof(why))) { said = why; return -1; }
         kit = std::make_shared<InstanceKit>();
         kit->folder = std::filesystem::absolute(text).generic_string();
+        kit->viewer_key = viewer_key;
         return 1;
     }
     if (!kit) { said = "no kit was asked for"; return -1; }
@@ -76,7 +95,7 @@ int32_t run_instance_kit_request(NodusHeadlessGraph* g, const nodus::canvas_hook
             if (copy) { std::lock_guard<std::mutex> lock(copy->mu); said += ": " + copy->why; }
             return -1;
         }
-        if (copy->stage != nodus::work::kCopyWritten) return 0;
+        if (copy->stage < nodus::work::kCopyWritten) return 0;
         kit->reading = std::async(std::launch::async, read_instance_kit, kit, copy->libraries);
         return 0;
     }
@@ -175,7 +194,20 @@ extern "C" int32_t nodus_headless_offer_tuning(NodusHeadlessGraph* g, const char
     bool laid = cable(".tuning", GP_CANVAS_PORT_HOOK, 2, false) && cable(".tuning", GP_CANVAS_PORT_HOOK, 3, true) &&
                 cable(".may_hold", GP_CANVAS_PORT_IN, 4, true) && cable(".held", GP_CANVAS_PORT_OUT, 5, false) && cable(".findings", GP_CANVAS_PORT_OUT, 6, false);
     for (const int32_t pin : {0, 3, 4}) laid = laid && nodus_headless_set_port_empty(g, table, at + pin, nodus::kPortEmptySkip);
-    return laid && nodus_headless_set_module_empty_input(g, table, 1) ? 1 : 0;
+    if (!laid || !nodus_headless_set_module_empty_input(g, table, 1)) return 0;
+    const auto viewer = std::find_if(g->link_hosts.begin(), g->link_hosts.end(), [](const auto& link) { return link.id == kKitViewer; });
+    if (viewer == g->link_hosts.end()) {
+        const auto key = (std::filesystem::path(where) / kKitViewerKey).generic_string();
+        uint8_t bytes[32];
+        nodus::link::random_bytes(bytes, sizeof(bytes));
+        std::ofstream file(key, std::ios::binary);
+        file.write(reinterpret_cast<const char*>(bytes), sizeof(bytes));
+        file.close();
+        if (!file || nodus_headless_open_link_host(g, kKitViewer, kKitViewer, 0, 0, key.c_str()) <= 0) return 0;
+    }
+    // Both halves are laid before the kit is written, so installing the same link in the child preserves the table addresses.
+    return nodus_headless_share_graph(g, kKitViewer) &&
+           nodus_headless_view_graph(g, kKitViewer, kKitCopy, 500) ? 1 : 0;
 }
 
 extern "C" int64_t nodus_headless_tuning_findings(NodusHeadlessGraph* g, const char* link_id, char* out, int64_t capacity) {

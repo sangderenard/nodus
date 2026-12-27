@@ -9,6 +9,7 @@
 #include "nodus_link.h"          // first: winsock2.h before windows.h
 #include "graph_policy.h"
 #include "graph_tuning.h"
+#include "nodus_work_records.h"
 #include "nodus_headless_abi.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -50,7 +51,7 @@ static int32_t table(NodusHeadlessGraph* g, const char* label) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
     const fs::path work = fs::absolute(fs::path(argv[1]) / ("graph_tuning_test_" + std::to_string(Clock::now().time_since_epoch().count())));
     fs::create_directories(work);
     nodus::link::Key key{};
@@ -59,6 +60,8 @@ int main(int argc, char** argv) {
     { std::ofstream k(key_file, std::ios::binary); k.write(reinterpret_cast<const char*>(key.data()), key.size()); }
 
     NodusHeadlessGraph *graph = nodus_headless_create(), *tuner = nodus_headless_create();
+    const auto page = (work / "graph.html").string();
+    if (argc == 3) CHECK(nodus_headless_graph_report_begin(graph, page.c_str(), "compiled-link", "Compiled link"));
     const int32_t one = table(graph, "one"), two = table(graph, "two"), still = table(graph, "paused by its owner");
     CHECK(one >= 0 && two >= 0 && nodus_headless_set_module_paused(graph, still, 1));
     const int32_t port = nodus_headless_open_link_host(graph, "tuner", "tuning", 0, 0, key_file.c_str());
@@ -130,9 +133,34 @@ int main(int argc, char** argv) {
         CHECK(ask(hook::Op::SetGraphPolicy, -1, -1, -1, "", gp::encode(confirm)).said == "what is found may not be kept");
     }
     // 2
+    CHECK(ask(hook::Op::FuseGroup, -1, 1, 5).r.status != 1);
+    CHECK(ask(hook::Op::FuseGroup, -1, 10, tuning::kOriginalTables).r.value == 0 && !paused(one));
     CHECK(ask(hook::Op::Hold, -1, 10).said == "not now" && !paused(one));
     word(1);
     run(.3, [] { return false; });
+    const auto original = ask(hook::Op::FuseGroup, -1, 10, tuning::kOriginalTables);
+    CHECK(original.r.status == 1 && original.r.value == 10 && !paused(one) && paused(still));
+    gp::Policy trial;
+    const auto current = ask(hook::Op::SetGraphPolicy, -1, -1, -1, "", gp::encode(trial));
+    gp::Receipt current_policy;
+    CHECK(current.r.status == 1 && current.said.size() >= sizeof(current_policy));
+    if (current.said.size() >= sizeof(current_policy))
+        std::memcpy(&current_policy, current.said.data(), sizeof(current_policy));
+    trial.head.command = uint32_t(gp::Command::apply);
+    trial.head.topology = current_policy.topology;
+    trial.head.trial_ticks = tuning::kLongestTrial;
+    gp::Table setting;
+    setting.canvas = 0; setting.module = one; setting.skip = 1;
+    trial.tables = {setting};
+    CHECK(ask(hook::Op::SetGraphPolicy, -1, -1, -1, "", gp::encode(trial)).r.status == 1);
+    const auto renewed = ask(hook::Op::FuseGroup, -1, 20, tuning::kOriginalTables);
+    CHECK(renewed.r.status == 1 && renewed.r.value == 20);
+    CHECK(ask(hook::Op::FuseGroup, -1, 0, tuning::kOriginalTables).r.status == 1);
+    CHECK(ask(hook::Op::FuseGroup, -1, 10, tuning::kOriginalTables).r.status != 1);
+    gp::Policy revert;
+    revert.head.command = uint32_t(gp::Command::revert);
+    revert.head.topology = current_policy.topology;
+    CHECK(ask(hook::Op::SetGraphPolicy, -1, -1, -1, "", gp::encode(revert)).r.status == 1);
     held();
     const auto yes = ask(hook::Op::Hold, -1, 1000);
     CHECK(yes.r.status == 1 && yes.r.value == tuning::kLongestLease && paused(one) && paused(two));
@@ -174,7 +202,23 @@ int main(int argc, char** argv) {
             got.insert(got.end(), part.said.begin(), part.said.end());
         }
         CHECK(got.size() == size && tuning::piece_hash(got.data(), got.size()) == hash);
-        if (!pieces) CHECK(name == tuning::kStateName);
+        if (!pieces) {
+            CHECK(name == tuning::kStateName);
+            nodus::link::Reader state(got);
+            CHECK(state.u(4) == tuning::kKitMagic);
+            bool viewer = false, key = false;
+            for (uint64_t i = 0, files = state.u(); i < files && state.ok; ++i) {
+                const auto file = state.str();
+                const auto data = state.blob();
+                if (file == "start.args") {
+                    const std::string args(data.begin(), data.end());
+                    viewer = args.find("--keep-link\ncopy.Tuning-copy:") != std::string::npos &&
+                             args.find("--share-graph\ncopy.Tuning-copy\n") != std::string::npos;
+                }
+                if (file == "copy-graph.key") key = data.size() == 32;
+            }
+            CHECK(state.ok && viewer && key);
+        }
     }
     CHECK(pieces == list.r.value && pieces > 0);
     CHECK(ask(hook::Op::InstanceKit, -1, 3).r.status == 1 && ask(hook::Op::InstanceKit, 0, 2, 0).r.status != 1);
@@ -188,11 +232,65 @@ int main(int argc, char** argv) {
     CHECK(std::string(told.begin(), told.end()) == found);
     const auto findings = [&](NodusHeadlessGraph* g) { char b[256] = {}; return nodus_headless_tuning_findings(g, "tuner", b, sizeof(b)) >= 0 ? std::string(b) : std::string("no row"); };
     CHECK(findings(graph) == found && nodus_headless_save_file(graph, saved.c_str()));
+    const auto malformed = (work / "malformed.canvas").string();
+    int32_t receive = -1, fused = -1;
+    if (argc == 3) {
+        CHECK(nodus_headless_view_graph(graph, "tuner", "Tuner", 500));
+        CHECK(nodus_headless_share_graph(tuner, "tunee"));
+        for (int32_t m = 0; m < nodus_headless_get_module_count(graph); ++m) {
+            GP_CanvasModuleDesc d{};
+            if (nodus_headless_get_module_desc(graph, m, &d) && std::string(d.label) == "link tuner bulk receive") receive = m;
+        }
+        GP_CanvasEdgeDesc old_receive{};
+        NodusCableContract old_contract{};
+        int32_t old_type = 0, old_edge = -1;
+        for (int32_t e = 0; e < nodus_headless_get_edge_count(graph); ++e) {
+            if (nodus_headless_get_edge(graph, e, &old_receive, &old_type) && old_receive.a_module == receive &&
+                old_receive.a_contact_idx == 0) { old_edge = e; break; }
+        }
+        CHECK(old_edge >= 0 && nodus_headless_get_edge_contract(graph, old_edge, &old_contract));
+        char why[1024] = {};
+        fused = receive < 0 ? -1 : nodus_headless_fuse_tables(graph, &receive, 1, argv[2], nullptr, why, sizeof(why));
+        std::printf("compiled receive table %d: %s\n", fused, why);
+        CHECK(fused >= 0);
+        if (fused >= 0) {
+            CHECK(ask(hook::Op::Findings, -1, -1, -1, found).r.status == 1);
+            CHECK(run(10, [&] {
+                std::ifstream in(page, std::ios::binary);
+                std::ostringstream html;
+                html << in.rdbuf();
+                return html.str().find("\"peers\":[{\"name\":\"Tuner\"") != std::string::npos;
+            }));
+            if (old_edge >= 0) {
+                const int32_t duplicate = nodus_headless_add_edge(graph, &old_receive, old_type);
+                CHECK(duplicate >= 0 && nodus_headless_set_edge_contract(graph, duplicate, &old_contract));
+            }
+            CHECK(nodus_headless_set_module_paused(graph, receive, 0));
+            CHECK(nodus_headless_save_file(graph, malformed.c_str()));
+            CHECK(nodus_headless_set_module_paused(graph, receive, 1));
+            CHECK(nodus_headless_unfuse_tables(graph, fused));
+            CHECK(ask(hook::Op::Findings, -1, -1, -1, found).r.status == 1);
+        }
+        nodus_headless_graph_report_finish(graph, 1);
+    }
     nodus_headless_destroy(tuner);
     nodus_headless_destroy(graph);
     graph = nodus_headless_create();
     CHECK(nodus_headless_load_file(graph, saved.c_str()) && findings(graph) == found);
     nodus_headless_destroy(graph);
+    if (fused >= 0) {
+        graph = nodus_headless_create();
+        tuner = nodus_headless_create();
+        CHECK(nodus_headless_load_file(graph, malformed.c_str()));
+        CHECK(!paused(receive) && paused(fused));
+        uint64_t counts[16] = {};
+        int32_t state = 0;
+        CHECK(nodus_headless_link_report("tuner", &state, counts) && counts[0]);
+        CHECK(nodus_headless_open_link_dial(tuner, "tunee", "ws", "127.0.0.1", uint16_t(counts[0]), "tuning", key_file.c_str()));
+        CHECK(ask(hook::Op::Findings, -1, -1, -1, found).r.status == 1);
+        nodus_headless_destroy(tuner);
+        nodus_headless_destroy(graph);
+    }
     std::printf("%s\n", failures ? "FAILED" : "graph_tuning_test ok");
     return failures != 0;
 }

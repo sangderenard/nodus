@@ -861,7 +861,7 @@ add_executable(graph_tuning_test tests/graph_tuning_test.cpp)
 target_include_directories(graph_tuning_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(graph_tuning_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(graph_tuning_test PUBLIC cxx_std_20)
-add_test(NAME graph_tuning_test COMMAND graph_tuning_test ${CMAKE_CURRENT_BINARY_DIR}/graph-tuning-test)
+add_test(NAME graph_tuning_test COMMAND graph_tuning_test ${CMAKE_CURRENT_BINARY_DIR}/graph-tuning-test ${CMAKE_CURRENT_SOURCE_DIR})
 # A worker at the far end of a cable that is a link of its own (nodus_headless_cross_cable, nodus_headless_offer_worker).
 add_library(scale_law MODULE tests/fixtures/scale_law.cpp)
 set_target_properties(scale_law PROPERTIES PREFIX "")

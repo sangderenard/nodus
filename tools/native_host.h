@@ -56,7 +56,7 @@
 #include "exec_pipe.h"
 #include "nodus_headless_abi.h"
 #include "nodus_shell_contract.h"
-#include "kernel_vulkan_runner.h"
+#include "native_shell_gpu.h"
 
 #include <algorithm>
 #include <atomic>
@@ -310,7 +310,7 @@ inline bool parse(int argc, char** argv, Options& o) {
         }
         else if (name == "--tune-first") {
             const auto p = detail::split_first(value, 2);
-            if (p.size() != 3 || !detail::digits(p[0]) || !detail::digits(p[1]) || p[2].empty() || std::stoull(p[0]) < 1 || std::stoull(p[0]) > 120 || std::stoull(p[1]) < 1 ||
+            if (p.size() != 3 || !detail::digits(p[0]) || !detail::digits(p[1]) || p[2].empty() || std::stoull(p[0]) > 120 || std::stoull(p[1]) < 1 ||
                 std::stoull(p[1]) > 65535) throw std::invalid_argument("--tune-first expects MINUTES:PORT:FOLDER, got '" + value + "'");
             o.tune_minutes = std::stoi(p[0]); o.tune_port = std::stoi(p[1]);
             o.tune_folder = std::filesystem::absolute(p[2]).generic_string();
@@ -463,7 +463,7 @@ public:
             if (o_.new_canvas && !std::filesystem::exists(o_.canvas)) {
                 if (!nodus_headless_save_file(g_, o_.canvas.c_str())) throw std::runtime_error("the new canvas could not be written: " + o_.canvas);
             }
-            if (o_.tune_minutes) make_tuner_key();
+            if (o_.tune_port) make_tuner_key();
             if (!nodus_headless_load_file(g_, o_.canvas.c_str())) throw std::runtime_error("native load failed: " + o_.canvas);
             for (const auto& l : o_.open_links) {
                 int32_t state = 0;
@@ -517,7 +517,7 @@ public:
                     throw std::runtime_error(std::string("the canvas cannot fuse itself: ") + why);
                 int32_t off = 0;
                 char place[512]{};
-                if (o_.tune_minutes && nodus_headless_get_module_paused(g_, keeper, &off) && !off && nodus_headless_place_of(g_, keeper, place, sizeof(place)) > 0) {
+                if (o_.tune_port && nodus_headless_get_module_paused(g_, keeper, &off) && !off && nodus_headless_place_of(g_, keeper, place, sizeof(place)) > 0) {
                     keeper_ = place;                     // one that was switched off stays off
                     let_fuse(false);
                 }
@@ -544,7 +544,7 @@ public:
             for (const auto& v : o_.view_graphs)
                 if (!nodus_headless_view_graph(g_, v.id.c_str(), v.name.c_str(), v.period_ms))
                     throw std::runtime_error("the graph on link " + v.id + " could not be looked at");
-            if (o_.tune_minutes) call_tuner();
+            if (o_.tune_port) call_tuner();
             clock_port_=nodus::shell::find_port(g_,nodus_shell_clock);
             gpu_port_=nodus::shell::find_port(g_,nodus_shell_gpu);
             if (!o_.photo_command.empty()) {
@@ -559,19 +559,7 @@ public:
                 if (!photo_dim_port_ || !photo_started_port_)
                     throw std::runtime_error("--photo-dim needs the firing camera's timed Fresnel ports");
             }
-            if(gpu_port_) {
-                // The same physical adapter enumeration used by the native Vulkan backend.
-                // Merely report a device capability. The placed library still chooses work placement.
-                std::vector<nodus::kernels::VulkanDeviceInfo> devices;
-                if(nodus::kernels::enumerate_vulkan_devices(&devices,nullptr)) {
-                    const auto found=std::find_if(devices.begin(),devices.end(),[](const auto& d){return d.compute;});
-                    if(found!=devices.end()) {
-                        std::snprintf(gpu_.adapter,sizeof(gpu_.adapter),"%s",found->name.c_str());
-                        gpu_.vendor=found->vendor_id;gpu_.device=found->device_id;
-                    }
-                }
-                if(!gpu_.adapter[0])std::fprintf(stderr,"nodus: no native GPU adapter was enumerated for shell.gpu\n");
-            }
+            if (gpu_port_) gpu_ = nodus::shell::native_gpu();
             check_edges();
             try {
                 for (const auto& c : o_.compile_hosts) {
@@ -756,13 +744,7 @@ private:
             std::fprintf(stderr, "nodus: start-up: what fuses the graph could not be %s\n", on ? "started" : "held");
     }
     void call_tuner() {
-        // Tuned first, then compiled: a graph saved with its tables already in one row was through this, and what is asleep in
-        // that row has no settings worth a search. A new lay is tuned.
-        if (const int32_t units = nodus_headless_fused_units(g_)) {
-            std::fprintf(stderr, "nodus: start-up: the graph was saved fused (%d units), so it was tuned before; on with the start\n", units);
-            let_fuse(true);
-            return;
-        }
+        // The tuner asks for the original tables before measuring, even when this save already contains fused units.
 #if defined(_WIN32)
         const auto program = std::filesystem::path(o_.beside) / "nodus_graph_solve.exe";
 #else
@@ -773,10 +755,18 @@ private:
         std::string why;
         const auto root = std::filesystem::absolute(o_.nodus_root).generic_string();
         const bool there = std::filesystem::exists(program);
-        if (there && tuner_->start({program.string(), {"--nodus-root=" + root, "--module-library-root=" + root + "/module_library", "--out=" + o_.tune_folder, "--keep",
-                                     "--minutes=" + std::to_string(o_.tune_minutes), "--within=" + std::to_string(o_.tune_minutes * 2 + 2), "--rate=" + std::to_string(int(o_.rate)),
-                                     "--keep-link=ws:127.0.0.1:" + std::to_string(o_.tune_port) + ":tuning:" + o_.tune_folder + "/tuner.key"}, o_.tune_folder, {}, {}}, why, true)) {
-            std::fprintf(stderr, "nodus: start-up: the tuner is called in, for %d minutes of search and %d in all; fusing waits for it\n", o_.tune_minutes, o_.tune_minutes * 2 + 2);
+        std::vector<std::string> arguments{
+            "--nodus-root=" + root, "--module-library-root=" + root + "/module_library",
+            "--out=" + o_.tune_folder, "--keep", "--minutes=" + std::to_string(o_.tune_minutes),
+            "--within=" + std::to_string(o_.tune_minutes ? o_.tune_minutes * 2 + 2 : 0),
+            "--rate=" + std::to_string(int(o_.rate)),
+            "--keep-link=ws:127.0.0.1:" + std::to_string(o_.tune_port) + ":tuning:" + o_.tune_folder + "/tuner.key"
+        };
+        if (!o_.tune_minutes) arguments.push_back("--detached-copy");
+        if (there && tuner_->start({program.string(), std::move(arguments), o_.tune_folder, {}, {}}, why, true)) {
+            if (o_.tune_minutes)
+                std::fprintf(stderr, "nodus: start-up: the tuner is called in, for %d minutes of search and %d in all; fusing waits for it\n", o_.tune_minutes, o_.tune_minutes * 2 + 2);
+            else std::fprintf(stderr, "nodus: start-up: the tuner is called in to cover the graph without a timer; fusing waits for it\n");
             return;
         }
         std::fprintf(stderr, "nodus: start-up: no tuner (%s); on with the start\n", there ? why.c_str() : (program.string() + " is not there").c_str());

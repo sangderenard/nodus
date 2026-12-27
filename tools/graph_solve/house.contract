@@ -1,0 +1,27 @@
+# The native House timing boundaries.
+control Native head input
+video Native head display
+
+# The tensor allocation supply and its request/reply backpressure are outside
+# delivery, freshness, and delay scoring.
+supply Tensor mint
+
+# Native player video has two render workloads. Compare the same workload
+# between the reference and trial, and report coverage for each separately.
+# Forward view (including a lens bend that fits a perspective field): one
+# player-lane draw with the lane's effective shader. The running House's kit
+# has lane 0 set to Marble Studio Phong, with AUTO off.
+# Live panorama (lens no longer fits a perspective field): six GPU cubemap
+# draws with the same lane's settings, followed by stitching and projection.
+# Both workloads use the frame program's one performance-selected level.
+# Record the effective shader and level with each comparison.
+# Measure control-to-video latency, delivered FPS, and total tick time for
+# both workloads. Keep shader and render path fixed within each comparison.
+# A workload without identified frames has unmeasured coverage.
+
+# Terrain is a latest-state update. These relays may run more slowly.
+# Suppression does not pause a table or exempt a lossless queue.
+suppress estate_garden/garden.pond.water.board/terrain_fiber
+suppress clinical_lab/resident_rack/geometry_filter/geometry-filter.main/terrain_fiber
+suppress garden_shed/meter/irrigation-meter.geometry-board/terrain_fiber
+suppress garden_shed/wheelbarrow/soil-wheelbarrow.geometry-board/terrain_fiber

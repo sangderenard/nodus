@@ -1,6 +1,7 @@
 // The House Map's register. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "house_map.h"
 #include "avatar_circulation.h"
+#include "avatar_io_trace.h"
 
 #include "row_settings.h"
 #include "walk_world.h"
@@ -224,7 +225,7 @@ public:
                 if(feedback->stopped&&!circulation_enabled_)column<std::int64_t>(o,"occupant_flags")[feedback->victim]|=frozen;
             }
         }
-        send(o,ports);
+        send(o,ports,context.tick_id);
     }
 private:
     template <class T>
@@ -527,7 +528,7 @@ private:
         default: return false;
         }
     }
-    void send(const ToolTableObject& o, const ToolRowPortAccess& ports) {
+    void send(const ToolTableObject& o, const ToolRowPortAccess& ports, uint64_t tick) {
         namespace s = map_state;
         state_.assign(s::header,0.);
         const auto i64 = [&](const char* name) { return double(*column<std::int64_t>(o,name)); };
@@ -563,13 +564,17 @@ private:
         }
         // Each native subscriber gets its own handle of the same state, when it changes.
         const auto copy_state=[&](int pin,std::vector<double>& sent,const std::vector<double>& values) {
-            if (values==sent || !ports.can_publish(ports.host,pin,1)) return;
+            if (values==sent || !ports.can_publish(ports.host,pin,1)) return false;
             const std::uint64_t shape = values.size();
             const auto signal = nodus_tensor_create(NODUS_DTYPE_F64,1,&shape);
             const auto size = std::int64_t(values.size()*sizeof(double));
             if (signal && nodus_tensor_write(signal,0,values.data(),size) == size &&
-                ports.publish(ports.host,pin,&signal,sizeof(signal))) sent = values;
-            else if (signal) nodus_tensor_destroy(signal);
+                ports.publish(ports.host,pin,&signal,sizeof(signal))) {
+                sent = values;
+                return true;
+            }
+            if (signal) nodus_tensor_destroy(signal);
+            return false;
         };
         copy_state(pins+4,console_sent_,state_);
         if(!ports.connected || ports.connected(ports.host,pins+8))copy_state(pins+8,avatar_sent_,state_);
@@ -594,8 +599,16 @@ private:
                 copy_state(pins+9,network_sent_,network);
             }
         }
-        for(std::size_t i=0;i<learning_actors_.size();++i)
-            if(ports.connected&&ports.connected(ports.host,pins+16+int(i)))copy_state(pins+16+int(i),learning_sent_[i],state_);
+        for (std::size_t i = 0; i < learning_actors_.size(); ++i) {
+            const int pin = pins + 16 + int(i);
+            const auto& identity = learning_actors_[i];
+            if (ports.connected && ports.connected(ports.host, pin) && copy_state(pin, learning_sent_[i], state_) &&
+                learning_trace_.first(identity, ports)) {
+                const auto actor = slot_of(o, identity);
+                AvatarIoTrace::map("send", identity.c_str(), tick, state_[s::revision],
+                                   actor >= 0 ? flags[actor] : -1, actor >= 0 ? rooms[actor] : -1, true);
+            }
+        }
         const auto gate_pin=circulation_health_pin()+1;
         if(circulation_enabled_&&ports.connected&&ports.connected(ports.host,gate_pin)) {
             if(admission_sent_.size()!=learning_actors_.size()+1)admission_sent_.assign(learning_actors_.size()+1,-1);
@@ -624,6 +637,7 @@ private:
     std::vector<AvatarHitGroup> hit_groups_;
     std::vector<std::string> learning_actors_,learning_ports_,learning_feedback_ports_;
     std::vector<std::vector<double>> learning_sent_;
+    AvatarIoTrace learning_trace_;
     std::vector<std::int64_t> admission_sent_;
     bool circulation_enabled_{},keyed_live_actors_{};
     std::int64_t keyed_spawn_room_{-1};std::array<double,3> keyed_spawn_eye_{},keyed_spawn_direction_{};

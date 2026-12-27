@@ -498,7 +498,8 @@ void* object_memory(NodusHeadlessGraph* c, int32_t m, uint64_t& bytes) {
 }
 // The rows of `places`, in the order the one row has them, go into the row of `table` (`in`), or back; and the memory of
 // their tables' objects is lent to it, or no longer. Nothing is made again, so nothing a row holds or has open is lost.
-bool change_hands(NodusHeadlessGraph* g, int32_t table, const std::string& id, const std::vector<FusePlace>& places, bool in, std::string* why = nullptr) {
+bool change_hands(NodusHeadlessGraph* g, int32_t table, const std::string& id, const std::vector<FusePlace>& places, bool in,
+                  int32_t& moved, std::string* why = nullptr) {
     const auto* entry = tool_registry_global().find(tool_registry_global().resolve(id));
     void* library = entry ? platform_library_open(entry->library_path.c_str()) : nullptr;
     auto* one = static_cast<ITool*>(gp_canvas_module_row_tool(g->ctx, table, 0));
@@ -506,24 +507,26 @@ bool change_hands(NodusHeadlessGraph* g, int32_t table, const std::string& id, c
     const auto lend = library ? reinterpret_cast<void (*)(ITool*, int32_t, void*)>(platform_library_symbol(library, "nodus_fused_lend_object")) : nullptr;
     bool good = one && exchange && lend;
     int32_t row = 0;
-    for (size_t p = 0; p < places.size() && good; ++p) {
+    for (size_t p = 0; p < places.size() && good && (in || row < moved); ++p) {
         auto* c = places[p].canvas;
         const int32_t m = places[p].module;
-        for (int32_t r = 0, n = nodus_headless_get_module_row_count(c, m); r < n; ++r) {
+        for (int32_t r = 0, n = nodus_headless_get_module_row_count(c, m); r < n && (in || row < moved); ++r) {
             GP_CanvasModuleRowInfo each{};
             char name[512] = {};
             if (gp_canvas_get_declared_module_row(c->ctx, m, r, &each, name, sizeof(name)) < 0 || each.kind != 1) continue;
             std::unique_ptr<ITool, std::function<void(ITool*)>> live;
             if (in && !gp_canvas_take_module_row(c->ctx, m, r, &live)) {
-                if (good && why) *why = std::string("the row ") + name + " of " + label_of(c, m) + " could not go over";
+                if (why) *why = std::string("the row ") + name + " of " + label_of(c, m) + " could not go over";
                 good = false;
+                break;
             }
             exchange(one, row++, &live);
             if (!in && live) good = gp_canvas_give_module_row(c->ctx, m, r, &live) != 0 && good;
         }
         uint64_t bytes = 0;
-        lend(one, int32_t(p), in ? object_memory(c, m, bytes) : nullptr);
+        if (good) lend(one, int32_t(p), in ? object_memory(c, m, bytes) : nullptr);
     }
+    if (in) moved = row;
     if (library) platform_library_close(library);
     return good;
 }
@@ -549,9 +552,15 @@ int32_t lay_group_table(NodusHeadlessGraph* g, const FusePlan& plan, const std::
         const GP_CanvasModuleRowDesc row{1, 0, 0, 1, laid.c_str()};
         if (table < 0 || !nodus_headless_set_module_rows(g, table, &row, 1)) { why = "the new table could not be laid"; return -1; }
     }
-    if (live && !change_hands(g, table, id, plan.places, true, &why)) { change_hands(g, table, id, plan.places, false); nodus_headless_set_module_paused(g, table, 1); if (why.empty()) why = "the rows could not all go over"; return -1; }
+    int32_t moved = 0;
+    if (live && !change_hands(g, table, id, plan.places, true, moved, &why)) {
+        change_hands(g, table, id, plan.places, false, moved);
+        nodus_headless_set_module_paused(g, table, 1);
+        if (why.empty()) why = "the rows could not all go over";
+        return -1;
+    }
     if (!nodus_headless_set_row_state(g, table, 0, plan.state.data(), plan.state.size())) {
-        if (live) change_hands(g, table, id, plan.places, false);
+        if (live) change_hands(g, table, id, plan.places, false, moved);
         nodus_headless_set_module_paused(g, table, 1);
         why = "the new table did not take its settings"; return -1;
     }
@@ -565,18 +574,21 @@ int32_t lay_group_table(NodusHeadlessGraph* g, const FusePlan& plan, const std::
 // ports stand for. An end that is a wire is not a cable of this canvas: move_wires. Nor is an end in a canvas below: hold_ends.
 bool move_ports(NodusHeadlessGraph* g, const std::vector<FusePlan::Outer>& ends, int32_t table, bool onto) {
     bool good = true;
+    const auto connected = [&](int32_t module, int32_t contact, bool output) {
+        return std::any_of(g->edges.begin(), g->edges.end(), [&](const auto& e) {
+            return output ? e.desc.a_module == module && e.desc.a_contact_idx == contact
+                          : e.desc.b_module == module && e.desc.b_contact_idx == contact;
+        });
+    };
     for (size_t p = 0; p < ends.size(); ++p) {
-        if (ends[p].canvas) continue;
-        const int32_t from = onto ? ends[p].module : table, at = onto ? ends[p].contact : kRowPorts + int32_t(p);
-        bool any = false;
-        for (int32_t e = 0, n = nodus_headless_get_edge_count(g); e < n && !any; ++e) {
-            GP_CanvasEdgeDesc d{};
-            int32_t type = 0;
-            any = nodus_headless_get_edge(g, e, &d, &type) && (ends[p].output ? d.a_module == from && d.a_contact_idx == at : d.b_module == from && d.b_contact_idx == at);
-        }
-        if (!any && wire_at(g, ends[p].module, ends[p].contact, ends[p].output) >= 0) continue;
-        good = (onto ? move_cables(g, ends[p].module, ends[p].contact, table, kRowPorts + int32_t(p), ends[p].output)
-                     : move_cables(g, table, kRowPorts + int32_t(p), ends[p].module, ends[p].contact, ends[p].output)) && good;
+        const auto& end = ends[p];
+        if (end.canvas) continue;
+        const int32_t port = kRowPorts + (end.port < 0 ? int32_t(p) : end.port);
+        if (!connected(onto ? end.module : table, onto ? end.contact : port, end.output) &&
+            (connected(onto ? table : end.module, onto ? port : end.contact, end.output) ||
+             wire_at(g, end.module, end.contact, end.output) >= 0)) continue;
+        good = (onto ? move_cables(g, end.module, end.contact, table, port, end.output)
+                     : move_cables(g, table, port, end.module, end.contact, end.output, true)) && good;
     }
     return good;
 }
@@ -586,8 +598,10 @@ bool move_wires(NodusHeadlessGraph* g, const std::vector<FusePlan::Outer>& ends,
     bool good = true;
     for (size_t p = 0; p < ends.size(); ++p) {
         NodusHeadlessGraph* at = ends[p].canvas ? ends[p].canvas : g;
+        const int32_t port = kRowPorts + (ends[p].port < 0 ? int32_t(p) : ends[p].port);
         for (int32_t wire = -1; (wire = wire_at(at, ends[p].module, ends[p].contact, ends[p].output, wire + 1)) >= 0;)
-            good = wire_end_to(top, g, table, kRowPorts + int32_t(p), wire, ends[p].output, onto, 0) && good;
+            if (onto || gp_canvas_tree_wire_at(g->ctx, table, port, ends[p].output, 0, nullptr, nullptr))
+                good = wire_end_to(top, g, table, port, wire, ends[p].output, onto, 0) && good;
     }
     return good;
 }
@@ -619,7 +633,7 @@ bool hold_ends(NodusHeadlessGraph* g, const std::vector<FusePlan::Outer>& ends, 
             if (ends[p].output ? e.desc.a_module != ends[p].module || e.desc.a_contact_idx != ends[p].contact : e.desc.b_module != ends[p].module || e.desc.b_contact_idx != ends[p].contact) continue;
             const int32_t slot = spare_slot(top);
             if (slot < 0) return false;
-            const int32_t contact = kRowPorts + int32_t(p);
+            const int32_t contact = kRowPorts + (ends[p].port < 0 ? int32_t(p) : ends[p].port);
             const uint64_t taker = scalar_reader_key(table, contact);
             if (!gp_table_edge_share(top->tree_wires, slot, canvas->table, e.table_edge_idx) || !gp_canvas_add_tree_wire(g->ctx, table, contact, ends[p].output ? 1 : 0, top->tree_wires, slot)) return false;
             if (ends[p].output) good = gp_table_edge_release_writer(canvas->table, e.table_edge_idx) && good;
@@ -846,6 +860,10 @@ extern "C" int32_t nodus_headless_fuse_group(NodusHeadlessGraph* g, NodusHeadles
                                              const char* repo, const char* library, int32_t flags, char* error, int32_t error_capacity) {
     const auto fail = [&](const std::string& why) { return say(error, error_capacity, why, -1); };
     if (!g || !g->ctx) return fail("no canvas");
+    const auto* top = tree_top(g);
+    if (top->policy_trial || top->replacement.waiting || !top->held_for_tuning.empty() ||
+        std::chrono::steady_clock::now() < top->tuning_original_until)
+        return fail("a tuning trial, hold, or row replacement is in progress");
     const auto places = places_of(g, canvases, modules, count);
     FusePlan plan;
     std::string id, why;
@@ -870,6 +888,13 @@ extern "C" int32_t nodus_headless_fuse_group(NodusHeadlessGraph* g, NodusHeadles
         if (row_base(made) != id) return fail("that library is another group's: " + row_base(made));
     }
     stand();
+    if (!given) {
+        FusePlan current;
+        std::string current_id;
+        if (fuse_text(g, places, repo, Look::whole, flags, current, current_id, why).empty()) return fail(why);
+        if (id != current_id || plan.places != current.places) return fail("the group changed while it compiled");
+        plan = std::move(current);
+    }
     // A few tables of one canvas are named in the label; more are counted.
     std::string label = "fused";
     for (size_t i = 0; i < plan.places.size(); ++i) label += (i ? "," : " ") + std::to_string(plan.places[i].module);
@@ -894,10 +919,24 @@ extern "C" int32_t nodus_headless_fuse_group(NodusHeadlessGraph* g, NodusHeadles
     if (!nodus::fused::write_members(write_members(g, plan.places, holders), waiting, plan.group.cables, more)) return fail("the settings could not be written");
     plan.state.insert(plan.state.end(), more.bytes.begin(), more.bytes.end());
     const int32_t table = lay_group_table(g, plan, id, label, true, why);
-    if (table < 0) return fail(why);
-    if (!move_ports(g, plan.outer, table, true)) return fail("its cables could not all be moved");
-    if (!move_wires(g, plan.outer, table, true)) return fail("its wires could not all be handed over");
-    if (!hold_ends(g, plan.outer, table, true)) return fail("its cables in canvases below could not all be handed over");
+    if (table < 0) {
+        for (const auto& x : plan.inside) {
+            const size_t bytes = plan.group.cables[size_t(x.cable)].bytes;
+            const auto& packets = waiting[size_t(x.cable)];
+            for (size_t at = 0; at + bytes <= packets.size(); at += bytes) {
+                int32_t dropped = 0;
+                gp_table_edge_publish(x.table, x.edge, x.writer, packets.data() + at, int32_t(bytes), &dropped);
+            }
+        }
+        return fail(why);
+    }
+    const char* broken = !move_ports(g, plan.outer, table, true) ? "its cables could not all be moved" :
+                         !move_wires(g, plan.outer, table, true) ? "its wires could not all be handed over" :
+                         !hold_ends(g, plan.outer, table, true) ? "its cables in canvases below could not all be handed over" : nullptr;
+    if (broken) {
+        const bool restored = nodus_headless_unfuse_tables(g, table) != 0;
+        return fail(std::string(broken) + (restored ? "; original tables restored" : "; could not restore all original connections"));
+    }
     for (const auto& p : plan.places) nodus_headless_set_module_paused(p.canvas, p.module, 1);
     for (const auto& p : holders) nodus_headless_set_module_paused(p.canvas, p.module, 1);
     for (auto* top = g; top; top = top->parent) if (!top->parent) ++top->units_laid;
@@ -918,9 +957,22 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
     canvases_of(g, all);
     for (auto* c : all) still.push_back(std::make_unique<WorkersStand>(c));
     FusedTable was;
-    const char* stuck = !read_fused(g, fused, true, was) ? "what it stands for cannot be read" : !move_ports(g, was.ends, fused, false) ? "its cables could not all be moved back" :
-                        !move_wires(g, was.ends, fused, false) ? "its wires could not all be handed back" : !hold_ends(g, was.ends, fused, false) ? "its cables in canvases below could not all be handed back" : nullptr;
+    if (!read_fused(g, fused, false, was)) return 0;
+    const bool ports = move_ports(g, was.ends, fused, false);
+    const bool wires = move_wires(g, was.ends, fused, false);
+    const bool held = hold_ends(g, was.ends, fused, false);
+    const char* stuck = !ports ? "its cables could not all be moved back" : !wires ? "its wires could not all be handed back" :
+                        !held ? "its cables in canvases below could not all be handed back" : nullptr;
     if (stuck) { std::fprintf(stderr, "[fuse] %s is not taken apart: %s\n", label_of(g, fused).c_str(), stuck); return 0; }
+    FusedTable live;
+    if (!read_fused(g, fused, true, live)) return 0;
+    was = std::move(live);
+    if (const char* trace = std::getenv("NODUS_AVATAR_IO_TRACE"); trace && *trace) {
+        const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr, "[avatar io] ns=%lld tick=%llu unfuse=%s\n", static_cast<long long>(now),
+                     static_cast<unsigned long long>(g->tick_id), label_of(g, fused).c_str());
+    }
     // The tables go on from where the one row is now: each table's object as it holds it, and the rows themselves.
     for (size_t place = 0; place < was.places.size(); ++place) {
         auto* c = was.places[place].canvas;
@@ -938,7 +990,9 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
             if (at && count == f.count && f.offset + f.count * f.itemsize <= cls.bytes) std::memcpy(at, was.objects[place].data() + f.offset, size_t(f.count * f.itemsize));
         }
     }
-    if (!change_hands(g, fused, was.id, was.places, false)) std::fprintf(stderr, "[fuse] %s: not every row could be handed back\n", label_of(g, fused).c_str());
+    int32_t moved = INT32_MAX;
+    const bool returned = change_hands(g, fused, was.id, was.places, false, moved);
+    if (!returned) std::fprintf(stderr, "[fuse] %s: not every row could be handed back\n", label_of(g, fused).c_str());
     for (const auto& p : was.places) nodus_headless_set_module_paused(p.canvas, p.module, 0);
     for (const auto& p : was.holders) nodus_headless_set_module_paused(p.canvas, p.module, 0);
     nodus_headless_set_module_paused(g, fused, 1);
@@ -954,7 +1008,7 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
             const auto& w = waiting[size_t(x.cable)];
             for (size_t at = 0; at + bytes <= w.size(); at += bytes) { int32_t dropped = 0; gp_table_edge_publish(x.table, x.edge, x.writer, w.data() + at, int32_t(bytes), &dropped); }
         }
-    return 1;
+    return returned;
 }
 
 // After a load: a canvas saved with a group fused has its own cables on the one table's ports; its wires, and the cables of
@@ -962,6 +1016,20 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
 static int32_t resume_fused(NodusHeadlessGraph* top) {
     std::vector<NodusHeadlessGraph*> all;
     canvases_of(top, all);
+    const auto running = [](NodusHeadlessGraph* g, int32_t m) {
+        int32_t paused = 1;
+        return nodus_headless_get_module_paused(g, m, &paused) && !paused;
+    };
+    const auto overlap = [&](NodusHeadlessGraph* home, int32_t table, const FusedTable& was) {
+        for (auto* g : all) for (int32_t m = 0, n = nodus_headless_get_module_count(g); m < n; ++m) {
+            if ((g == home && m == table) || !running(g, m)) continue;
+            FusedTable other;
+            if (!read_fused(g, m, false, other)) continue;
+            for (const auto& p : was.places)
+                if (std::find(other.places.begin(), other.places.end(), p) != other.places.end()) return true;
+        }
+        return false;
+    };
     int32_t resumed = 0;
     for (auto* g : all)
         for (int32_t m = 0, n = nodus_headless_get_module_count(g); m < n; ++m) {
@@ -972,6 +1040,12 @@ static int32_t resume_fused(NodusHeadlessGraph* top) {
             if (paused || gp_canvas_get_declared_module_row(g->ctx, m, 0, &info, id, sizeof(id)) < 0 || std::string(id).rfind("nodus.fused.", 0) != 0) continue;
             FusedTable was;
             if (!read_fused(g, m, false, was)) continue;                 // a kit's table: the kit's planter sees to it
+            if (std::any_of(was.places.begin(), was.places.end(), [&](const auto& p) { return running(p.canvas, p.module); })) {
+                const bool restored = !overlap(g, m, was) && nodus_headless_unfuse_tables(g, m);
+                std::fprintf(stderr, "[fuse] %s was saved with original tables still running: %s\n", label_of(g, m).c_str(),
+                             restored ? "original tables restored" : "could not restore the original tables safely");
+                continue;
+            }
             for (const auto& p : was.places) gp_canvas_rest_module_rows(p.canvas->ctx, p.module);
             if (move_wires(g, was.ends, m, true) && hold_ends(g, was.ends, m, true)) {
                 ++resumed;
@@ -1059,6 +1133,59 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
                          const std::string& text, const uint8_t* data, std::string& said) {
     if (g->parent) { said = "ask the top canvas"; return -1; }
     using Fusing = nodus::canvas_hook::TimingFusing;
+    const auto now = std::chrono::steady_clock::now();
+    const bool tuning = now < g->tuning_original_until;
+    if (h.b == nodus::graph_tuning::kOriginalTables) {
+        if (text.empty() || h.data_bytes || module_by_label(g, "link " + text + " tuning") < 0) {
+            said = "nobody here offers that";
+            return -1;
+        }
+        if (h.a < 0) {
+            if (!nodus_headless_fused_units(g)) return 0;
+            said = "the graph has fused tables and has not offered to switch them back";
+            return -1;
+        }
+        if (tuning && text != g->tuning_original_link) {
+            said = "another tuner is using the original tables";
+            return -1;
+        }
+        if (!h.a) {
+            g->tuning_original_until = {};
+            g->tuning_original_link.clear();
+            return 0;
+        }
+        // Renewing a live lease leaves the tables alone, even during a policy trial.
+        if ((!tuning && g->policy_trial) || g->replacement.waiting) {
+            said = "a change is on trial, or rows are being replaced";
+            return -1;
+        }
+        const int32_t seconds = std::min(h.a, nodus::graph_tuning::kLongestLease);
+        if (!tuning) {
+            let_go(g);
+            for (auto* canvas : tree) {
+                for (int32_t m = 0, n = nodus_headless_get_module_count(canvas); m < n; ++m) {
+                    GP_CanvasModuleRowInfo info{};
+                    char id[512]{};
+                    int32_t paused = 0;
+                    nodus_headless_get_module_paused(canvas, m, &paused);
+                    if (paused || gp_canvas_get_declared_module_row(canvas->ctx, m, 0, &info, id, sizeof(id)) < 0 ||
+                        std::string_view(id).rfind("nodus.fused.", 0) != 0) continue;
+                    nodus_headless_unfuse_tables(canvas, m);
+                }
+            }
+            if (nodus_headless_fused_units(g)) {
+                said = "some fused tables could not be restored";
+                return -1;
+            }
+        }
+        g->tuning_original_until = now + std::chrono::seconds(seconds);
+        g->tuning_original_link = text;
+        return seconds;
+    }
+    if (tuning && (h.b == 0 || h.b == 1 || h.b == 6 || (h.b == 7 && h.a > 0))) {
+        said = "the tuner is using the original tables";
+        return -1;
+    }
     if (h.b == 4) {
         if (!text.empty() || !g->fusing.now.empty()) say_fusing(g, h.a > 0 ? Fusing::built : Fusing::none, text);   // a rest says nothing, or what went wrong
         said = std::to_string(g->tick_id) + " " + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()) + " " +
@@ -1153,7 +1280,10 @@ int32_t run_fuse_request(NodusHeadlessGraph* g, const std::vector<NodusHeadlessG
         said = n > 0 ? std::string(source) + "\n" + why.data() : why.data();
         return n > 0 ? n : -1;
     }
-    if (h.b == 1 && (g->policy_trial || g->replacement.waiting)) { said = "a change is on trial, or rows are being replaced"; return -1; }
+    if ((h.b == 0 || h.b == 1) && (g->policy_trial || g->replacement.waiting || !g->held_for_tuning.empty())) {
+        said = "a tuning trial, hold, or row replacement is in progress";
+        return -1;
+    }
     if (h.b == 1 && line.size() > 1) {
         const int32_t table = nodus_headless_fuse_group(home, canvases.data(), modules.data(), int32_t(modules.size()), line[0].c_str(), line[1].c_str(), h.a, why.data(), int32_t(why.size()));
         said = why.data();

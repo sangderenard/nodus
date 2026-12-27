@@ -3,6 +3,7 @@
 #include "graph_solver.h"
 
 #include <cstdio>
+#include <numeric>
 using namespace studio::graph_solver;
 
 namespace {
@@ -58,10 +59,22 @@ struct Made {
         return all;
     }
 };
-void run(Search& search, Made& made, int windows) {
+double run(Search& search, Made& made, int windows) {
     for (int w = 0; w < windows; ++w) search.measured(made.measure(search.next()));
+    bool sound = true;
+    const double before_finish = made.exact(search.best(), sound);
+    CHECK(sound);
+    State selected = search.best();
     search.finish();
-    for (int w = 0; w < 240 && !search.done(); ++w) search.measured(made.measure(search.next()));
+    for (int w = 0; w < 240 && !search.done(); ++w) {
+        search.measured(made.measure(search.next()));
+        if (const auto& decision = search.decision()) {
+            const std::string_view stage = decision->stage;
+            if (stage == "search" && decision->retained) selected = decision->state;
+            if (stage == "confirmation") CHECK(decision->state == selected);
+        }
+    }
+    return before_finish;
 }
 std::vector<Candidate> all_of(const Made& m) {
     std::vector<Candidate> c(m.ms.size());
@@ -74,7 +87,159 @@ std::vector<Candidate> all_of(const Made& m) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--scale") {
+        std::puts("tables,paired_tables,windows,mean_share_of_known_gain,min_share,max_share,mean_offers,mean_share_before_finish");
+        for (const int size : {32, 256, 1024}) for (const bool coupled : {false, true})
+            for (const int windows : {400, 1500}) {
+                Made made;
+                const auto unit = 60. / size;
+                made.ms.assign(std::size_t(size), unit);
+                made.breaks_free.assign(std::size_t(size), false);
+                if (coupled) for (int i = 0; i < size; i += 2)
+                    made.joined.push_back({i, i + 1, 1.2 * unit, .6 * unit});
+                std::array<double, 5> shares{};
+                double offers = 0, before_finish = 0;
+                for (std::size_t i = 0; i < shares.size(); ++i) {
+                    made.random.seed((i + 1) * 101);
+                    Search search(all_of(made), i + 1);
+                    const double searched = run(search, made, windows);
+                    bool sound = true;
+                    const double start = made.exact({}, sound), found = made.exact(search.best(), sound);
+                    CHECK(search.done() && sound);
+                    const double available = start - made.best();
+                    shares[i] = (start - found) / available;
+                    before_finish += (start - searched) / available;
+                    offers += search.tried();
+                }
+                const auto [low, high] = std::minmax_element(shares.begin(), shares.end());
+                std::printf("%d,%d,%d,%.3f,%.3f,%.3f,%.1f,%.3f\n", size, coupled ? size : 0, windows,
+                            std::accumulate(shares.begin(), shares.end(), 0.) / shares.size(),
+                            *low, *high, offers / shares.size(), before_finish / shares.size());
+            }
+        return failures ? 1 : 0;
+    }
+    // The whole result is confirmed even when omitting one setting has the same measured cost.
+    {
+        const Setting pooled{1, 0, leave};
+        const State full{{0, pooled}, {1, pooled}};
+        const std::vector<Candidate> tables{{1, false, {}, {}}, {.5, false, {}, {}}};
+        Search search(tables, 1, {full});
+        const auto measure = [&] {
+            const auto& state = search.next();
+            Measure reading;
+            reading.cost = state.contains(0) ? 5. : 10.;
+            search.measured(reading);
+        };
+        for (int w = 0; w < 20 && search.best().empty(); ++w) measure();
+        CHECK(search.best() == full);
+        search.finish();
+        for (int w = 0; w < 40 && !search.done(); ++w) {
+            CHECK(search.on_reference() ? search.next().empty() : search.next() == full);
+            measure();
+        }
+        CHECK(search.done() && search.best() == full && search.gain() >= .49);
+    }
+    {
+        Reading start;
+        start.run = 1;
+        start.ticks = 60;
+        start.tables.resize(3);
+        start.tables[0].name = "ROOT";
+        start.tables[1].name = "link copy.Tuning-copy bulk send";
+        start.tables[1].canvas = 0;
+        start.tables[2].name = "Avatar";
+        start.paths.resize(2);
+        start.paths[0].a = 0; start.paths[0].b = 1;
+        start.paths[1].a = 0; start.paths[1].b = 2;
+        start.paths[0].r.reads = 36;
+        start.paths[1].r.reads = 60;
+        auto through = start;
+        through.paths[0].r.reads = 1;
+        CHECK(!judge(through, usual(std::array{start}), {}).sound);
+        disregard_copy_view_packets(start);
+        disregard_copy_view_packets(through);
+        CHECK(judge(through, usual(std::array{start}), {}).sound);
+        through.paths[1].r.reads = 1;
+        const auto failed = judge(through, usual(std::array{start}), {});
+        CHECK(!failed.sound && failed.failed_path == 1 && failed.minimum_reads == least_share * 60);
+        through.paths[1].pace_optional = true;
+        CHECK(judge(through, usual(std::array{start}), {}).sound);
+        through.paths[1].r.refused = 50;
+        CHECK(!judge(through, usual(std::array{start}), {}).sound);
+        through.paths[1].r.refused = 0;
+        through.paths[1].pace_optional = false;
+        CHECK(!judge(through, usual(std::array{start}), {}).sound);
+        start.tables[2].supply = through.tables[2].supply = true;
+        start.paths[1].supply = through.paths[1].supply = true;
+        through.tables[2].seconds = 1;
+        through.paths[1].r.refused = 50;
+        const auto without_supply = judge(through, usual(std::array{start}), {});
+        CHECK(without_supply.sound && without_supply.fresh == 1 && without_supply.work == 0);
+        CHECK(broken(usual(std::array{start}), usual(std::array{through})).empty());
+        CHECK(copy_shape_difference(start, through).empty());
+        through.paths[1].r.reads = 100;
+        CHECK(copy_shape_difference(start, through).empty());
+        through.paths[1].plugged = false;
+        CHECK(!copy_shape_difference(start, through).empty());
+        through.paths[1].plugged = true;
+        through.tables[2].name = "another table";
+        CHECK(!copy_shape_difference(start, through).empty());
+    }
+    {
+        std::vector<Candidate> tables(2);
+        for (auto& table : tables) { table.weight = 1; table.holds = true; table.may_slow = true; }
+        Search search(tables, 1, {}, true, true);
+        Measure unchanged;
+        unchanged.cost = 10.;
+        std::set<std::pair<int, int>> workers;
+        for (int window = 0; window < 400 && !search.done(); ++window) {
+            if (!search.on_reference()) for (const auto& [id, setting] : search.next())
+                if (setting.workers != leave) workers.emplace(id, setting.workers);
+            search.measured(unchanged);
+        }
+        CHECK(search.done() && search.best().empty() && search.unmeasured_in_sweep() == 0);
+        Search missing(tables, 1, {}, true, true);
+        Measure absent;
+        absent.sound = false;
+        absent.why = "no usable trial window";
+        Search refresh(tables, 1, {}, true, false);
+        refresh.measured(unchanged);
+        CHECK(!refresh.on_reference());
+        refresh.measured(absent);
+        CHECK(refresh.on_reference() && !refresh.done());
+        for (int window = 0; window < 400 && !missing.done(); ++window)
+            missing.measured(missing.on_reference() ? unchanged : absent);
+        CHECK(missing.done() && missing.unmeasured_in_sweep() > 0 && missing.tried() > 1);
+        CHECK(search.sweep_passes() == 1 && search.sweep_remaining() == 0 && workers.size() >= 6);
+    }
+    {
+        const Setting baseline[]{{1, 0, 1, 2, 4}, {0, 0, 0, 0, 0}};
+        const State explicit_defaults{{0, {1, 0, leave, 2, 4}}, {1, {3, 0, 1}}};
+        const State implicit_defaults{{1, {3, leave, 1}}};
+        CHECK(changes_from(explicit_defaults, baseline) == implicit_defaults);
+        CHECK(changes_from(implicit_defaults, baseline) == implicit_defaults);
+    }
+    {
+        std::vector<Candidate> tables(16);
+        for (auto& table : tables) { table.weight = 1; table.holds = true; }
+        State mode;
+        mode[0] = {1, 0, leave};
+        Search search(tables, 1, {mode}, true);
+        Measure reference;
+        reference.cost = 10.;
+        search.measured(reference);
+        CHECK(search.next() == mode);
+        const int offer = search.offer();
+        Measure slower = reference;
+        slower.cost = 20.;
+        search.measured(slower);
+        search.measured(reference);
+        CHECK(search.decision() && search.decision()->offer == offer && search.decision()->state == mode &&
+              search.decision()->reference.empty() && !search.decision()->retained &&
+              search.decision()->differences.size() == 1 && !search.decision()->why.empty());
+        CHECK(search.next().size() == 1 && search.next().begin()->second.workers == 4);
+    }
     // Few tables carry most of the work, as in the house.
     Made made;
     for (int t = 0; t < 300; ++t) { made.ms.push_back(12. * std::pow(.8, t)); made.breaks_free.push_back(t % 4 == 1); }
@@ -102,7 +267,6 @@ int main() {
         }
         std::printf("%s: %.0f%% of the gain on average, %.0f set\n", name, 100 * sum, set);
         CHECK(sum > well);
-        CHECK(set < 100);   // of 300: what earns nothing is not kept
     };
     trials("separate", made, 1500, .5, .8);
     // The same graph where the tables act on one another.

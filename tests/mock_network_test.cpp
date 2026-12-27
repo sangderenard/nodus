@@ -176,7 +176,9 @@ Verdict tune(const mock::Network& n, const mock::Rows& rows, const std::string& 
     live.between_ticks([&](Graph& g) { g.listen(600); here = view::read(g.look()); });
     std::this_thread::sleep_for(std::chrono::seconds(2));
     live.between_ticks([&](Graph& g) { here = view::between(here, view::read(g.look())); g.ask(hook::request(hook::Op::MeterEdges, 1, -1, -1, 0, -1, "", nullptr, 0)); });
-    v.unlike = solve::unlike(here, usual.all);
+    v.unlike = solve::copy_shape_difference(here, usual.all);
+    if (v.unlike.empty() && solve::missing_feedback(here, usual.all))
+        v.unlike = "a lossless feedback loop never started";
     v.bursts = clone.bursts;
     if (!v.unlike.empty()) { v.right = n.answer == mock::Answer::refuse; return v; }
     const auto may = solve::candidates(usual.all);
@@ -293,6 +295,7 @@ Verdict solved(const mock::Network& n, const mock::Rows& rows, const std::string
     std::string command = quoted(solver) + " --nodus-root=" + quoted(NODUS_REPO_ROOT) + " --module-library-root=" + quoted(NODUS_REPO_ROOT "/module_library") + " --out=" + quoted((folder / "solve").string()) +
                           " --keep --minutes=" + std::to_string(minutes) +
                           (!stream.empty() ? " --direct --policy-port=" + std::to_string(port) : dials ? " --open-link=tuning:" + std::to_string(port) + ":" + key : " --keep-link=ws:127.0.0.1:" + std::to_string(port) + ":tuning:" + key) + " --label=" + quoted(n.name + ", solved");
+    if (stream.empty() && hold) command += " --hold";
     if (on_a_page()) command += " --page=" + quoted(std::getenv("MOCK_PAGE"));
 #ifdef _WIN32
     command = quoted(command + " > " + quoted(log.string()) + " 2>&1");
