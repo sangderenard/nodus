@@ -147,6 +147,37 @@ int main() {
     reply.run(*sky_out,&explicit_fields.object);
     assert(reply.outputs[4].empty());
 
+    {
+        auto live=std::unique_ptr<ITool>(make_heavens_ephemeris_in());
+        auto setup=fixed_clock;
+        setup.follow_shell=true;
+        MemoryOutputArchive settings;
+        assert(setup.serialize(settings));
+        MemoryInputArchive input(settings.bytes);
+        assert(live->deserialize(input));
+        auto clock_fields=ephemeris_fields();
+        clock_fields.object.host=&clock_fields;
+        house_test::Ports clock;
+        clock.send(2,NodusShellClock{946814400000000000ll,0}); // J2000 + 1 day
+        clock.run(*live,&clock_fields.object);
+        assert(clock_fields["ephemeris_ask"]==1. && std::abs(clock_fields["days"]-1.)<1.e-8);
+        clock_fields["ephemeris_ask"]=0.;
+        clock.send(2,NodusShellClock{946814400010000000ll,10000000});
+        clock.run(*live,&clock_fields.object);
+        assert(clock_fields["ephemeris_ask"]==0.);
+        clock.send(2,NodusShellClock{946836000000000000ll,21600000000000ll});
+        clock.run(*live,&clock_fields.object);
+        assert(clock_fields["ephemeris_ask"]==1. && std::abs(clock_fields["days"]-1.25)<1.e-8);
+        clock_fields["ephemeris_ask"]=0.;
+        clock.send(0,ClockSample{3600.,7.});
+        clock.run(*live,&clock_fields.object);
+        assert(clock_fields["ephemeris_ask"]==1. && std::abs(clock_fields["days"]-(1.+1./24.))<1.e-8);
+        clock_fields["ephemeris_ask"]=0.;
+        clock.send(2,NodusShellClock{946857600000000000ll,43200000000000ll});
+        clock.run(*live,&clock_fields.object);
+        assert(clock_fields["ephemeris_ask"]==0.);
+    }
+
     auto clouds=std::unique_ptr<ITool>(make_heavens_clouds_in());
     auto cloud=cloud_fields();
     cloud.object.host=&cloud;

@@ -220,7 +220,13 @@ int main(int argc,char** argv) {
         }
         CHECK(names.size()==places.size()&&least>=1.-1e-9&&late>early);
         paths::PathPlacesSettings few;few.most=6;
-        CHECK(places_of(all,few).size()<=6&&!places_of(all,few).empty());
+        const auto limited=places_of(all,few);
+        CHECK(limited.size()<=6&&!limited.empty());
+        few.denser=true;
+        const auto thickened=places_of(all,few);
+        CHECK(thickened.size()>limited.size()&&thickened.size()<=12);
+        CHECK(!std::memcmp(limited.data(),thickened.data(),limited.size()*sizeof(studio::MapPlace)));
+        for(auto i=limited.size();i<thickened.size();++i)CHECK(thickened[i].tier==studio::map_place_extra);
     }
 
     // Not an order.

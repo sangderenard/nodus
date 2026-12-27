@@ -669,7 +669,9 @@ void lay_walker(HouseBuild& h) {
                 {0,.25,paths::map_nodes|paths::object_sides|paths::floor_grid}}));
             lay("Path flood","path_flood",saved(paths::PathFloodSettings{}));
             lay("Path sum","path_sum",saved(paths::PathSumSettings{}));
-            lay("Path places","path_places",saved(paths::PathPlacesSettings{}));
+            paths::PathPlacesSettings places;
+            places.denser=h.has("map_heavens") && h.has("map_video_lab_vcr");
+            lay("Path places","path_places",saved(places));
             lay("Path picture","path_picture",saved(paths::PathPictureSettings{home}));
             const std::string tensors=" type abstract-tensor dtype 16 empty skip";
             h.cable("@Path orders.path_orders:orders > @Path flood.path_flood:orders","bytes 8 slots 4"+tensors);

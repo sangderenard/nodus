@@ -75,6 +75,7 @@ public:
             saved.seconds = seconds_;
             saved.weather = weather_;
             saved.opportunity = opportunity_;
+            saved.explicit_clock = explicit_clock_;
         }
         return saved.serialize(out);
     }
@@ -82,7 +83,7 @@ public:
         house::Reader r{in};
         EphemerisSetup s;
         std::uint32_t tag{}, version{};
-        if (!r(tag)(version).ok || tag != house::magic("HEPH") || version < 1 || version > 3 ||
+        if (!r(tag)(version).ok || tag != house::magic("HEPH") || version < 1 || version > 4 ||
             !r(s.vane)(s.epoch_days)(s.period_s)(s.rated_sun_sine).ok || !std::isfinite(s.vane.heading_deg) ||
             !std::isfinite(s.vane.latitude_deg) || !std::isfinite(s.vane.longitude_deg) ||
             !std::isfinite(s.epoch_days) || !std::isfinite(s.period_s) || s.period_s < 0. ||
@@ -92,7 +93,9 @@ public:
             !std::isfinite(s.seconds) || !std::isfinite(s.weather.cloud_cover) || !std::isfinite(s.weather.rain_mm_h)))
             return false;
         if (version >= 3 && (!r(s.opportunity).ok || !std::isfinite(s.opportunity)))return false;
+        if (version >= 4 && (!r(s.follow_shell)(s.explicit_clock).ok || s.follow_shell>1 || s.explicit_clock>1))return false;
         setup_ = s;
+        explicit_clock_ = s.explicit_clock;
         vane_ = s.vane;
         if (!epoch_taken_ || s.epoch_taken) epoch_ = s.epoch_days;
         if (s.epoch_taken) {
@@ -141,12 +144,15 @@ public:
         std::size_t used{};
         for (VaneSettings vane{}; ports.consume(ports.host, 1, &vane, sizeof(vane), &used);)
             if (used == sizeof(vane)) { vane_ = vane; dirty_ = true; }
-        // The wall clock (nodus_shell_contract.h): its first reading is the moment game second 0 stands for, in days
-        // since J2000.0 (2000-01-01 12:00 UT). Later readings change nothing: game time runs on the house clock.
+        // The first wall clock reading sets game second zero, in days since J2000.0.
+        std::optional<NodusShellClock> wall;
         for (NodusShellClock clock{}; ports.consume(ports.host, 2, &clock, sizeof(clock), &used);)
-            if (used == sizeof(clock) && !epoch_taken_) {
-                epoch_ = (double(clock.unix_ns) * 1e-9 - 946728000.) / 86400.;
-                epoch_taken_ = dirty_ = true;
+            if (used == sizeof(clock)) {
+                wall=clock;
+                if (!epoch_taken_) {
+                    epoch_ = (double(clock.unix_ns) * 1e-9 - 946728000.) / 86400.;
+                    epoch_taken_ = dirty_ = true;
+                }
             }
         for (SkyWeather weather{}; ports.consume(ports.host, 3, &weather, sizeof(weather), &used);)
             if (used == sizeof(weather)) {
@@ -158,14 +164,24 @@ public:
         bool timed = false;
         for (ClockSample sample{}; ports.consume(ports.host, 0, &sample, sizeof(sample), &used);)
             if (used == sizeof(sample) && std::isfinite(sample.seconds) && std::isfinite(sample.opportunity)) {
+                explicit_clock_ = true;
                 seconds_ = sample.seconds; opportunity_ = sample.opportunity; timed = true;
                 if(setup_.period_s==0. && (seconds_!=last_ || opportunity_!=last_opportunity_))dirty_=true;
                 else if(seconds_!=last_ && std::abs(seconds_ - last_) >= setup_.period_s)dirty_=true;
             }
+        double period=setup_.period_s;
+        if (setup_.follow_shell && !explicit_clock_) {
+            period=std::max(period,EphemerisSetup::live_period_s);
+            if (wall) {
+                seconds_=(double(wall->unix_ns)*1e-9-946728000.)-epoch_*86400.;
+                opportunity_=double(wall->monotonic_ns)*1e-9;
+                timed=true;
+            }
+        }
         // A sky the out half could not yet publish is still held: the law runs again over the same inputs.
         if (*fields.ask != 0.) return;
         if (!timed && !dirty_) return;
-        if (!dirty_ && evaluated_ && (seconds_ == last_ || std::abs(seconds_ - last_) < setup_.period_s)) return;
+        if (!dirty_ && evaluated_ && (seconds_ == last_ || std::abs(seconds_ - last_) < period)) return;
         *fields.cloud = weather_.cloud_cover;
         *fields.rain = weather_.rain_mm_h;
         *fields.latitude = vane_.latitude_deg;
@@ -226,7 +242,7 @@ private:
     EphemerisStage stage_;
     VaneSettings vane_{};
     SkyWeather weather_{};
-    bool epoch_taken_{};
+    bool epoch_taken_{},explicit_clock_{};
     double epoch_{}, seconds_{}, opportunity_{}, last_{}, last_opportunity_{}, sunlight_{-1.}, revision_{}, heading_sent_{std::numeric_limits<double>::quiet_NaN()};
     std::optional<EnvironmentReading> reading_;
     bool evaluated_{}, dirty_{};

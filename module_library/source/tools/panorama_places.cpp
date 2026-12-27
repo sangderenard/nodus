@@ -26,22 +26,30 @@ public:
         load();
         return true;
     }
-    int32_t row_port_count() const override { return 3; }
+    int32_t row_port_count() const override { return settings_.timed?4:3; }
     ToolRowPort row_port(int32_t pin) const override {
         if (!pin) return {ToolPortKind::Return,1.f,.5f,"place request",sizeof(PanoramaRequest)};
         if (pin==1) return {ToolPortKind::Argument,0.f,.5f,"place receipt",sizeof(PanoramaReceipt)};
         if (pin==2) return {ToolPortKind::Argument,0.f,.8f,"map places",sizeof(std::uint64_t)};
+        if (pin==3 && settings_.timed) return {ToolPortKind::Argument,0.f,.95f,"house environment",sizeof(EnvironmentReading)};
         return {};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
         if (!context.row_ports) return;
         const auto& p=*context.row_ports;
-        if (!asked_) {                       // a picture under way is waited for first
+        if (settings_.timed) {
+            std::size_t bytes{};
+            for (EnvironmentReading reading{}; p.consume(p.host,3,&reading,sizeof(reading),&bytes);)
+                if (bytes==sizeof(reading) && reading.sky.revision>0. && std::isfinite(reading.sky.days))
+                    days_=reading.sky.days;
+        }
+        if (!asked_ && !timed_request_) {                       // a picture under way is waited for first
             std::uint64_t set{};
             std::size_t bytes{};
             while (p.consume(p.host,2,&set,sizeof(set),&bytes)) take_set(set);
         }
+        if (timed_map_) { bake_map(p); return; }
         if (places_.empty()) return;
         if (asked_) {
             PanoramaReceipt receipt{};
@@ -77,6 +85,7 @@ private:
         if (set.empty()) throw std::runtime_error("Invalid set of map places");
         places_.clear();
         taken_=refused_=0;
+        if (settings_.timed) { load_timed_map(set); return; }
         const auto kept=std::filesystem::u8path(settings_.directory)/"places";
         std::set<std::string> names;
         std::size_t finished{},gone{};
@@ -98,10 +107,82 @@ private:
         }
         std::fprintf(stderr,"[panorama places] the map's own: %zu to take, %zu already kept, %zu of an earlier map gone\n",places_.size(),finished,gone);
     }
+    using Queue=std::deque<PanoramaRequest>;
+    struct Slot { Queue base, extra, full; };
+    void load_timed_map(const std::vector<MapPlace>& set) {
+        timed_map_=true;
+        slots_={};
+        retry_at_.reset();
+        first_slot_.reset();
+        std::set<std::uint64_t> tickets;
+        for (const auto& m:set) {
+            if (!(m.ticket&map_place_mark) || m.room<0 || !archive_node_detail::finite(m.eye))
+                throw std::runtime_error("Invalid timed map place");
+            if (!tickets.insert(m.ticket).second) continue;
+            for (unsigned i=0;i<slots_.size();++i) {
+                auto& slot=slots_[i];
+                const auto code=(unsigned(settings_.longitude_minutes+720)<<4)|i;
+                PanoramaRequest base{m.ticket,m.eye,m.room,settings_.width,settings_.width/2,panorama_timed_place|(code<<4)};
+                queue_if_missing(m.tier==map_place_extra?slot.extra:slot.base,base);
+                const auto full_width=std::max(settings_.width,4096u);
+                PanoramaRequest full{m.ticket,m.eye,m.room,full_width,full_width/2,panorama_timed_place|((code|panorama_bake_full_quality)<<4)};
+                queue_if_missing(slot.full,full);
+            }
+        }
+        for (unsigned i=0;i<slots_.size();++i)
+            std::fprintf(stderr,"[panorama places] slot %02u: %zu base, %zu extra, %zu full-quality captures pending\n",
+                i*6,slots_[i].base.size(),slots_[i].extra.size(),slots_[i].full.size());
+    }
+    void queue_if_missing(Queue& queue,const PanoramaRequest& request) const {
+        const auto path=panorama_place_directory(std::filesystem::u8path(settings_.directory)/"places",request);
+        const auto pose=archive_node_detail::panorama(path,request.ticket);
+        if (!pose || pose->request.width!=request.width || pose->request.eye!=request.eye ||
+            pose->request.room!=request.room || !std::filesystem::is_regular_file(path/"panorama.webp"))
+            queue.push_back(request);
+    }
+    void bake_map(const ToolRowPortAccess& p) {
+        if (timed_request_) {
+            PanoramaReceipt receipt{};
+            std::size_t bytes{};
+            if (!p.consume(p.host,1,&receipt,sizeof(receipt),&bytes)) return;
+            if (bytes!=sizeof(receipt)) throw std::runtime_error("Invalid timed panorama receipt");
+            if (receipt.ticket!=timed_request_->front().ticket) return;
+            if (!receipt.status) {
+                timed_request_->push_back(timed_request_->front());
+                if (days_) retry_at_=*days_+5./86400.;
+            } else if (timed_request_->size()==1) {
+                const unsigned hour=panorama_bake(timed_request_->front())&3;
+                const auto& slot=slots_[hour];
+                const char* stage=timed_request_==&slot.base?"base":timed_request_==&slot.extra?"extra places":"full quality";
+                std::fprintf(stderr,"[panorama places] slot %02u: %s complete\n",hour*6,stage);
+            }
+            timed_request_->pop_front();
+            timed_request_=nullptr;
+            return;
+        }
+        if (!days_ || (retry_at_ && *days_<*retry_at_)) return;
+        const auto now=panorama_day_slot(*days_,settings_.longitude_minutes);
+        if (!first_slot_) first_slot_=now;
+        auto& slot=slots_[now];
+        auto* queue=&slot.base;
+        if (queue->empty()) {
+            if (std::ranges::any_of(slots_,[](const Slot& other){return !other.base.empty();})) return;
+            queue=slot.extra.empty()?&slot.full:&slot.extra;
+        }
+        if (queue->empty()) return;
+        auto request=queue->front();
+        if (now!=*first_slot_ || queue!=&slot.base) request.standalone|=panorama_bake_background<<4;
+        if (p.can_publish(p.host,0,1) && p.publish(p.host,0,&request,sizeof(request))) timed_request_=queue;
+    }
     // The list, less the places whose pictures are already kept: a stopped set goes on where it was.
     void load() {
         places_.clear();
         asked_=false;
+        timed_map_=false;
+        timed_request_=nullptr;
+        days_.reset();
+        first_slot_.reset();
+        retry_at_.reset();
         taken_=refused_=0;
         std::ifstream file(std::filesystem::u8path(settings_.list));
         if (!file) return;
@@ -139,7 +220,11 @@ private:
     PanoramaPlacesSettings settings_;
     std::deque<PanoramaRequest> places_;
     std::size_t taken_{},refused_{};
-    bool asked_{};
+    bool asked_{},timed_map_{};
+    std::array<Slot,4> slots_;
+    Queue* timed_request_{};
+    std::optional<double> days_,retry_at_;
+    std::optional<unsigned> first_slot_;
 };
 }
 ITool* make_panorama_places() { return new PanoramaPlaces(); }

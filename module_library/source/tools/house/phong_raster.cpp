@@ -6104,7 +6104,9 @@ private:
             const std::uint32_t slot=ports->connected && ports->connected(ports->host,raster_bake_video_pin) ? phong_bake_feed+1 : 1;
             const auto view=read_view(s_.phong.addresses.view+slot,raster_.studio()->scene().placements.size());
             const auto exposure=view?view->plan.exposure:0.;
-            const bool place=result.request.standalone==panorama_place;
+            const bool place=is_panorama_place(result.request);
+            const bool timed=is_timed_panorama(result.request);
+            const bool base=place && !(timed && (panorama_bake(result.request)&panorama_bake_full_quality));
             const bool preview=!place && s_.preview_panorama && result.request.width<=1024;
             // A place is only a picture, never drawn again from the archive, so it needs no keyframe of the geometry.
             if(!place && s_.record_environment==2) {
@@ -6115,16 +6117,18 @@ private:
                 if(!current_geometry_.sequence)return false;
             }
             // Before the heavens arrive a place goes back without a picture, and its row asks again after the others.
-            if(!place || !s_.record_environment || recorded_environment().sky.revision>0.) {
+            const auto sky=recorded_environment().sky;
+            if(timed?panorama_bake_matches(result.request,sky):(!place || !s_.record_environment || sky.revision>0.)) {
                 const int width=int(result.request.width),height=int(result.request.height);
-                const auto pixels=place?capture_base_panorama(raster_,result.request.eye,width,height,exposure):
+                const auto pixels=base?capture_base_panorama(raster_,result.request.eye,width,height,exposure):
                     capture_panorama(raster_,result.request.eye,width,height,exposure,preview);
                 result.pixels=make_frame(pixels,result.request.width,result.request.height);
             }
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] panorama %llu: %s\n",static_cast<unsigned long long>(result.request.ticket),error.what());
         }
-        const PanoramaGeometryFrame exposure{result,recorded_environment(),current_geometry_};
+        const auto geometry=is_timed_panorama(result.request)?RecordedGeometryReference{}:current_geometry_;
+        const PanoramaGeometryFrame exposure{result,recorded_environment(),geometry};
         if (ports->publish(ports->host,output,&exposure,s_.record_environment==2?sizeof(exposure):s_.record_environment?sizeof(PanoramaExposureFrame):sizeof(result))) return true;
         if (result.pixels) nodus_tensor_destroy(result.pixels);
         return false;

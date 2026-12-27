@@ -45,12 +45,15 @@ class PathPlaces final : public ITool {
         }
         std::ranges::sort(cells,[](const Cell& a,const Cell& b){return a.density!=b.density?a.density>b.density:a.room!=b.room?a.room<b.room:a.at<b.at;});
         std::vector<studio::MapPlace> out;
-        for(double wider=1.;;wider*=1.1) {
-            out.clear();
+        const auto fill=[&](double wider,std::size_t limit,bool extra) {
             const double box=set_.far_*wider;                // no spacing is more, so near places are in the nine boxes around
             std::unordered_map<std::uint64_t,std::vector<Point2>> placed;
             const auto key=[](int room,int a,int b){return (std::uint64_t(std::uint32_t(room))<<40)^(std::uint64_t(std::uint32_t(a)&0xFFFFFu)<<20)^(std::uint32_t(b)&0xFFFFFu);};
-            for(std::size_t i=0;i<cells.size()&&out.size()<=set_.most;++i) {
+            for(const auto& place:out) {
+                const int a=int(std::floor(place.eye[0]/box)),b=int(std::floor(place.eye[2]/box));
+                placed[key(place.room,a,b)].push_back({place.eye[0],place.eye[2]});
+            }
+            for(std::size_t i=0;i<cells.size()&&out.size()<limit;++i) {
                 const auto& c=cells[i];const auto& h=rooms_.at(c.room).head;
                 const double x=h.x0+(c.at%h.width+.5)*h.cell,z=h.z0+(c.at/h.width+.5)*h.cell;
                 const double apart=(set_.near_+(set_.far_-set_.near_)*double(i)/double(cells.size()))*wider;
@@ -63,12 +66,19 @@ class PathPlaces final : public ITool {
                 placed[key(c.room,a,b)].push_back({x,z});
                 studio::MapPlace place;
                 place.room=c.room;place.eye={x,h.floor+studio::WalkActor::eye_height,z};
+                if(extra) place.tier=studio::map_place_extra;
                 std::uint64_t name=ticket_*0x9E3779B97F4A7C15ull+std::uint64_t(c.room)*0xC2B2AE3D27D4EB4Full+std::uint64_t(c.at);
                 name^=name>>31;name*=0xBF58476D1CE4E5B9ull;name^=name>>29;
                 place.ticket=(name&(studio::map_place_mark-1))|studio::map_place_mark;
                 out.push_back(place);
             }
-            if(out.size()<=set_.most)return out;
+        };
+        for(double wider=1.;;wider*=1.1) {
+            out.clear();
+            fill(wider,std::size_t(set_.most)+1,false);
+            if(out.size()>set_.most)continue;
+            if(set_.denser)fill(wider*.5,std::size_t(set_.most)*2,true);
+            return out;
         }
     }
     struct Point2 { double x,z; };
@@ -112,7 +122,9 @@ public:
             rooms_.insert_or_assign(room,std::move(picture));
             if(int(rooms_.size())!=all)continue;
             const auto places=choose();
-            std::fprintf(stderr,"[path places] job %llu: %zu places in %zu rooms\n",(unsigned long long)ticket_,places.size(),rooms_.size());
+            const auto coarse=std::ranges::count_if(places,[](const auto& place){return !place.tier;});
+            std::fprintf(stderr,"[path places] job %llu: %zu places in %zu rooms\n",(unsigned long long)ticket_,std::size_t(coarse),rooms_.size());
+            if(set_.denser)std::fprintf(stderr,"[path places] %zu additional places for downtime bakes\n",places.size()-std::size_t(coarse));
             rooms_.clear();
             std::vector<std::uint8_t> b(places.size()*sizeof(studio::MapPlace));
             if(b.empty())continue;

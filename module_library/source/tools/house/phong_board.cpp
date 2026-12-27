@@ -96,8 +96,8 @@ public:
     void render(RenderContext&) override {}
     int32_t row_port_count() const override {
         return chip_ == 0 ? 7 : chip_ == 1 ? 2 : chip_ == 2 ?
-            (!refinement_archive_.empty() ? phong_refinement_source_pin+1 :
-             a_.panorama ? phong_panorama_pin+1 : phong_delivery_pin+int(scene_inputs_)) : 5;
+            (a_.panorama ? deferred_panorama_pin()+1 :
+             !refinement_archive_.empty() ? phong_refinement_source_pin+1 : phong_delivery_pin+int(scene_inputs_)) : 5;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (chip_ == 0) switch (i) {
@@ -117,6 +117,8 @@ public:
         }
         if(chip_==2 && !refinement_archive_.empty() && i==phong_refinement_source_pin)
             return {ToolPortKind::Return,1.f,.97f,"archived refinement source",sizeof(ArchiveRefinementSource)};
+        if (chip_==2 && a_.panorama && i==deferred_panorama_pin())
+            return {ToolPortKind::Return,1.f,.98f,"panorama deferred",sizeof(PanoramaReceipt)};
         if (chip_==2 && a_.panorama && i==phong_panorama_pin)
             return {ToolPortKind::Argument,0.f,.98f,"panorama request",sizeof(PanoramaRequest)};
         if (chip_==2 && i>=phong_delivery_pin && i<phong_delivery_pin+int(scene_inputs_)) {
@@ -459,6 +461,12 @@ private:
         }
         const bool powered=*columns<std::int64_t>(table,"powered")!=0;
         const auto generation=work_.generation;
+        const int deferred=deferred_panorama_pin();
+        if (background_panorama() && (!powered || !device_.device || !scene_ready || live_work_pending()) &&
+            port.connected && port.connected(port.host,deferred) && port.can_publish(port.host,deferred,1)) {
+            const PanoramaReceipt receipt{panorama_->ticket,0};
+            if (port.publish(port.host,deferred,&receipt,sizeof(receipt))) panorama_.reset();
+        }
         if(scene_ready && device_.device && work_.finished>=generation)
             order(powered);
         // An archived exposure owns its retained package and distinct library
@@ -506,15 +514,26 @@ private:
             return;
         }
     }
+    int deferred_panorama_pin() const {
+        return (refinement_archive_.empty()?phong_panorama_pin:phong_refinement_source_pin)+1;
+    }
+    bool background_panorama() const {
+        return panorama_ && is_timed_panorama(*panorama_) && (panorama_bake(*panorama_)&panorama_bake_background);
+    }
+    bool live_work_pending() const {
+        return frame_due_ || held_image_ || (slime_frame_ && slime_seen_>slime_ordered_) || !outbox_.empty();
+    }
     // The next order, once the last is drawn: frames and images take alternate turns when both wait.
     // An accepted frame remains pending; retention of waiting requests belongs to its edge.
     void order(bool powered) {
         const bool images = held_image_ && powered;
         std::uint64_t address{};
         if (panorama_) {
-            send(8,a_.panorama,&*panorama_,sizeof(*panorama_));
-            address=a_.panorama;
-            panorama_.reset();
+            if (!background_panorama() || (powered && !live_work_pending())) {
+                send(8,a_.panorama,&*panorama_,sizeof(*panorama_));
+                address=a_.panorama;
+                panorama_.reset();
+            }
         }
         const auto sequence=static_cast<std::uint64_t>(frame_[4]);
         const unsigned mask=frame_[3]<0.?static_cast<unsigned>(-frame_[3]):0;

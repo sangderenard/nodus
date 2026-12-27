@@ -16,13 +16,20 @@ struct PanoramaPlacesSettings {
     std::string list;                 // UTF-8 path, read once as the row loads
     std::string directory;            // the recorder's directory (VcrSettings::directory)
     std::uint32_t width{2048};        // twice the height
+    bool timed{};
+    std::int32_t longitude_minutes{};  // local solar time relative to UTC
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w,house::magic("HPPL"),1) && w(list)(directory)(width).ok;
+        return house::open_settings(w,house::magic("HPPL"),timed?2:1) && w(list)(directory)(width).ok &&
+            (!timed || w(longitude_minutes).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r,house::magic("HPPL"),1) && r(list)(directory)(width).ok &&
+        std::uint32_t tag{},version{};
+        if (!r(tag)(version).ok || tag!=house::magic("HPPL") || version<1 || version>2) return false;
+        timed=version==2;
+        return r(list)(directory)(width).ok && (!timed || r(longitude_minutes).ok) &&
+            longitude_minutes>=-720 && longitude_minutes<=720 &&
             !list.empty() && !directory.empty() && width>=4 && width<=8192 && width%4==0;
     }
 };
