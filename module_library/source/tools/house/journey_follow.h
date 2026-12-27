@@ -13,6 +13,7 @@ class JourneyFollower {
     std::size_t next_{};
     double closest_{}, stalled_{};
     bool active_{};
+    bool smooth_{};
     // Check the actual geometry throughout the opening, rather than only
     // the closed and open poses. Sample at a fraction of body clearance and
     // expand by the sampling interval so the spaces between samples count.
@@ -71,7 +72,8 @@ public:
         points_.clear();
         return JourneyResult{plan_.ticket,plan_.room,plan_.portal,0,JourneyAction::cancelled,world.eye(actor)};
     }
-    void start(JourneyHeader plan,std::vector<Vec> points) {
+    void start(JourneyHeader plan,std::vector<Vec> points,bool smooth=false) {
+        smooth_=smooth;
         plan_=plan;
         points_=std::move(points);
         next_=0;
@@ -132,7 +134,7 @@ public:
             distance=std::hypot(point[0]-actor.position[0],point[2]-actor.position[2]);
             if (distance>.075 || std::abs(point[1]-(actor.position[1]-actor.height()))>.24) break;
             ++next_;
-            world.apply(actor,{WalkOperation::stop});
+            if (!smooth_) world.apply(actor,{WalkOperation::stop});
             closest_=std::numeric_limits<double>::infinity();
             stalled_=0.;
         }
@@ -185,7 +187,9 @@ public:
         if (stalled_>4.) return finish(false);
         // Reduce the ordered speed at each cell to prevent cutting grid
         // corners into colliders. The walker's acceleration remains active.
-        const auto speed=std::clamp(distance/.2,.08,1.);
+        const auto remaining=distance+(smooth_ && next_+1<points_.size() ?
+            std::hypot(points_[next_+1][0]-point[0],points_[next_+1][2]-point[2]):0.);
+        const auto speed=std::clamp(remaining/.2,.08,1.);
         world.apply(actor,{WalkOperation::walk,{dt,speed,0.,0.}});
         return {};
     }

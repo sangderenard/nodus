@@ -1200,6 +1200,14 @@ target_compile_features(carried_view_test PUBLIC cxx_std_20)
 target_compile_definitions(carried_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME carried_view_test COMMAND carried_view_test)
 
+add_executable(go_to_test tests/go_to_test.cpp)
+target_include_directories(go_to_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(go_to_test PRIVATE nodus_tensor_core)
+target_compile_features(go_to_test PRIVATE cxx_std_20)
+target_compile_definitions(go_to_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME go_to_test COMMAND go_to_test)
+
 # A screen and a card's asker while their machine is off at its rear rocker.
 add_executable(rear_rocker_rows_test tests/rear_rocker_rows_test.cpp)
 target_include_directories(rear_rocker_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include

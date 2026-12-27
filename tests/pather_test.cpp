@@ -1,5 +1,6 @@
 #include "house/pather.h"
 #include "house/journey_follow.h"
+#include "house/fps_pather.h"
 #include "house/archive_node.h"
 #include "house/pose_change.h"
 #include <chrono>
@@ -180,6 +181,18 @@ int main(int argc,char** argv) {
     CHECK(crossing.rooms[1].floor[0].contains(crossing_points.back()[0],crossing_points.back()[2]));
     CHECK(std::ranges::any_of(crossing_points,[](const Vec& p){return p[1]>.005 && p[1]<.02;}));
     CHECK(std::ranges::any_of(crossing_points,[](const Vec& p){return std::abs(p[0]+.6)<.001 && std::abs(p[2])<.001;}));
+    crossing_routes.card.named_objects.push_back({"machine.front","",1,0,{1.8,1.,0.},{-1.,0.,0.},0.});
+    for (const int object:{-1,0}) {
+        FpsPather fps(crossing_routes,{91,1,object},{-1,1.65,0,1.65},{},{});
+        std::optional<std::vector<FpsRouteLeg>> plan;
+        for (int tick=0;tick<100 && !plan;++tick) plan=fps.step(crossing_routes);
+        CHECK(plan && plan->size()==2);
+        const auto decoded=take_fps_route(pack_fps_route(*plan),sizeof(std::uint64_t));
+        CHECK(decoded.size()==2 && decoded[0].plan.action==JourneyAction::approach_portal);
+        CHECK(decoded[0].spline.back()[0]>.25);
+        CHECK(decoded[1].plan.action==(object<0?JourneyAction::approach_node:JourneyAction::approach_object));
+        CHECK(!decoded[1].spline.empty() && decoded[1].plan.room==1);
+    }
     Collider partition{};
     partition.minimum={-.1,0.,-2.}; partition.maximum={.1,3.,2.};
     crossing.solids.push_back(partition);
@@ -221,7 +234,7 @@ int main(int argc,char** argv) {
     for(int i=0;i<1000&&!corrected_search.step(clinical_loaded,4096);++i){}
     const auto corrected_path=clinical_routes.complete_actor_journey(corrected_plan,corrected_search,0);
     CHECK(!old_path.empty()&&!corrected_path.empty());
-    const auto follow=[&](const JourneyHeader& plan,const std::vector<Vec>& waypoints) {
+    const auto follow=[&](const JourneyHeader& plan,const std::vector<Vec>& waypoints,bool smooth=false) {
         WalkWorld world;world.minimum={16.86,0,-3.7};world.maximum={32.67,3,4.48};world.move_speed=2.;world.sensitivity=.0025;
         world.poses.resize(20,identity);
         for(const auto& room:clinical_loaded.rooms)world.surfaces.insert(world.surfaces.end(),room.floor.begin(),room.floor.end());
@@ -233,7 +246,7 @@ int main(int argc,char** argv) {
         for(auto name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"})
             world.physics_in[name]=world.inputs.size(),world.inputs.push_back(0.);
         WalkActor actor;actor.position={resident_departure.x,resident_departure.y,resident_departure.z};
-        JourneyFollower follower;follower.start(plan,waypoints);
+        JourneyFollower follower;follower.start(plan,waypoints,smooth);
         std::optional<JourneyResult> result;
         for(int tick=0;tick<4000&&!result;++tick){result=follower.tick(world,actor,.02);world.move_doors(.02);}
         return result;
@@ -246,6 +259,13 @@ int main(int argc,char** argv) {
         if(reached_cellar)std::cerr<<"Cellar stop "<<reached_cellar->eye[0]<<','<<reached_cellar->eye[1]<<','<<reached_cellar->eye[2]<<'\n';
     }
     CHECK(reached_cellar&&reached_cellar->status&&reached_cellar->arrival_room==2&&reached_cellar->eye[0]>25.77);
+    FpsPather cellar_fps(clinical_routes,{96,2,-1},resident_departure,{1.,0.},{});
+    std::optional<std::vector<FpsRouteLeg>> cellar_route;
+    for (int tick=0;tick<100 && !cellar_route;++tick) cellar_route=cellar_fps.step(clinical_routes);
+    CHECK(cellar_route && cellar_route->size()==2);
+    const auto& door_leg=cellar_route->front();
+    const auto fps_crossing=follow(door_leg.plan,door_leg.spline,true);
+    CHECK(fps_crossing && fps_crossing->status && fps_crossing->arrival_room==2);
     // The lower room extends beneath a stair flight. An ordinary route
     // across that floor must avoid the treads; a descending stair decision
     // must finish beyond the bottom landing, away from the flight.

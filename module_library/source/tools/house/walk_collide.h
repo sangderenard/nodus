@@ -11,6 +11,7 @@
 #include "pather_signals.h"
 #include "freight_lift.h"
 #include "journey_follow.h"
+#include "fps_route.h"
 #include "walk_signals.h"
 #include "machine_signals.h"
 #include "house_map.h"
@@ -264,11 +265,15 @@ public:
     int32_t actor_live_use_pin() const {return actor_observation_pin()+int32_t(settings_.actors.size());}
     int32_t resident_navigation_pin() const {return actor_live_use_pin()+1;}
     static int32_t configured_port_count(const WalkCollideSettings& settings) {
-        return first_drive+18+2*int32_t(settings.driven.size())+(settings.separate_bake?4:0)+
+        return first_drive+21+2*int32_t(settings.driven.size())+(settings.separate_bake?4:0)+
             3*int32_t(settings.actors.size())+(!settings.actors.empty()||settings.keyed_live_actors);
     }
-    int32_t row_port_count() const override { return resident_navigation_pin()+2; }
+    int32_t fps_pin() const {return resident_navigation_pin()+2;}
+    int32_t row_port_count() const override { return fps_pin()+3; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(pin==fps_pin())return {ToolPortKind::Return,1.f,.99f,"FPS navigation",sizeof(navigation::Position)};
+        if(pin==fps_pin()+1)return {ToolPortKind::Argument,0.f,.99f,"FPS route",sizeof(std::uint64_t)};
+        if(pin==fps_pin()+2)return {ToolPortKind::Return,1.f,.99f,"FPS result",sizeof(navigation::JourneyResult)};
         if(pin==resident_navigation_pin())return {ToolPortKind::Return,1.f,.99f,"Resident navigation",sizeof(navigation::ResidentNavigationReport)};
         if(pin==resident_navigation_pin()+1)return {ToolPortKind::Argument,0.f,.99f,"Resident journey plan",sizeof(std::uint64_t)};
         if(pin==actor_live_use_pin())return {ToolPortKind::Return,1.f,.99f,"live actor use",sizeof(studio::machines::LiveUseIntent)};
@@ -489,7 +494,10 @@ public:
                 if(int64_t(frame[6])&signals::player_fire)
                     fire_looks.push_back({control[2],control[3],control[4],control[5]});
             }
-            if (control[7]!=0. && !frozen_ && !local_admission_blocked_ && (settings_.separate_bake || (!journey_.active() && !journey_result_)) &&
+            const bool manual=control[0]!=0. || control[1]!=0. || (std::int64_t(control[6])&signals::player_jump);
+            if (first_pass) service_fps_route(*world,*ports,manual,context.dt);
+            if (control[7]!=0. && fps_route_.empty() && !frozen_ && !local_admission_blocked_ &&
+                (settings_.separate_bake || (!journey_.active() && !journey_result_)) &&
                 !world->vertical_pending()) {
                 const double dt=resident_stride_.take(context.dt), sensitivity=world->sensitivity>0.?world->sensitivity:1.;
                 double applied_x{},applied_y{};
@@ -640,11 +648,13 @@ public:
                 }
             }
         }
-        if (const auto* p=context.row_ports; final && p && p->can_publish(p->host,pickup_pin()+2,1)) {
+        if (const auto* p=context.row_ports; final && p) {
             const navigation::Position at{world->position[0],world->position[1],world->position[2],world->height(),
                 car_.height,car_.direction,has_key_,lift.enabled() && lift.aboard(*world,car_),
                 car_.bottom,car_.top,car_.gate>=1.,lift_live_};
-            p->publish(p->host,pickup_pin()+2,&at,sizeof(at));
+            if (p->can_publish(p->host,pickup_pin()+2,1)) p->publish(p->host,pickup_pin()+2,&at,sizeof(at));
+            if (!frozen_ && !swapped_ && !local_admission_blocked_ && p->can_publish(p->host,fps_pin(),1))
+                p->publish(p->host,fps_pin(),&at,sizeof(at));
         }
         if (const auto* p=context.row_ports; final && p && settings_.separate_bake &&
             p->can_publish(p->host,bake_pin()+2,1)) {
@@ -765,6 +775,47 @@ private:
         if(!valid)return {};
         return std::pair{header,std::move(points)};
     }
+    void service_fps_route(WalkWorld& world,const ToolRowPortAccess& ports,bool manual,double dt) {
+        using namespace navigation;
+        if (fps_result_ && ports.can_publish(ports.host,fps_pin()+2,1) &&
+            ports.publish(ports.host,fps_pin()+2,&*fps_result_,sizeof(*fps_result_))) fps_result_.reset();
+        const bool allowed=!frozen_ && !swapped_ && !local_admission_blocked_ &&
+                           (settings_.separate_bake || !journey_.active());
+        if (fps_route_.empty() && !fps_result_) {
+            std::uint64_t handle{};
+            std::size_t bytes{};
+            if (ports.consume(ports.host,fps_pin()+1,&handle,sizeof(handle),&bytes)) {
+                fps_route_=take_fps_route(handle,bytes);
+                fps_leg_=0;
+            }
+        }
+        if (fps_route_.empty()) return;
+        auto& leg=fps_route_[fps_leg_];
+        const auto ticket=leg.plan.ticket;
+        if (manual || !allowed) {
+            if (fps_follower_.active()) fps_result_=fps_follower_.cancel(world,ticket);
+            else fps_result_=JourneyResult{ticket,leg.plan.room,leg.plan.portal,0,JourneyAction::cancelled,world.eye()};
+            fps_route_.clear();
+            return;
+        }
+        if (!fps_follower_.active()) {
+            const auto offset=world.position-leg.plan.departure_eye;
+            if (leg.plan.action==JourneyAction::blocked || leg.spline.empty() ||
+                (fps_leg_==0 && dot(offset,offset)>WalkState::radius*WalkState::radius)) {
+                fps_result_=JourneyResult{ticket,leg.plan.room,leg.plan.portal,0,JourneyAction::blocked,world.eye()};
+                fps_route_.clear();
+                return;
+            }
+            fps_follower_.start(leg.plan,std::move(leg.spline),true);
+        }
+        if (auto result=fps_follower_.tick(world,dt)) {
+            if (!result->status || ++fps_leg_==fps_route_.size()) {
+                fps_result_=*result;
+                fps_route_.clear();
+            }
+        }
+    }
+
     void service_resident_journey(WalkWorld& world,const ToolRowPortAccess& ports,double dt) {
         using namespace studio::machines;
         const auto authorized=resident_place_.present && !(int64_t(resident_place_.flags)&(map_console::frozen|map_console::banned|map_console::unconscious));
@@ -1192,6 +1243,7 @@ private:
         lift_live_=has_key_=riding_=false;
         station_order_=0; station_dirty_=true; car_={};
         journey_={}; journey_result_.reset();
+        fps_route_.clear(); fps_follower_={}; fps_result_.reset(); fps_leg_=0;
         resident_journey_={};resident_journey_result_.reset();resident_route_ticket_=0;resident_journey_supply_={};resident_report_.reset();
         if (settings_.lift.enabled()) {
             world_->colliders.resize(world_->colliders.size()+freight::guard_count);
@@ -1477,6 +1529,10 @@ private:
     studio::machines::WalkerPlace place_{std::nan(""),0.,0.,0.};
     std::vector<double> openings_;
     navigation::JourneyFollower journey_;
+    navigation::JourneyFollower fps_follower_;
+    std::vector<navigation::FpsRouteLeg> fps_route_;
+    std::optional<navigation::JourneyResult> fps_result_;
+    std::size_t fps_leg_{};
     std::optional<navigation::JourneyResult> journey_result_;
     navigation::JourneyFollower resident_journey_;
     machines::HalSupply resident_journey_supply_{};

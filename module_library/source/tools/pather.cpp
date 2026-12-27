@@ -2,6 +2,7 @@
 // The pather has no graph or shell references.
 #include "house/walk_world.cpp"
 #include "house/pather.h"
+#include "house/fps_pather.h"
 #include "house/archive_node.h"
 #include "house/house_map.h"
 #include "house/hal_panel.h"
@@ -11,6 +12,9 @@
 namespace studio::navigation {
 class Pather final : public ITool {
     Routes routes_;
+    std::optional<Position> fps_position_;
+    std::optional<FpsPather> fps_route_;
+    std::uint64_t fps_reply_{};
     std::optional<Query> active_;
     std::optional<Answer> reply_;
     std::optional<JourneyHeader> journey_;
@@ -36,6 +40,10 @@ public:
     void shutdown() override {
         if (journey_reply_) nodus_tensor_destroy(journey_reply_);
         journey_reply_=0;
+        if (fps_reply_) nodus_tensor_destroy(fps_reply_);
+        fps_reply_=0;
+        fps_position_.reset();
+        fps_route_.reset();
         journey_.reset();
         last_object_.reset();
         resident_journey_=false;
@@ -80,7 +88,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 20; }
+    int32_t row_port_count() const override { return 23; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -102,7 +110,11 @@ public:
         case 16:return {ToolPortKind::Return,1.f,.99f,"Resident report",sizeof(ResidentNavigationReport)};
         case 17:return {ToolPortKind::Argument,0.f,.99f,"door openings",sizeof(std::uint64_t)};
         case 18:return {ToolPortKind::Return,1.f,.99f,"pond door openings",sizeof(std::uint64_t)};
-        default:return {ToolPortKind::Argument,0.f,.99f,"geometry backup",sizeof(std::uint64_t)};
+        case 19:return {ToolPortKind::Argument,0.f,.99f,"geometry backup",sizeof(std::uint64_t)};
+        case 20:return {ToolPortKind::Argument,0.f,.99f,"FPS navigation",sizeof(Position)};
+        case 21:return {ToolPortKind::Argument,0.f,.99f,"FPS destination",sizeof(FpsDestination)};
+        case 22:return {ToolPortKind::Return,1.f,.99f,"FPS route",sizeof(std::uint64_t)};
+        default:return {};
         }
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -198,6 +210,22 @@ public:
             std::fprintf(stderr,"[pather] no journey can start: %zu of %zu poses have come (first without one: %d), %zu of %u doors\n",
                 live_poses_.size(),required_poses_.size(),missing==required_poses_.end()?0:*missing,door_openings_.size(),routes_.card.door_opening_count);
         }
+        for (Position at{};p.consume(p.host,20,&at,sizeof(at),&bytes);)
+            if (bytes==sizeof(at)) fps_position_=at;
+        if (!fps_route_ && !fps_reply_ && ready && fps_position_) {
+            FpsDestination request{};
+            if (p.consume(p.host,21,&request,sizeof(request),&bytes) && bytes==sizeof(request))
+                fps_route_.emplace(routes_,request,*fps_position_,door_openings_,live_poses_);
+        }
+        const bool fps_planning=fps_route_.has_value();
+        if (fps_route_) {
+            if (auto plan=fps_route_->step(routes_)) {
+                fps_reply_=pack_fps_route(*plan);
+                fps_route_.reset();
+                if (!fps_reply_) throw std::runtime_error("Cannot allocate FPS route");
+            }
+        }
+        if (fps_reply_ && p.can_publish(p.host,22,1) && p.publish(p.host,22,&fps_reply_,sizeof(fps_reply_))) fps_reply_=0;
         if (!journey_ && !journey_reply_ && ready) {
             JourneyRequest request{};
             if(p.consume(p.host,12,&request,sizeof(request),&bytes) && bytes==sizeof(request)) {
@@ -278,7 +306,7 @@ public:
         } else if (active_) {
             Answer a{};
             if (routes_.service(*active_,a)) { reply_=a; active_.reset(); }
-        } else if (!reply_) routes_.idle();
+        } else if (!reply_ && !fps_planning) routes_.idle();
         if (reply_ && p.can_publish(p.host,3,1) && p.publish(p.host,3,&*reply_,sizeof(Answer))) reply_.reset();
         const int plan_pin=resident_journey_?13:6;
         if (journey_reply_ && (!resident_journey_||(!resident_supply_&&!sent_supply)) && p.can_publish(p.host,plan_pin,1) &&

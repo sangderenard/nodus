@@ -682,6 +682,34 @@ public:
         current_=next; ++visits_[next];
         return true;
     }
+    // Use the existing room/portal graph. Each leg is checked separately
+    // against the same live snapshot, with failed exits excluded on retry.
+    std::vector<int> route_to(int room,int goal,const Position& actor,const std::set<std::pair<int,int>>& blocked) const {
+        if (room<0 || room>=int(portals_.size()) || goal<0 || goal>=int(portals_.size()) || room==goal) return {};
+        std::vector<int> incoming(portals_.size(),-1);
+        std::queue<int> next;
+        next.push(room);
+        incoming[room]=-2;
+        while (!next.empty() && incoming[goal]==-1) {
+            const auto at=next.front();
+            next.pop();
+            for (const int exit:portals_[at]) {
+                const auto to=card.doors[exit].other(at);
+                if (incoming[to]!=-1 || blocked.contains({at,exit}) || waypoint(at,exit,actor)!=exit) continue;
+                incoming[to]=exit;
+                next.push(to);
+            }
+        }
+        if (incoming[goal]==-1) return {};
+        std::vector<int> path;
+        for (int at=goal;at!=room;) {
+            const auto exit=incoming[at];
+            path.push_back(exit);
+            at=card.doors[exit].other(at);
+        }
+        std::ranges::reverse(path);
+        return path;
+    }
     JourneyHeader begin_journey(JourneyRequest q, RoomSearch& search,std::vector<Collider> dynamic={},std::set<int> replaced={}) const {
         if(!player_seen_)return JourneyHeader{q.ticket,q.room,q.portal};
         return begin_actor_journey(q,search,player_,current_,std::move(dynamic),std::move(replaced));
@@ -864,13 +892,19 @@ public:
             }
             return false;
         };
-        return approach_face(result,*selected,departure,search,live_obstruction,std::move(dynamic),std::move(replaced_poses));
+        return approach_face(result,*selected,departure,search,live_obstruction,std::move(dynamic),std::move(replaced_poses),player_.height);
     }
     // To a machine of the object list, in the room the player is in, where things stand now.
     JourneyHeader begin_named_journey(const ObjectJourneyRequest& q,RoomSearch& search,const PoseLookup& pose_at,
                                       std::vector<Collider> dynamic={},std::set<int> replaced_poses={}) const {
         JourneyHeader result{q.ticket,q.room,-1};
-        if(!player_seen_ || q.room!=current_ || q.object<0 || std::size_t(q.object)>=card.named_objects.size())return result;
+        if(!player_seen_ || q.room!=current_)return result;
+        return begin_named_actor_journey(q,search,player_,pose_at,std::move(dynamic),std::move(replaced_poses));
+    }
+    JourneyHeader begin_named_actor_journey(const ObjectJourneyRequest& q,RoomSearch& search,const Position& actor,
+                                            const PoseLookup& pose_at,std::vector<Collider> dynamic={},std::set<int> replaced_poses={}) const {
+        JourneyHeader result{q.ticket,q.room,-1};
+        if (q.object<0 || std::size_t(q.object)>=card.named_objects.size() || room_at(actor,q.room)!=q.room) return result;
         const auto& face=card.named_objects[std::size_t(q.object)];
         if(face.room!=q.room)return result;
         const auto obstruction=[&](const Vec& from,const Vec& ray,double reach,int) {
@@ -884,21 +918,22 @@ public:
             }
             return false;
         };
-        return approach_face(result,face,{player_.x,player_.y,player_.z},search,obstruction,std::move(dynamic),std::move(replaced_poses));
+        return approach_face(result,face,{actor.x,actor.y,actor.z},search,obstruction,std::move(dynamic),std::move(replaced_poses),actor.height);
     }
     // Where to stand to face it: before it, on this room's floor, with nothing in the way of standing or of seeing it.
     template<class Obstruction>
     JourneyHeader approach_face(JourneyHeader result,const ObjectFace& face,const Vec& departure,RoomSearch& search,
-                                const Obstruction& live_obstruction,std::vector<Collider> dynamic,std::set<int> replaced_poses) const {
+                                const Obstruction& live_obstruction,std::vector<Collider> dynamic,std::set<int> replaced_poses,
+                                double height) const {
         const auto* selected=&face;
-        auto targets=card.standing_places(result.room,face,player_.height,live_obstruction,dynamic,replaced_poses);
+        auto targets=card.standing_places(result.room,face,height,live_obstruction,dynamic,replaced_poses);
         if(targets.empty())return result;
         result.action=JourneyAction::approach_object;
         result.destination_room=result.room;
         result.threshold=selected->center;
         result.departure_eye=departure;
         std::snprintf(result.object,sizeof(result.object),"%s",selected->identity.c_str());
-        search.begin_to(card,result.room,{player_.x,player_.y-player_.height,player_.z},std::move(targets),std::move(dynamic),std::move(replaced_poses));
+        search.begin_to(card,result.room,{departure[0],departure[1]-height,departure[2]},std::move(targets),std::move(dynamic),std::move(replaced_poses));
         return result;
     }
     std::vector<Vec> complete_journey(const JourneyHeader& plan,const RoomSearch& search) const {
@@ -906,8 +941,9 @@ public:
     }
     std::vector<Vec> complete_actor_journey(const JourneyHeader& plan,const RoomSearch& search,int room) const {
         if (plan.action==JourneyAction::blocked || room!=plan.room) return {};
-        auto points=search.path(plan.action==JourneyAction::approach_object?search.first_destination():1);
-        if (points.empty() || plan.action==JourneyAction::approach_button || plan.action==JourneyAction::approach_object) return points;
+        const bool requested_place=plan.action==JourneyAction::approach_object || plan.action==JourneyAction::approach_node;
+        auto points=search.path(requested_place?search.first_destination():1);
+        if (points.empty() || plan.action==JourneyAction::approach_button || requested_place) return points;
         const auto& portal=card.doors[plan.portal];
         const auto exit=portal.at(plan.destination_room);
         const auto dynamic=search.dynamic_obstacles();

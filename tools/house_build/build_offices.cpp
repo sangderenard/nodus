@@ -39,6 +39,7 @@
 #include "python_row_workflow.h"
 #include "house/freight_lift.h"
 #include "house/work_view.h"
+#include "house/go_to_view.h"
 #include "item_pictures.h"
 #include "stack_fan_settings.h"
 #include "tcp_byte_stream_tool.h"
@@ -1235,8 +1236,8 @@ static_assert(distinct_ports({head_input_port,head_display_info_port,head_displa
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
               "two of the head's streams share a port");
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
-constexpr std::uint16_t head_carried_port=18819;
-static_assert(distinct_ports({head_carried_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
+constexpr std::uint16_t head_carried_port=18819,head_go_to_port=18820;
+static_assert(distinct_ports({head_go_to_port,head_carried_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
               "the carried page's stream has another's port");
 
@@ -1244,7 +1245,7 @@ std::uint16_t device_port(HouseBuild& h, std::uint16_t port) {
     auto lines = h.lines_of("map_native_head_peer");
     if (lines.empty() || !more(lines.front())) return port;
     const int first = number<int>(lines.front(), "native device base port");
-    if (first < 1024 || first > 65535 - (head_carried_port - head_input_port) || more(lines.front()))
+    if (first < 1024 || first > 65535 - (head_go_to_port - head_input_port) || more(lines.front()))
         throw std::runtime_error("Invalid native device base port");
     return static_cast<std::uint16_t>(first + (port - head_input_port));
 }
@@ -1277,7 +1278,59 @@ HeadRow head_codec(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& n
     return {table,row};
 }
 
+std::string go_to_board(HouseBuild& h) {
+    auto boards=h.lines_of("map_go_to");
+    if (boards.empty()) return {};
+    if (boards.size()!=1 || !h.pather_installed() || !h.has("map_native_head_peer"))
+        throw std::runtime_error("Go To requires one fitted board with a PATHER and a native head");
+    const auto board=word(boards.front(),"Go To board");
+    const auto revision=word(boards.front(),"Go To fabrication revision");
+    if (revision.size()!=64 || revision.find_first_not_of("0123456789abcdef")!=std::string::npos)
+        throw std::runtime_error("Go To board needs its Fabricator revision");
+    return board;
+}
+
+void lay_go_to(HouseBuild& h,NodusHeadlessGraph* head,const std::string& board) {
+    using namespace studio::navigation;
+    const auto owner=owner_of(board);
+    if (!rear_rocker(h,owner)) throw std::runtime_error("Go To needs its fitted mains rocker");
+    const auto machine=machine_of(h,h.house,owner);
+    const int table=h.table(machine.canvas,board);
+    h.table_class(machine.canvas,table,classed("GoTo"));
+    h.machine_power_board(machine.canvas,table,board,on_mains(),{});
+    const int firmware=h.row(machine.canvas,table,"go_to");
+    for (const int pin:{0,2,4,6})
+        if (!nodus_headless_set_port_empty(machine.canvas,table,contact(firmware,pin),nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot clock the fitted Go To board");
+    if (!nodus_headless_set_module_empty_input(machine.canvas,table,1))
+        throw std::runtime_error("Cannot clock the fitted Go To board");
+    refresh(machine);
+
+    auto walkers=h.lines_of("map_walk_board");
+    if (walkers.size()!=1) throw std::runtime_error("Go To needs one Walk / Collide board");
+    const auto walk=word(walkers.front(),"Walk / Collide board");
+    const auto pather="@"+walk.substr(0,walk.rfind('.'))+".pather.pather:";
+    const auto walker="@"+walk+".walk_collide:";
+    const auto go="@"+board+".go_to:";
+    constexpr auto tensor="bytes 8 slots 1 type abstract-tensor empty skip";
+    const auto position=cable_text(sizeof(Position),1)+" keep 1 empty skip medium fiber";
+    const auto order=cable_text(sizeof(FpsDestination),1)+" empty skip medium fiber";
+    const auto receipt=cable_text(sizeof(JourneyResult),1)+" empty skip medium fiber";
+    head_stream(h,head,"Native head Go To",device_port(h,head_go_to_port),sizeof(JourneyResult),true,false,
+                false,false,sizeof(FpsDestination));
+    const std::string link="@Native head Go To.tcp_byte_stream:";
+    h.cable(link+"receive > "+go+"select",order);
+    h.cable(go+"order > "+pather+"FPS destination",order);
+    h.cable(walker+"FPS navigation > "+go+"position",position);
+    h.cable(go+"observation > "+pather+"FPS navigation",position);
+    h.cable(pather+"FPS route > "+go+"plan",std::string(tensor)+" medium fiber");
+    h.cable(go+"route > "+walker+"FPS route",std::string(tensor)+" medium fiber");
+    h.cable(walker+"FPS result > "+go+"arrival",receipt);
+    h.cable(go+"status > "+link+"send",receipt);
+}
+
 void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
+    if (const auto board=go_to_board(h); !board.empty()) lay_go_to(h,canvas,board);
     auto dishes=h.lines_of("map_av_dish");
     auto masts=h.lines_of("map_antenna_driver");
     if(dishes.empty() && masts.empty())throw std::runtime_error("Native device peer needs an A/V antenna");
@@ -1583,6 +1636,52 @@ void lay_carried_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* can
         throw std::runtime_error("Cannot clock the carried page");
 }
 
+void lay_go_to_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
+    using namespace studio::machines;
+    using namespace studio::navigation;
+    if (go_to_board(house).empty()) return;
+    const auto tool=peer.tool_id("go_to_view");
+    if (tool.empty()) throw std::runtime_error("Go To needs its native FPS view");
+    GoToViewSettings menu;
+    std::map<std::string,int> rooms;
+    for (auto& line:house.lines_of("map_place")) {
+        auto name=word(line,"Go To map node");
+        const auto number=int(rooms.size());
+        if (!rooms.emplace(name,number).second) throw std::runtime_error("Duplicate Go To map node");
+        std::replace(name.begin(),name.end(),'_',' ');
+        menu.names.push_back(std::move(name));
+        menu.addresses.push_back({number,-1});
+    }
+    int object=0;
+    for (auto& line:house.lines_of("photo_subject")) {
+        const int number=object++;
+        const auto name=word(line,"Go To object");
+        const auto title=word(line,"Go To object title");
+        const auto side=word(line,"Go To object side");
+        double skipped{};
+        for (int i=0;i<12;++i) line>>skipped;
+        std::size_t runs{};
+        if (!(line>>runs)) throw std::runtime_error("Invalid Go To object "+name);
+        for (std::size_t i=0; i<2*runs && line; ++i) line>>skipped;
+        std::string room;
+        if (!(line>>std::quoted(room)) || !rooms.contains(room)) continue;
+        const int place=rooms.at(room);
+        const auto label=title+" / "+side+" / "+menu.names[place];
+        menu.names.push_back(label);
+        menu.addresses.push_back({place,number});
+    }
+    const auto stream=head_stream(peer,canvas,"Device Go To",device_port(house,head_go_to_port),sizeof(JourneyResult),
+                                  false,true,false,false,sizeof(FpsDestination));
+    const auto [view,row]=lay_row(canvas,"Go To controls",tool.c_str(),saved(menu));
+    lay_view_between(canvas,view,row);
+    lay_cable(canvas,{stream.table,contact(stream.row,1),view,row_contact(row,5)},fifo(sizeof(JourneyResult),2));
+    lay_cable(canvas,{view,row_contact(row,11),stream.table,contact(stream.row,0)},fifo(sizeof(FpsDestination),1));
+    lay_cable(canvas,{stream.table,contact(stream.row,2),view,row_contact(row,12)},fifo(sizeof(std::int32_t),4));
+    if (!nodus_headless_set_port_empty(canvas,view,row_contact(row,12),nodus::kPortEmptySkip) ||
+        !nodus_headless_set_port_empty(canvas,stream.table,contact(stream.row,0),nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the Go To controls");
+}
+
 // The head's work view, its shelf of photographs, and the stream that says where the player stands (house/work_view.h).
 void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
     using namespace studio::machines;
@@ -1658,6 +1757,7 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
         lay_hotbar(house,peer,canvas);
         lay_work_view(house,peer,canvas);
         lay_carried_view(house,peer,canvas);
+        lay_go_to_view(house,peer,canvas);
         if(house.has("map_data_dish"))
             if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");

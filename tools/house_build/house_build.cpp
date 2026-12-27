@@ -401,6 +401,7 @@ std::vector<RockerCircuit> rocker_circuits(const HouseBuild& h) {
     // The Room edit card's own table runs only when it is asked something, so its rocker is on a table beside it.
     boards("map_edit_clearance", [](const auto& b) { return std::vector{b + " mains", b}; });
     boards("map_walk_ai", itself);
+    boards("map_go_to", itself);
     if (h.has("map_av_dish")) boards("map_antenna_driver", itself);   // without a dish the mast is the player's own radio
     boards("map_photo_desk", [](const auto& b) { return std::vector{b, b + " album"}; });
     boards("map_photo_rack", itself);
