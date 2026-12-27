@@ -728,6 +728,45 @@ void mount_saved_objects(house_build::HouseBuild& build) {
     }
 }
 
+void mount_in_saved_map(const char* map, const char* declaration, const char* destination) {
+    namespace fs = std::filesystem;
+    if (fs::exists(destination) || fs::exists(std::string(destination) + ".modules"))
+        throw std::runtime_error("Mounting an object requires a new output canvas");
+    const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)>
+        root(nodus_headless_create(), nodus_headless_destroy);
+    if (!root || !nodus_headless_load_file(root.get(), map))
+        throw std::runtime_error(std::string("Cannot load map ") + map);
+    house_build::HouseBuild build;
+    build.top = build.house = root.get();
+    build.package = fs::absolute(declaration).parent_path();
+    build.library = fs::path(NODUS_REPO_ROOT) / "module_library";
+    build.home = fs::absolute(destination).parent_path();
+    if (nodus_headless_find_place(root.get(), "@House", nullptr) >= 0)
+        build.house = build.machine(root.get(), "House");
+    std::ifstream input(declaration);
+    if (!input) throw std::runtime_error(std::string("Cannot read ") + declaration);
+    for (std::string line; std::getline(input, line);) {
+        std::istringstream record(line);
+        std::string key, value;
+        if (!(record >> key)) continue;
+        if (key != "map_mount_canvas" && key != "map_cable")
+            throw std::runtime_error("Unexpected object mount declaration " + key);
+        std::getline(record >> std::ws, value);
+        build.lines.emplace(key, value);
+        build.ordered.emplace_back(key, value);
+    }
+    if (!build.has("map_mount_canvas")) throw std::runtime_error("No object to mount");
+    mount_saved_objects(build);
+    for (auto& record : build.lines_of("map_cable")) {
+        std::string pair, contract;
+        if (!(record >> std::quoted(pair) >> std::quoted(contract)))
+            throw std::runtime_error("Invalid object mount cable");
+        build.cable(pair, contract);
+    }
+    if (!nodus_headless_save_file(root.get(), destination))
+        throw std::runtime_error(std::string("Cannot save map ") + destination);
+}
+
 void save_blank_map(house_build::HouseBuild& build, const char* destination, const char* map_builder) {
     // A map starts from the existing walker, with just the declarations this mode uses.
     static const std::set<std::string> keys{
@@ -770,9 +809,19 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
 
 int main(int argc, char** argv) {
     using namespace house_build;
+    if (argc == 5 && std::string_view(argv[1]) == "--mount-object") {
+        try {
+            mount_in_saved_map(argv[2], argv[3], argv[4]);
+            return 0;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "object mount refused: %s\n", error.what());
+            return 1;
+        }
+    }
     const std::string_view mode = argc == 6 ? argv[5] : "";
     if (argc != 5 && !(argc == 6 && (mode == "--network-head" || mode == "--blank-map" || mode == "--bench"))) {
         std::fprintf(stderr, "usage: nodus_house_build <scene file> <package folder> <module library root> <out canvas> [--network-head | --blank-map | --bench]\n");
+        std::fprintf(stderr, "       nodus_house_build --mount-object <saved map> <mount declarations> <new canvas>\n");
         return 2;
     }
     try {
