@@ -13,17 +13,17 @@ value that goes from one to another. There is no compile. The rows are Nodus's o
     table <name> <postfix>       #constant, another table's name, hold!, + - * / @ and sqrt exp log sin cos tanh
     output <name>
 
-`turing/src/compiler/nodus_row_program.py` writes such a program from any run of AbstractTensor code: it records the run as Turing's
-dual IR, folds what does not depend on a feed into constants, and makes tables of the rest. It refuses by name what it cannot say.
+`turing/src/compiler/nodus_row_program.py` can write these tables from a supplied `FusedProgram`. The old forward
+recorder is retained as comments.
 
 ## The signal graph
 
-`run-signal-graph.ps1` (`-Lay` to write it again, `-Stop`). `turing/tools/signal_graph_to_nodus.py` runs Spectral's own `GraphSolver`
-once on a small receiver: a radio carrier and a voice into an antenna, two echoes, a room, shelf and wall that feed each other, an
-oscillator, mixer, detector and limiter (both non-linear), a loudspeaker and a spectrum. A complex signal of n samples is one tensor of
-2 x n, in phase over quadrature; a complex weight is a 2 x 2 matrix in front of it and a delay a matrix behind it.
+`turing/tools/signal_graph_to_nodus.py` retains the Spectral Analyzer demo topology: three sources, two delayed echoes,
+a feedback ring, a mixer, nonlinear detector and limiter, a loudspeaker and a spectrum. The old forward-capture builder
+is commented out. A saved canvas made by that builder is part of the historical experiment. The launcher retains
+`-Stop` for an old instance. Restarting the demo requires a native row for the solved signal program.
 
-2026-12-25, 512 samples a tick: 1,099 recorded steps, of them 242 on signals, become 20 tables (35 with the three sources, their states and the ends). Laid as
+Historical run on 2026-12-25, 512 samples a tick: 1,099 recorded steps, of them 242 on signals, became 20 tables (35 with the three sources, their states and the ends). Laid as
 rows they stay within 2.4e-07 of the solver. About 0.86 ms a tick: twelve times faster than the signal at 48 kHz.
 
 ## What the cables carry
