@@ -1,4 +1,5 @@
 #pragma once
+#include "nodus_graph_geometry.h"
 // What the head's graph view (graph_view.cpp) draws: two samples of the running graph's own snapshot made into rates, and
 // the binary tree of canvases and tables on a band around a sphere with every path's curve along its branches. The page
 // (include/nodus_graph_edges_page.h) places the same graph by the same rules, so both show one shape.
@@ -370,7 +371,7 @@ inline Reading between(const Reading& a, Reading b) {
 
 struct Ball { V c{}; float r{1}; V to{}; bool worker{}; };   // the sphere an instance sits on; the table there that runs rows sent to it
 // A node of the tree: one table, or a branch of one or two.
-struct Node { int table{-1}, kids[2]{-1, -1}, holder{-1}, up{-1}, depth{}, size{1}; bool canvas{}; V p{}; int instance{-1}; bool apart{}; std::array<float, 4> box{}; int on{}; };   // box: a leaf's patch of the band; on: its sphere
+struct Node { int table{-1}, kids[2]{-1, -1}, holder{-1}, up{-1}, depth{}, size{1}; bool canvas{}; V p{}; int instance{-1}; bool apart{}; std::array<float, 4> box{}; int on{}; float core{}; bool through{}; };   // box: a leaf's patch of the band; on: its sphere
 inline constexpr float band = .6f;
 inline constexpr int steps = 40;
 inline constexpr float sleep_in = .26f, shell_out = .1f;   // how far a sleeping table is drawn in, how far its shell stands off
@@ -412,6 +413,7 @@ struct Shape {
         walk(root, 0, -1, deep);
         if (own.size() > 1) spread(own, deep);
         else put(root, deep, -1.5707963f, 4.7123890f, -band, band);
+        place_nuclei();
         // A unit's cable runs from the opening in its shell; one from a sleeping table elsewhere from where that is drawn.
         const auto asleep = g.asleep();
         std::map<std::pair<int, int>, int> open;
@@ -435,6 +437,35 @@ struct Shape {
         nodes.resize(real);
     }
 private:
+    void place_nuclei() {
+        std::vector<std::vector<int>> roots(balls.size());
+        for (std::size_t i = 0; i < graph.tables.size(); ++i) {
+            const auto& table = graph.tables[i];
+            if (leaf[i] < 0 || (table.name != "ROOT" && !table.name.ends_with("/ROOT"))) continue;
+            auto& node = nodes[std::size_t(leaf[i])];
+            roots[std::size_t(node.on)].push_back(leaf[i]);
+            bool loop = false, runs_inside = false;
+            for (const auto& path : graph.paths) {
+                if (path.canvas != table.canvas) continue;
+                const bool from = path.a == int(i), to = path.b == int(i);
+                loop |= from && to;
+                runs_inside |= from != to;
+            }
+            node.through = loop && !runs_inside;
+        }
+        for (std::size_t i = 0; i < roots.size(); ++i) {
+            const int count = std::min(int(roots[i].size()), nodus_graph_nucleus_count());
+            const auto& ball = balls[i];
+            const float size = nodus_graph_nucleus_radius(count, ball.r);
+            for (int j = 0; j < count; ++j) {
+                auto& node = nodes[std::size_t(roots[i][std::size_t(j)])];
+                const V cell{nodus_graph_nucleus_point(j, 0), nodus_graph_nucleus_point(j, 1),
+                             nodus_graph_nucleus_point(j, 2)};
+                node.core = size;
+                node.p = ball.c + cell * (size * .96f);
+            }
+        }
+    }
     struct Part { int node; std::vector<int> set; };
     const Reading& graph;
     std::vector<std::map<int, int>> links;
