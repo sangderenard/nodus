@@ -306,6 +306,13 @@ struct NodusHeadlessGraph {
     std::vector<LookWaiting> looks_waiting;
     uint64_t report_asked_ns = 0;    // the same for the graph report's reading, 0: none is waiting
     int32_t report_tries = 0;
+    struct HookPatch {
+        NodusHeadlessGraph* canvas;
+        std::string port;
+        std::vector<uint8_t> bytes;
+    };
+    std::mutex hook_patch_mutex;
+    std::vector<HookPatch> hook_patches;
 };
 
 namespace {
@@ -5919,6 +5926,69 @@ extern "C" int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g, int32_t
 #include "nodus_headless_tuning.inl"
 namespace {
 
+int32_t patch_input(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h,
+                    const nodus::canvas_hook::PatchNormal& normal, const std::string& medium) {
+    const auto fail = [&h](const char* why) {
+        std::fprintf(stderr, "[canvas patch] %d.%d to %d.%d: %s\n", h.module, h.row, h.a, h.b, why);
+        return -1;
+    };
+    NodusCableContract contract{};
+    if (medium.empty() || medium.size() >= sizeof(contract.medium) || medium.find('\0') != std::string::npos ||
+        h.row < 0 || h.b < 0 || (h.a == h.module && h.row == h.b)) return fail("invalid cable endpoints or medium");
+    const GP_CanvasEdgeDesc cable{h.module, h.row, h.a, h.b};
+    int32_t old = -1, idle = -1, type = 0, idle_type = 0;
+    const GP_CanvasEdgeDesc termination{h.module, h.row, normal.terminator, normal.terminator_contact};
+    NodusCableContract idle_contract{};
+    for (int32_t i = 0, n = nodus_headless_get_edge_count(g); i < n; ++i) {
+        GP_CanvasEdgeDesc edge{};
+        int32_t candidate_type = 0;
+        if (!nodus_headless_get_edge(g, i, &edge, &candidate_type)) return fail("could not inspect a local edge");
+        if (edge.a_module == h.module && edge.a_contact_idx == h.row) {
+            if (idle >= 0 || edge.b_module != termination.b_module || edge.b_contact_idx != termination.b_contact_idx ||
+                !nodus_headless_get_edge_contract(g, i, &idle_contract)) return fail("the source has an unexpected local connection");
+            idle = i;
+            idle_type = candidate_type;
+        }
+        if (edge.b_module == h.a && edge.b_contact_idx == h.b) {
+            if (old >= 0 || edge.a_module != normal.module || edge.a_contact_idx != normal.contact) return fail("the destination has an unexpected local connection");
+            old = i;
+            type = candidate_type;
+        }
+    }
+    if (old < 0 || (normal.terminator >= 0 && idle < 0) ||
+        !nodus_headless_get_edge_contract(g, old, &contract)) return fail("the expected normal or terminator is missing");
+    for (int32_t i = 0, n = nodus_headless_wire_count(g); i < n; ++i) {
+        NodusHeadlessGraph *from = nullptr, *to = nullptr;
+        int32_t from_table = -1, from_contact = -1, to_table = -1, to_contact = -1;
+        if (nodus_headless_wire_ends(g, i, &from, &from_table, &from_contact, &to, &to_table, &to_contact) &&
+            nodus_headless_wire_plugged(g, i) == 1 &&
+            ((from == g && from_table == h.module && from_contact == h.row) ||
+             (to == g && to_table == h.a && to_contact == h.b))) return fail("a physical wire is already plugged in");
+    }
+    std::memset(contract.medium, 0, sizeof(contract.medium));
+    std::memcpy(contract.medium, medium.data(), medium.size());
+    const auto added = nodus_headless_add_edge(g, &cable, type);
+    if (added < 0) return fail("could not add the patch edge");
+    const GP_CanvasEdgeDesc normal_edge{normal.module, normal.contact, h.a, h.b};
+    // The new cable takes over the input's existing FIFO.
+    if (!nodus_headless_set_edge_contract(g, added, &contract) ||
+        !gp_table_edge_share(g->table, g->edges[size_t(added)].table_edge_idx,
+                             g->table, g->edges[size_t(old)].table_edge_idx) ||
+        (idle >= 0 && !nodus_headless_remove_edge(g, idle)) ||
+        !nodus_headless_remove_edge(g, gp_canvas_find_edge(g->ctx, &normal_edge))) {
+        const auto at = gp_canvas_find_edge(g->ctx, &cable);
+        if (at >= 0) nodus_headless_remove_edge(g, at);
+        if (idle >= 0 && gp_canvas_find_edge(g->ctx, &termination) < 0) {
+            const auto restored = nodus_headless_add_edge(g, &termination, idle_type);
+            if (restored >= 0) nodus_headless_set_edge_contract(g, restored, &idle_contract);
+        }
+        return fail("could not configure the patch or retire its normals");
+    }
+    const auto patched = gp_canvas_find_edge(g->ctx, &cable);
+    if (patched >= 0) gp_table_edge_release_writer(g->table, g->edges[size_t(patched)].table_edge_idx);
+    return patched;
+}
+
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
                          const uint8_t* data) {
     using nodus::canvas_hook::Op;
@@ -5941,6 +6011,31 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         return apply_path_policy(g, policy.data(), static_cast<int32_t>(policy.size()), true) ? 1 : -1;
     }
     const int32_t modules = nodus_headless_get_module_count(g);
+    if (static_cast<Op>(h.op) == Op::PatchInput) {
+        nodus::canvas_hook::PatchNormal normal{};
+        if (h.data_bytes != sizeof(normal) || h.module < 0 || h.module >= modules) {
+            std::fprintf(stderr, "[canvas patch] invalid source table %d of %d or normal size %u\n",
+                         h.module, modules, h.data_bytes);
+            return -1;
+        }
+        std::memcpy(&normal, data, sizeof(normal));
+        if (h.a < 0 || h.a >= modules || normal.module < 0 || normal.module >= modules || normal.contact < 0 ||
+            normal.terminator < -1 || normal.terminator >= modules ||
+            (normal.terminator >= 0 && normal.terminator_contact < 0)) {
+            std::fprintf(stderr, "[canvas patch] destination %d.%d, normal %d.%d, terminator %d.%d in %d tables\n",
+                         h.a, h.b, normal.module, normal.contact, normal.terminator, normal.terminator_contact, modules);
+            return -1;
+        }
+        if (nodus_current_thread_runs_tables()) return -1;
+        auto* top = g;
+        while (top->parent) top = top->parent;
+        std::vector<FusePlace> edited{{g, h.module}, {g, h.a}, {g, normal.module}};
+        if (normal.terminator >= 0) edited.push_back({g, normal.terminator});
+        open_units(top, edited);
+        const auto edge = patch_input(g, h, normal, text);
+        if (edge >= 0) ++top->fuse_epoch;
+        return edge;
+    }
     if (h.module < 0 || h.module >= modules) return -1;
     int32_t mode = -1;
     if (nodus_headless_get_module_exec_mode(g, h.module, &mode) && mode == 3) return -1;   // free-running: parked first
@@ -5982,6 +6077,7 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         }
         return idx;
     }
+    case Op::PatchInput: return -1; // handled above as a three-table edit
     case Op::SetEdgeContract: {
         GP_CanvasEdgeDesc e{};
         int32_t type = 0;
@@ -6287,6 +6383,21 @@ void serve_linked_clocks(NodusHeadlessGraph* top) {
     }
 }
 
+void serve_hook_patches(NodusHeadlessGraph* top) {
+    if (top->parent || nodus_current_thread_runs_tables()) return;
+    std::vector<NodusHeadlessGraph::HookPatch> pending;
+    {
+        std::lock_guard lock(top->hook_patch_mutex);
+        pending.swap(top->hook_patches);
+    }
+    if (pending.empty()) return;
+    std::vector<NodusHeadlessGraph*> canvases;
+    canvases_of(top, canvases);
+    for (const auto& patch : pending)
+        if (std::find(canvases.begin(), canvases.end(), patch.canvas) != canvases.end())
+            answer_hook_request(patch.canvas, patch.port.c_str(), patch.bytes);
+}
+
 void serve_hook_ports(NodusHeadlessGraph* g) {
     if (g->policy_trial) expire_policy_trial(g);
     serve_linked_clocks(g);
@@ -6349,7 +6460,15 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             std::string text;
             const uint8_t* data = nullptr;
             int32_t mode = -1;
-            if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data) &&
+            const bool parsed = nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data);
+            if (parsed && h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::PatchInput)) {
+                // Apply the edge operations at the host boundary, outside the canvas rows.
+                auto* top = tree_top(g);
+                std::lock_guard lock(top->hook_patch_mutex);
+                top->hook_patches.push_back({g, name, std::move(bytes)});
+                continue;
+            }
+            if (parsed &&
                 !nodus::canvas_hook::is_timing_request(h) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetPathPolicy) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy) &&
@@ -6374,6 +6493,7 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             answer_hook_request(g, name, bytes);
         }
     }
+    serve_hook_patches(g);
 }
 } // namespace
 

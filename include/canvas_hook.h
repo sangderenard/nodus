@@ -175,7 +175,13 @@ enum class Op : uint32_t {
     // Root hook. a selects the run-profile operation (graph_policy.h). It uses the same table settings,
     // path settings, topology guard, and trial machinery as SetGraphPolicy.
     RunProfile = 31,
+    // Replace an input's known normal connection with a physical cable.
+    // module and row identify the output contact, a and b the input contact.
+    // data names the socket's normal source and, when present, the outlet's
+    // idle terminator. text is the new cable's medium, value its edge index.
+    PatchInput = 32,
 };
+struct PatchNormal { int32_t module, contact, terminator = -1, terminator_contact = -1; };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.
 
