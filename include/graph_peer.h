@@ -24,6 +24,9 @@ namespace nodus::graph_peer {
 inline constexpr uint32_t kLookMagic = 0x314C474Eu;   // "NGL1"
 inline constexpr uint32_t kVersion = 1;
 inline constexpr uint32_t kMostSeconds = 600;
+// Legacy Look readers echo the tag unchanged. Only a viewer setting this capability receives
+// the optional connection records, which legacy TimingSnapshot readers cannot decode.
+inline constexpr uint64_t kLookLinkTopology = uint64_t{1} << 63;
 
 // This instance's end of the link a peer's graph came over: the root table that sends on it, and the link's counters
 // (control packets, bulk bytes and bulk tensors, each sent then received; then refused control, refused and dropped bulk).

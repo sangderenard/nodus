@@ -4,6 +4,7 @@
 #include "module_library/source/tools/house/pose_change.h"
 #include "module_library/source/tools/house/house_map.h"
 #include "module_library/source/tools/house/projectile_signals.h"
+#include "tools/house_build/player_permissions.h"
 
 #include <algorithm>
 #include <array>
@@ -56,9 +57,191 @@ std::vector<PoseChange> poses(Ports& inventory, Ports& pose_ports, ITool& pose_r
 bool hidden(const std::vector<PoseChange>& changes,std::uint32_t pose) {
     return std::ranges::any_of(changes,[&](const auto& c){return c.pose==pose && c.matrix==pose_hidden();});
 }
+
+void guest_permissions() {
+    std::vector<std::istringstream> roots,permissions;
+    roots.emplace_back("\"Service cabinet/Safe\"");
+    permissions.emplace_back("\"Service cabinet/Safe/button\" \"pickup\" 1");
+    permissions.emplace_back("\"Service cabinet/Safe tool/grip\" \"pickup\" 1");
+    permissions.emplace_back("\"Service cabinet/Safe tool/grip\" \"hold\" 0");
+    const house_build::PlayerPermissions policy(std::move(roots),std::move(permissions));
+    assert(!policy.permits("Service cabinet/Safe/button","pickup"));
+    assert(policy.permits("Service cabinet/Safe tool/grip","pickup"));
+    assert(!policy.permits("Service cabinet/Safe tool/grip","hold"));
+    assert(!policy.permits("Service cabinet/Safe tool/grip","fire"));
+    InventoryConfig c;
+    c.actors=3; c.width=10;
+    c.revisions={"fitted","behind","grip"};
+    c.output_items=c.workpieces=c.fixed_bins={false,false,false};
+    c.portable={true,true,true};
+    c.pickup_targets={{0,{1,{.5,0.,0.},{-1.,0.,0.},.1}},
+                      {1,{2,{1.,0.,0.},{-1.,0.,0.},.1}},
+                      {2,{3,{1.,1.,0.},{-1.,0.,0.},.1}}};
+    c.guest_actions={0,InventoryConfig::pickup,InventoryConfig::pickup|InventoryConfig::hold};
+    MemoryOutputArchive saved;
+    assert(inventory_format::save(c,saved));
+    MemoryInputArchive in(saved.bytes);
+    auto inventory=std::unique_ptr<ITool>(make_inventory());
+    assert(inventory->deserialize(in));
+    Ports p; p.available[1]=p.available[10]=p.available[19]=true;
+    const InventoryPickupRay blocked{{0.,0.,0.},{1.,0.,0.},1.65,-1};
+    const InventoryPickupRay grip{{0.,1.,0.},{1.,0.,0.},1.65,-1};
+    p.send(9,ActorUseRay{blocked,{1,true}});
+    p.send(9,ActorUseRay{grip,{1,true}});
+    p.run(*inventory);
+    auto held=state(p,19);
+    assert(held[2]==1&&held[held.size()-3]==2&&held.back()==3&&p.outputs[10].empty());
+    p.send(0,InventoryOrder{1,{1,true},1,0});
+    p.send(0,InventoryOrder{2,{1,true},inventory_hold,2});
+    p.send(0,InventoryOrder{3,{2,true},inventory_hold,2});
+    p.send(0,InventoryOrder{4,std::uint64_t(ActorAccess{1,true}),inventory_hold,2});
+    p.run(*inventory);
+    assert(p.take<InventoryReceipt>(1).result==0&&p.take<InventoryReceipt>(1).result==1);
+    assert(p.take<InventoryReceipt>(1).result==0&&p.take<InventoryReceipt>(1).result==0);
+    while(!p.outputs[19].empty())state(p,19);
+    p.send(9,ActorUseRay{blocked,2});
+    p.run(*inventory);
+    assert(state(p,19)[2]==2);
+}
+
+void fixed_cabinet_service() {
+    constexpr std::int64_t chassis=0, cover=1, left=2, right=3, driver=4, wrench=5;
+    InventoryConfig config;
+    config.width=10;
+    config.actors=2;
+    config.revisions={"", "", "", "", "driver"};
+    config.output_items=config.workpieces=config.fixed_bins=config.portable=std::vector<bool>(5,false);
+    config.release={{chassis,{}},{cover,{left,right}}};
+    config.covers.emplace(cover,std::nullopt);
+    config.bench_parent={{cover,chassis},{left,chassis},{right,chassis}};
+    config.cover_of_fastener={{left,cover},{right,cover}};
+    config.fixed_service={{cover,"small-spanner-revision"}};
+    for (int item : {cover,left,right})
+        config.pickup_targets.emplace(item,InventoryPickupTarget{10+item,{1.,.25*item,0.},{-1.,0.,0.},.05});
+    config.initial.resize(std::size_t(InventoryField::count));
+    for (std::size_t f=0; f<config.initial.size(); ++f)
+        config.initial[f].resize(f==std::size_t(InventoryField::selected)?2:
+            f==std::size_t(InventoryField::slots)?20:f==std::size_t(InventoryField::workbench)?1:5);
+    config.initial[std::size_t(InventoryField::tool)][driver]=1;
+    config.initial[std::size_t(InventoryField::requires_tool)][left]=1;
+    config.initial[std::size_t(InventoryField::requires_tool)][right]=1;
+    config.initial[std::size_t(InventoryField::installed)][cover]=cover+1;
+    MemoryOutputArchive saved;
+    assert(inventory_format::save(config,saved));
+    MemoryInputArchive start(saved.bytes);
+    auto inventory=std::unique_ptr<ITool>(make_inventory());
+    assert(inventory->deserialize(start));
+    InventoryPosesSettings settings{{{-1,0,0},{11,1,0},{12,0,0},{13,0,0},{-1,0,0}}};
+    MemoryOutputArchive pose_settings;
+    assert(settings.serialize(pose_settings));
+    MemoryInputArchive pose_start(pose_settings.bytes);
+    auto pose_row=std::unique_ptr<ITool>(make_inventory_poses());
+    assert(pose_row->deserialize(pose_start));
+    Ports p, pose_ports;
+    p.available[1]=true;
+    pose_ports.available[1]=true;
+    std::int64_t ticket{};
+    const auto order = [&](std::int64_t action,std::int64_t item) {
+        p.send(0,InventoryOrder{++ticket,0,action,item});
+        p.run(*inventory);
+        const auto reply=p.take<InventoryReceipt>(1);
+        assert(reply.ticket==ticket);
+        return reply.result;
+    };
+    const auto use = [&](std::int64_t item,std::int64_t aim,ActorAccess actor=0,double reach=1.5) {
+        p.send(20,InventoryServiceOrder{{++ticket,actor,inventory_use,item},{{0.,.25*aim,0.},{1.,0.,0.},reach,-1}});
+        p.run(*inventory);
+        const auto reply=p.take<InventoryReceipt>(1);
+        assert(reply.ticket==ticket);
+        return reply.result;
+    };
+    const auto picture = [&] {
+        p.available[5]=true;
+        p.run(*inventory);
+        p.available[5]=false;
+        return poses(p,pose_ports,*pose_row);
+    };
+    assert(use(cover,cover)==-2 && use(left,left)==-1);
+    assert(order(inventory_use,driver)==1 && order(inventory_hold,driver)==1);
+    assert(use(left,left)==-1 && order(inventory_use,chassis)==0);
+    InventoryEdit arrival=release(0,"small-spanner-revision\tunit-spanner");
+    arrival.kind=InventoryEdit::append;
+    p.send(2,arrival);
+    assert(order(4,wrench)==1 && order(inventory_hold,wrench)==1);
+    assert(order(inventory_use,left)==0 && use(left,right)==0 && use(left,left,0,.25)==0);
+    assert(use(left,left,{1,true})==0 && use(left,left,1)==-1);
+    assert(use(left,left)==1 && use(cover,cover)==-2);
+    auto removed=picture();
+    assert(hidden(removed,12) && !hidden(removed,11) && !hidden(removed,13));
+    assert(use(right,right)==1 && use(cover,cover)==1 && use(left,left)==-4);
+    removed=picture();
+    assert(hidden(removed,11) && hidden(removed,12) && hidden(removed,13));
+    assert(use(cover,cover)==-8 && order(inventory_hold,cover)==1 && use(cover,cover)==2);
+    assert(order(inventory_hold,wrench)==1 && use(left,left)==2);
+    MemoryOutputArchive checkpoint;
+    assert(inventory->serialize(checkpoint));
+    MemoryInputArchive restored(checkpoint.bytes);
+    inventory.reset(make_inventory());
+    assert(inventory->deserialize(restored));
+    assert(use(right,right)==2);
+    removed=picture();
+    assert(!hidden(removed,11) && !hidden(removed,12) && !hidden(removed,13));
+}
+
+void actor_custody_survives_reload(bool guest=false) {
+    InventoryConfig config;
+    config.actors = 3; // local control and two admitted remote players
+    config.width = 10;
+    config.revisions = {"first", "second"};
+    config.output_items = config.workpieces = config.fixed_bins = {false, false};
+    config.portable = {true, true};
+    if (guest) config.guest_actions={InventoryConfig::pickup|InventoryConfig::hold,InventoryConfig::pickup|InventoryConfig::hold};
+    config.pickup_targets = {
+        {0, {10, {1., 0., 0.}, {-1., 0., 0.}, .1}},
+        {1, {11, {1., 1., 0.}, {-1., 0., 0.}, .1}},
+    };
+    MemoryOutputArchive empty;
+    assert(inventory_format::save(config, empty));
+    auto inventory = std::unique_ptr<ITool>(make_inventory());
+    MemoryInputArchive starting(empty.bytes);
+    assert(inventory->deserialize(starting));
+    Ports ports;
+    ports.available[19] = true;
+    ports.run(*inventory);
+    state(ports, 19);
+
+    const auto actor_pickup = [&](std::uint64_t actor, double height) {
+        for (int pin = 0; pin < inventory->row_port_count(); ++pin) {
+            if (std::string_view(inventory->row_port(pin).name) == "actor pickup") {
+                ports.send(pin, ActorUseRay{{{0., height, 0.}, {1., 0., 0.}, 1.65, -1}, {actor,guest}});
+                return;
+            }
+        }
+        assert(false && "Missing inventory actor pickup port");
+    };
+    actor_pickup(1, 0.);
+    actor_pickup(2, 1.);
+    ports.run(*inventory);
+    const auto held = state(ports, 19);
+    assert(held[0] == 3 && held[1] == 10 && held[2] == 2);
+    const std::size_t carried = inventory_belongings + 3 * 11;
+    assert((std::vector<std::int64_t>(held.begin() + carried, held.end()) ==
+            std::vector<std::int64_t>{2, 1, 1, 3, 2, 2}));
+    MemoryOutputArchive checkpoint;
+    assert(inventory->serialize(checkpoint));
+    inventory.reset(make_inventory());
+    MemoryInputArchive restored(checkpoint.bytes);
+    assert(inventory->deserialize(restored));
+    ports.run(*inventory);
+    assert(state(ports, 19) == held);
+}
 }
 
 int main() {
+    guest_permissions();
+    fixed_cabinet_service();
+    actor_custody_survives_reload();
+    actor_custody_survives_reload(true);
     InventoryConfig config;
     config.actors=1;
     config.width=10;
@@ -417,6 +600,11 @@ int main() {
     game.run(*inventory);
     for(int i=0;i<4;++i)assert(game.take<InventoryReceipt>(1).result==1);
     const AdmittedFire first_fire{0,{1.,2.,3.},{1.,0.,0.}};
+    game.available[12]=true;
+    game.send(11,AdmittedFire{{0,true},first_fire.eye,first_fire.direction});
+    game.run(*inventory);
+    assert(game.outputs[12].empty());
+    game.available[12]=false;
     game.send(11,first_fire);
     game.run(*inventory);
     assert(game.inputs[11].size()==1 && game.outputs[12].empty());

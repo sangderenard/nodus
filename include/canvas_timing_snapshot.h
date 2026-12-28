@@ -4,6 +4,7 @@
 // Integers and doubles use the little-endian representation of the existing hook protocol.
 #include "canvas_hook.h"
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <utility>
@@ -21,6 +22,7 @@ enum TimingSnapshotFlag : uint32_t {
     timing_units = 64, // the tables that stand for others, compiled into one row, follow the copies (TimingUnit)
     timing_loan = 256,  // which of the meter's loans the readings belong to ends the record (a request with row = 2)
     timing_fusing = 128, // the tables being compiled into one row follow the units (TimingFusing)
+    timing_links = 512, // connected endpoints follow the optional loan (TimingLink)
     timing_readings = 4, // the edge meter's readings follow the wires (a request with b = 1, while the meter runs)
 };
 enum TimingTableFlag : uint32_t {
@@ -160,6 +162,14 @@ struct TimingFusing {
     std::vector<TimingUnit::At> members;
 };
 
+struct TimingLink {
+    int32_t table = -1;         // bulk send table on the root canvas
+    uint32_t role = 0;          // Link Role, host (1) or dialer (2)
+    std::array<uint8_t, 16> connection{};
+    std::array<uint64_t, 9> counts{};
+};
+static_assert(sizeof(TimingLink) == 96);
+
 struct TimingSnapshot {
     TimingHeader header;
     std::vector<TimingCanvas> canvases;
@@ -180,7 +190,14 @@ struct TimingSnapshot {
     uint64_t ticks = 0;        // with timing_clock: this graph's ticks, and the root table whose request this answers
     int32_t asked_by = -1;
     uint64_t loan = 0;         // with timing_loan: counts of two loans both begin at zero, so they are not each other's difference
+    std::vector<TimingLink> links;
 };
+
+inline bool valid_timing_link(const TimingLink& link, uint32_t tables) {
+    if (link.table < 0 || uint32_t(link.table) >= tables || (link.role != 1 && link.role != 2)) return false;
+    for (const auto byte : link.connection) if (byte) return true;
+    return false;
+}
 
 // A table/row is addressed by the canvas ordinal and its local index. Check the record association
 // before a consumer uses these indices to populate a layout or shader buffer.
@@ -304,6 +321,7 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
     h.flags = snapshot.copies.empty() ? h.flags & ~uint32_t(timing_copies) : h.flags | timing_copies;
     h.flags = snapshot.units.empty() ? h.flags & ~uint32_t(timing_units) : h.flags | timing_units;
     h.flags = snapshot.fusing.now.empty() ? h.flags & ~uint32_t(timing_fusing) : h.flags | timing_fusing;
+    h.flags = snapshot.links.empty() ? h.flags & ~uint32_t(timing_links) : h.flags | timing_links;
     h.canvases = uint32_t(snapshot.canvases.size()); h.tables = uint32_t(snapshot.tables.size());
     h.rows = uint32_t(snapshot.rows.size()); h.edges = uint32_t(snapshot.edges.size());
     h.wires = uint32_t(snapshot.wires.size());
@@ -367,6 +385,14 @@ inline bool encode_timing_snapshot(const Result& result, const TimingSnapshot& s
         append(encoded, f.now);
     }
     if (h.flags & timing_loan) append(encoded, snapshot.loan);
+    if (h.flags & timing_links) {
+        if (snapshot.links.size() > snapshot.canvases.front().module_count) return false;
+        append(encoded, uint32_t(snapshot.links.size()));
+        for (const auto& link : snapshot.links) {
+            if (!valid_timing_link(link, snapshot.canvases.front().module_count)) return false;
+            append(encoded, link);
+        }
+    }
     bytes = std::move(encoded);
     return true;
 }
@@ -396,7 +422,7 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
     const size_t clock = h.flags & timing_clock ? 16 : 0;
     if (h.flags & timing_readings) {
         const size_t needed = (next.edges.size() + next.wires.size()) * sizeof(PathRecord) + next.canvases.size() * 8 + 32 + clock;
-        if (h.flags & (timing_kits | timing_copies | timing_units | timing_fusing | timing_loan) ? r.remaining() < needed : r.remaining() != needed) return false;
+        if (h.flags & (timing_kits | timing_copies | timing_units | timing_fusing | timing_loan | timing_links) ? r.remaining() < needed : r.remaining() != needed) return false;
         for (size_t i = 0; i < next.edges.size() + next.wires.size(); ++i) {
             PathRecord record;
             if (!r.read(record)) return false;
@@ -470,6 +496,13 @@ inline bool decode_timing_snapshot(const uint8_t* bytes, size_t length, Result& 
         if (!r.text(f.now, bytes_now)) return false;
     }
     if ((h.flags & timing_loan) && !r.read(next.loan)) return false;
+    if (h.flags & timing_links) {
+        uint32_t count = 0;
+        if (!r.read(count) || count > next.canvases.front().module_count || count > r.remaining() / sizeof(TimingLink)) return false;
+        next.links.resize(count);
+        for (auto& link : next.links)
+            if (!r.read(link) || !valid_timing_link(link, next.canvases.front().module_count)) return false;
+    }
     if (r.remaining() || !valid_timing_topology(next)) return false;
     result = reply;
     snapshot = std::move(next);

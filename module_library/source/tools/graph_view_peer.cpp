@@ -113,6 +113,7 @@ public:
             return;
         }
         look.seconds = watched_ ? std::min(peer::kMostSeconds, period_ms_ * 3 / 1000 + 2) : 0;   // two lost looks do not end the listening
+        look.tag |= peer::kLookLinkTopology;
         const uint64_t t = peer::tensor_of(&look, sizeof(look));
         if (t && !raw_stack_push_abstract_tensor(stack, {t})) nodus_tensor_destroy(t);
         next_ = now + std::chrono::milliseconds(period_ms_);

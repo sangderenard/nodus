@@ -94,12 +94,20 @@ int main(int argc, char** argv) {
     const auto never = [] { return false; };
     run(5, never);
     CHECK(text(page).find("a table of B") == std::string::npos);
+    // An open transport is visible locally even when its peer is not sharing a graph.
+    CHECK(text(page).find("\"connections\":[{") != std::string::npos);
 
     CHECK(nodus_headless_share_graph(b, "up") && nodus_headless_share_graph(b, "up"));   // again: harmless
     CHECK(run(15, [&] { return text(page).find("\"peers\":[{\"name\":\"Second\"") != std::string::npos; }));
     run(5, never);
     const std::string seen = text(page), joined = seen.substr(std::min(seen.size(), seen.find("\"peers\":")));
     CHECK(joined.find("a table of B") != std::string::npos && joined.find("a table of A") == std::string::npos && seen.find("a table of A") != std::string::npos);
+    constexpr char hex[] = "0123456789abcdef";
+    std::string id;
+    for (const auto byte : link) { id += hex[byte >> 4]; id += hex[byte & 15]; }
+    const auto connection = "\"connection\":\"" + id + "\"";
+    CHECK(seen.substr(0, seen.find("\"peers\":")).find(connection) != std::string::npos);
+    CHECK(joined.find(connection) != std::string::npos);
     const auto at = joined.find("\"run\":");
     CHECK(at != std::string::npos && std::strtod(joined.c_str() + at + 6, nullptr) > 1.);
     CHECK(text(page_b).find("a table of A") == std::string::npos);   // looking shows nothing of the one who looks

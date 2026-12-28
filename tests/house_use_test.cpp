@@ -472,6 +472,24 @@ void journey() {
     }
     assert(result && result->ticket==42 && result->status==1);
     assert(std::hypot(world.position[0]-1.,world.position[2]-1.)<.08);
+    // The approach has already reached its standing point. An unconsumed
+    // fraction of a look step can still miss a small oriented fastener.
+    WalkActor service_actor{};
+    service_actor.position={0.,WalkActor::eye_height,0.};
+    constexpr auto dt=.02;
+    service_actor.yaw=2.5*dt+.015;
+    auto service_plan=plan;
+    service_plan.action=navigation::JourneyAction::approach_object;
+    service_plan.threshold={1.,WalkActor::eye_height,0.};
+    follower.start(service_plan,{{0.,0.,0.}},true);
+    assert(!follower.tick(world,service_actor,dt,true));
+    assert(std::abs(service_actor.yaw-.015)<1e-12);
+    result=follower.tick(world,service_actor,dt,true);
+    assert(result && result->status==1);
+    const auto delta=service_plan.threshold-world.eye(service_actor);
+    const auto direction=world.heading(service_actor);
+    const auto miss=delta-direction*(delta[0]/direction[0]);
+    assert(dot(miss,miss)<1e-24);
     world.position={0.,WalkActor::eye_height,0.};
     world.poses.assign(2,identity);
     Door door{};
@@ -588,6 +606,9 @@ void independent_walker_channels() {
     pins.send(tool.actor_use_pin(),use);pins.run(tool,&object);
     const auto aimed=pins.take<ActorUseRay>(tool.actor_use_pin()+1);
     assert(aimed.actor==7&&aimed.ray.eye==use.eye&&aimed.ray.blocked_pose==1&&std::abs(aimed.ray.reach-.9)<1e-5);
+    pins.send(tool.actor_use_pin(),AdmittedUse{{7,true},use.eye,use.direction});pins.run(tool,&object);
+    const auto guest_ray=pins.take<ActorUseRay>(tool.actor_use_pin()+1);
+    assert(guest_ray.actor.slot==7&&guest_ray.actor.guest==1&&guest_ray.ray.blocked_pose==1);
     assert(pins.outputs[tool.local_move_pin()].empty()&&pins.outputs[bake+3].empty());
     pins.available[tool.live_fire_pin()]=true;
     pins.send(actor,WalkOrder{11,{WalkOperation::fire}});
@@ -797,18 +818,29 @@ void local_map_occupant() {
     while(!pins.outputs[network_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(network_pin));
     while(!pins.outputs[avatar_pin].empty())nodus_tensor_destroy(pins.take<std::uint64_t>(avatar_pin));
 }
-void keyed_live_actor_controls(const char* receipt_path=nullptr) {
+void keyed_live_actor_controls(const char* receipt_path=nullptr, bool retain_inventory=false, bool service=false) {
     WalkCollideSettings walk;walk.player=true;walk.separate_bake=true;walk.keyed_live_actors=true;
+    walk.player_journeys=retain_inventory;
+    walk.player_service=service;
     walk.world.sensitivity=.01;walk.world.move_speed=3.;walk.world.poses={identity};
     for(const auto* name:{"dt","position_x","position_y","position_z","velocity_y","minimum_y"}){walk.world.physics_in.emplace(name,walk.world.inputs.size());walk.world.inputs.push_back(0.);}
     walk.world.minimum={5.,2.994,-15.};walk.world.maximum={25.,10.,5.};
     walk.eye={15.71,4.644,-3.78};walk.target={15.71,4.644,-2.78};walk.local_room=0;
     if(receipt_path){walk.eye={20.805625557212547,4.65,1.7202227968479065};walk.target={walk.eye[0],walk.eye[1],walk.eye[2]+1.};}
     walk.places.push_back({"rear_path",{{{5.,2.994,-15.},{20.,0.,0.},{0.,0.,20.}}}});
+    if (service) {
+        Collider box{};
+        box.center=walk.eye+Vec{0.,0.,1.};
+        box.radius={.2,.2,.1};
+        box.axes={Vec{1.,0.,0.},Vec{0.,1.,0.},Vec{0.,0.,1.}};
+        walk.world.colliders.push_back(box);
+    }
     MemoryOutputArchive walker_settings;assert(walk.serialize(walker_settings));MemoryInputArchive walker_input(walker_settings.bytes);
     WalkCollideTool walker;assert(walker.deserialize(walker_input));
     HouseMapSettings settings{0,4,64};settings.keyed_live_actors=true;settings.keyed_spawn_room=0;
     settings.keyed_spawn_eye=walk.eye;settings.keyed_spawn_direction={0.,0.,1.};
+    settings.retain_inventory_on_disconnect=retain_inventory;
+    settings.player_journeys=retain_inventory;
     MemoryOutputArchive map_settings;assert(settings.serialize(map_settings));MemoryInputArchive map_input(map_settings.bytes);
     auto map=std::unique_ptr<ITool>(make_house_map());assert(map->deserialize(map_input));
     struct State {std::map<std::string,std::vector<std::int64_t>> i64;std::vector<double> feet=std::vector<double>(12);} state;
@@ -822,7 +854,8 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     }};
     ToolTableObject collision{};collision.field=[](void*,const char*,std::uint64_t* count,const char** storage)->void*{*count=0;*storage=nullptr;return nullptr;};
     Ports roster,body;
-    const int events=map_console::pins+10,edits=map->row_port_count()-4,camera=map->row_port_count()-3,anchor=map->row_port_count()-2,orders=map->row_port_count()-1;
+    const int events=map_console::pins+10,base=map->row_port_count()-(retain_inventory?2:0);
+    const int edits=base-4,camera=base-3,anchor=base-2,orders=base-1;
     const int network=map_console::pins+9,avatar=map_console::pins+8;
     roster.available[edits]=roster.available[camera]=roster.available[anchor]=roster.available[orders]=true;
     roster.available[network]=roster.available[avatar]=true;
@@ -877,12 +910,43 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     const auto started=cameras(2),started_avatar=latest_tensor(avatar);
     assert(camera_matches(started,first,session_a)&&camera_matches(started,second,202));
     assert(started_avatar.size()==prefix&&std::equal(started_avatar.begin(),started_avatar.end(),started.begin()));
+    assert(walker.row_port_count()==WalkCollideTool::configured_port_count(walk));
+    if(service) {
+        const int output=walker.fps_pin()+5;
+        assert(walker.row_port_count()==output+1);
+        body.available[output]=true;
+        const auto use=map_service_event(MapPlayerService{{a,session_a},319,5});
+        roster.send(events,map_service_event(MapPlayerService{{a,202},318,5}));exchange();
+        assert(body.outputs[output].empty());
+        for(auto flags:{map_console::guest,map_console::frozen,map_console::unconscious,map_console::banned}) {
+            state.i64["occupant_flags"][1]=flags;
+            roster.send(events,use);exchange();
+            assert(body.outputs[output].empty());
+        }
+        state.i64["occupant_flags"][1]=0;
+        body.available[output]=false;
+        roster.send(events,use);exchange();
+        assert(body.outputs[output].empty());
+        body.available[output]=true;exchange();
+        const auto action=body.take<InventoryServiceOrder>(output);
+        assert(action.order.ticket==319 && action.order.actor.slot==first.actor_slot && !action.order.actor.guest);
+        assert(action.order.action==inventory_use && action.order.target==5);
+        assert(action.ray.eye==first.eye && action.ray.direction==first.direction);
+        assert(action.ray.blocked_pose==0 && std::abs(action.ray.reach-.9)<1e-9);
+        exchange();assert(body.outputs[output].empty());
+    }
     KeyedActorControl control{a,{.8,0.,0.,0.,receipt_path?.3:3.141592653589793,receipt_path?0.:.25,0.,1.}};
     roster.send(events,map_control_event(control,202));exchange();assert(roster.outputs[camera].empty());
     roster.available[camera]=false;roster.send(events,map_control_event(control,session_a));exchange();
     assert(state.feet[3]==first.order.feet[0]);roster.available[camera]=true;roster.run(*map,&object);
     auto moved=roster.take<MapActorMovement>(camera);
     assert(moved.order.identity==a&&moved.direction!=first.direction&&moved.eye!=first.eye);
+    if(service) {
+        roster.send(events,map_service_event(MapPlayerService{{a,session_a},320,5}));exchange();
+        const auto action=body.take<InventoryServiceOrder>(walker.fps_pin()+5);
+        assert(action.order.ticket==320 && action.ray.eye==moved.eye && action.ray.direction==moved.direction);
+        assert(action.ray.blocked_pose==-1 && action.ray.reach==2.8);
+    }
     assert(state.feet[3]==moved.order.feet[0]&&state.feet[6]==second.order.feet[0]);
     const auto updated=cameras(2);
     assert(camera_matches(updated,moved,session_a)&&camera_matches(updated,second,202));
@@ -937,6 +1001,49 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
     roster.send(events,map_control_event(control,session_a));exchange();assert(roster.outputs[camera].empty());
     assert(body.outputs[walker.bake_pin()+3].empty()); // keyed live controls never order an archive camera
     assert(state.feet[3]==moved.order.feet[0]);
+    if (retain_inventory) {
+        KeyedActorControl control_b{b,{0.,1.,0.,0.,0.,0.,0.,1.}};
+        roster.send(events,map_control_event(control_b,202));exchange();
+        const auto moved_b=roster.take<MapActorMovement>(camera);
+        assert(moved_b.order.identity==b&&moved_b.eye!=second.eye&&state.feet[3]==moved.order.feet[0]);
+        // An ordinary disconnect keeps the stable custody slot. It can
+        // finish even while the inventory order port has backpressure.
+        roster.available[orders]=false;
+        roster.send(events,map_mode_event(MapPlaybackEvent::live_leave,MapLiveMode{b,-1,{},{},202}));exchange();
+        const auto disconnected=roster.take<MapActorMovement>(camera);
+        assert(disconnected.keyed==2&&disconnected.order.identity==b&&disconnected.actor_slot==second.actor_slot&&disconnected.eye==moved_b.eye);
+        assert(roster.outputs[orders].empty());
+        roster.send(events,map_mode_event(MapPlaybackEvent::live_enter,MapLiveMode{b,-1,{},{},304}));exchange();
+        const auto resumed=roster.take<MapActorMovement>(camera);
+        assert(resumed.keyed==1&&resumed.order.identity==b&&resumed.actor_slot==second.actor_slot&&resumed.eye==disconnected.eye);
+        assert(state.i64["occupant_count"][0]==3&&roster.outputs[orders].empty());
+        assert(camera_matches(cameras(1),resumed,304));
+        body.available[walker.fps_pin()+4]=true;
+        navigation::JourneyHeader plan{986,0,-1,0,navigation::JourneyAction::approach_node};
+        plan.departure_eye=resumed.eye;
+        auto destination=resumed.order.feet;
+        destination[0]+=.7;
+        const std::vector<navigation::FpsRouteLeg> legs{{plan,{resumed.order.feet,destination}}};
+        const navigation::PlayerJourneySeat stale_seat{b,202},live_seat{b,304};
+        roster.available[base+1]=true;
+        roster.send(base,MapPlayerJourney{stale_seat,{986,0,-1}});exchange();
+        assert(roster.outputs[base+1].empty());
+        roster.send(base,MapPlayerJourney{live_seat,{986,0,-1}});exchange();
+        const auto request=roster.take<navigation::PlayerJourneyRequest>(base+1);
+        assert(request.seat==live_seat&&request.destination.ticket==986&&request.position.x==resumed.eye[0]);
+        body.send(walker.fps_pin()+3,navigation::pack_fps_route(legs,&stale_seat));
+        exchange();
+        assert(roster.outputs[camera].empty()&&body.outputs[walker.fps_pin()+4].empty());
+        body.send(walker.fps_pin()+3,navigation::pack_fps_route(legs,&live_seat));
+        for (int tick=0;tick<160 && body.outputs[walker.fps_pin()+4].empty();++tick) {
+            exchange();
+            while (!roster.outputs[camera].empty()) assert(roster.take<MapActorMovement>(camera).order.identity==b);
+        }
+        const auto arrived=body.take<navigation::PlayerJourneyResult>(walker.fps_pin()+4);
+        assert(arrived.seat==live_seat&&arrived.result.ticket==986&&arrived.result.status);
+        assert(std::abs(arrived.result.eye[0]-destination[0])<.1);
+        return;
+    }
     // Everything waiting is taken in one tick: one move per actor carrying every look, and a leave keeps its place.
     WalkActorIdentity c{};std::ranges::copy(std::string_view("web-live-C"),c.begin());
     const auto edits_for=[&](const auto& event){
@@ -989,6 +1096,107 @@ void keyed_live_actor_controls(const char* receipt_path=nullptr) {
 }
 }
 
+static void separate_player_seat_pools() {
+    constexpr std::size_t capacity = 16;
+    HouseMapSettings settings{0,capacity,64};
+    settings.keyed_live_actors = true;
+    settings.keyed_spawn_room = 0;
+    settings.keyed_spawn_eye = {0.,1.65,0.};
+    settings.keyed_spawn_direction = {0.,0.,1.};
+    settings.seat_limits = HouseMapSettings::SeatLimits{4,8};
+    MemoryOutputArchive saved;
+    assert(settings.serialize(saved));
+    auto map = std::unique_ptr<ITool>(make_house_map());
+    MemoryInputArchive input(saved.bytes);
+    assert(map->deserialize(input));
+    struct State {
+        std::map<std::string,std::vector<std::int64_t>> fields;
+        std::vector<double> feet = std::vector<double>(capacity*3);
+    } state;
+    for (const auto* name : {"at","revision","step_pending","occupant_count","occupant_selected","occupant_seek",
+                            "monitor_floor","monitor_floors","monitor_zoom","monitor_pan_x","monitor_pan_y",
+                            "monitor_follow","panel_command","panel_value","panel_result"})
+        state.fields[name] = {0};
+    state.fields["occupant_count"] = {1};
+    state.fields["occupant_room"].resize(capacity);
+    state.fields["occupant_flags"].resize(capacity);
+    state.fields["occupant_identity"].resize(capacity*64);
+    std::ranges::copy(std::string_view("Player"),state.fields["occupant_identity"].begin());
+    ToolTableObject object{&state,nullptr,[](void* host,const char* name,std::uint64_t* count,const char** storage)->void* {
+        auto& state=*static_cast<State*>(host);
+        if (std::string_view(name)=="occupant_feet") {
+            *count=state.feet.size(); *storage="float64"; return state.feet.data();
+        }
+        auto found=state.fields.find(name);
+        if (found==state.fields.end()) { *count=0; *storage=nullptr; return nullptr; }
+        *count=found->second.size(); *storage="int64"; return found->second.data();
+    }};
+    Ports ports;
+    const int edits=map->row_port_count()-4;
+    ports.available[edits]=true;
+    const int network=map_console::pins+9;
+    ports.available[network]=true;
+    const auto enter=[&](std::uint64_t session,MapLiveMode::SeatKind kind,bool accepted) {
+        MapLiveMode mode{};
+        const auto identity=std::string("web-seat-")+std::to_string(session);
+        std::ranges::copy(identity,mode.identity.begin());
+        mode.session=session;
+        mode.seat_kind=kind;
+        ports.send(map_console::pins+10,map_mode_event(MapPlaybackEvent::live_enter,mode));
+        ports.run(*map,&object);
+        assert(ports.outputs[edits].size()==std::size_t(accepted));
+        if (accepted) ports.take<WalkEdit>(edits);
+    };
+    enter(15,MapLiveMode::legacy,false);
+    for (std::uint64_t session=1;session<=8;++session) enter(session,MapLiveMode::public_guest,true);
+    enter(9,MapLiveMode::public_guest,false);
+    for (std::uint64_t session=10;session<14;++session) enter(session,MapLiveMode::authenticated,true);
+    enter(14,MapLiveMode::authenticated,false);
+    assert(state.fields["occupant_count"][0]==13);
+    std::vector<double> reply;
+    while (!ports.outputs[network].empty()) {
+        const auto handle=ports.take<std::uint64_t>(network);
+        NodusTensorDesc desc{};
+        assert(nodus_tensor_describe(handle,&desc)==NODUS_OK);
+        reply.resize(desc.element_count);
+        assert(nodus_tensor_read(handle,0,reply.data(),desc.total_bytes)==std::int64_t(desc.total_bytes));
+        nodus_tensor_destroy(handle);
+    }
+    constexpr auto start=map_state::header+capacity*(map_state::slot_values+64);
+    assert(reply.size()==start+map_state::network_seat_header+12*map_state::network_seat_values);
+    assert(reply[start+1]==3 && reply[start+2]==0); // no camera frames
+    assert(reply[start+3]==0 && reply[start+4]==0 && reply[start+5]==12);
+    std::array<bool,13> seen{};
+    for(auto pos=start+map_state::network_seat_header;pos<reply.size();pos+=3) {
+        const auto slot=std::size_t(reply[pos]);
+        assert(slot>0 && slot<=12 && !seen[slot]);
+        assert(reply[pos+1]==double(slot+(slot>8)) && reply[pos+2]==0);
+        seen[slot]=true;
+    }
+    for (std::size_t slot=1;slot<=12;++slot)
+        assert(bool(state.fields["occupant_flags"][slot]&map_console::guest)==(slot<=8));
+    // The same input is resolved by the map to different authority for
+    // guest and reserved seats, including the hotbar's direct order wire.
+    for(unsigned session : {1u,10u}) {
+        const auto name=std::string("web-seat-")+std::to_string(session);
+        LiveUseIntent intent{{},{0.,1.65,0.},{0.,0.,1.}};
+        std::ranges::copy(name,intent.identity.begin());
+        ports.available[map_console::pins+11]=ports.available[map_console::pins+12]=true;
+        ports.send(map_console::pins+16,intent);
+        ports.send(map_console::pins+13,intent);
+        const int orders=map->row_port_count()-1;
+        ports.available[orders]=true;
+        KeyedActorControl control{intent.identity,{0.,0.,0.,0.,0.,0.,double(1<<signals::player_slot_shift),1.}};
+        ports.send(map_console::pins+10,map_control_event(control,session));
+        ports.run(*map,&object);
+        for (auto access : {ports.take<AdmittedUse>(map_console::pins+11).actor,
+                            ports.take<AdmittedFire>(map_console::pins+12).actor,
+                            ports.take<InventoryOrder>(orders).actor}) {
+            assert(access.slot==(session==1?1:9)&&access.guest==(session==1));
+        }
+    }
+}
+
 int main(int argc,char** argv) {
     if (argc == 3 && std::string_view(argv[1]) == "--walker-law") {
         wide_walker_vertical(argv[2]);
@@ -1008,4 +1216,9 @@ int main(int argc,char** argv) {
     independent_walker_channels();
     local_map_occupant();
     keyed_live_actor_controls(argc==2?argv[1]:nullptr);
+    if(argc==1){
+        keyed_live_actor_controls(nullptr,true);
+        keyed_live_actor_controls(nullptr,true,true);
+        separate_player_seat_pools();
+    }
 }

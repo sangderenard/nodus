@@ -84,7 +84,7 @@ public:
     std::optional<JourneyResult> tick(WalkWorld& world,double dt) {
         return tick(world,world,dt);
     }
-    std::optional<JourneyResult> tick(WalkWorld& world,WalkActor& actor,double dt) {
+    std::optional<JourneyResult> tick(WalkWorld& world,WalkActor& actor,double dt,bool precise_aim=false) {
         if (!active_) return {};
         auto finish=[&](bool reached) {
             world.apply(actor,{WalkOperation::stop});
@@ -150,7 +150,10 @@ public:
                 world.apply(actor,{WalkOperation::stop});
                 world.apply(actor,{WalkOperation::look,{std::clamp(turn,-limit,limit)/sensitivity,
                                                          -std::clamp(tilt,-limit,limit)/sensitivity}});
-                if(std::abs(turn)>limit+.02 || std::abs(tilt)>limit+.02) {
+                // A final fraction of a turn is enough to miss a fastener.
+                // Complete it at the normal turn rate before acknowledging.
+                const auto tolerance=precise_aim ? 0. : .02;
+                if(std::abs(turn)>limit+tolerance || std::abs(tilt)>limit+tolerance) {
                     world.apply(actor,{WalkOperation::walk,{dt,0.,0.,0.}});
                     return {};
                 }

@@ -277,7 +277,8 @@ private:
         if (target == "/graph-shader/edge.vert") return say(v, "200 OK", "text/plain; charset=utf-8", text(vertex));
         if (target == "/graph-shader/edge.frag") return say(v, "200 OK", "text/plain; charset=utf-8", text(fragment));
         if (target == "/graph-data") return samples(v, query);
-        if (ends("/graph") || target == "/") return say(v, "200 OK", "text/html; charset=utf-8", page_);
+        if (ends("/graph") || target == "/") return say(v, "200 OK", "text/html; charset=utf-8", page_,
+            "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n");
         say(v, "404 Not Found", "application/json", text("{\"error\":\"Not here\"}"));
     }
     static std::string plain(const std::string& s) {                         // %20 and its like, and + for a space

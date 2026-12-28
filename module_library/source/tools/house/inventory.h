@@ -11,10 +11,11 @@
 //  17 whose slots are watched in (int64: the actor from 1; 0 nobody), 18 those slots out (HotbarSlots: when asked for, and
 //  each time they change; nothing while nobody watches),
 //  19 belongings out (int64 tensor, every actor's slots and what they carry, at the start and when it changes; layout at
-//  inventory_belongings).
+//  inventory_belongings), 20 ticketed fixed service in (InventoryServiceOrder, using the admitted walker ray).
 // State layout: items, actors, width, then held_by, installed, output_released, tool, requires_tool, tool_wear
 // (one per item each), selected (one per actor), slots (actors × width), workbench (one).
 #include "row_settings.h"
+#include "actor_access.h"
 
 #include <array>
 #include <cstddef>
@@ -27,12 +28,13 @@
 struct ITool;
 
 namespace studio::machines {
-struct InventoryOrder { std::int64_t ticket{}, actor{}, action{}, target{}; };
+struct InventoryOrder { std::int64_t ticket{}; ActorAccess actor{}; std::int64_t action{}, target{}; };
+static_assert(sizeof(InventoryOrder)==32);
 struct InventoryReceipt { std::int64_t ticket{}, result{}; };
 // The orders that others than the table's own shell send: a slot chosen (target: the slot, from 0), and everything the
 // actor carries put back where it is kept (a visitor who leaves).
 // A carried item taken into the hand (target: the item, from 0) comes into a slot if it has none.
-inline constexpr std::int64_t inventory_choose = 2, inventory_hold = 5, inventory_put_back = 10,
+inline constexpr std::int64_t inventory_use = 1, inventory_choose = 2, inventory_hold = 5, inventory_put_back = 10,
                               inventory_tell = 11;   // the belongings record told again, to a reader that has just come
 // The belongings record: actors, width, carried; the chosen slot of each actor, from 1; the item in each slot (actors x
 // width), from 1; then for each carried item its actor, its number and the authored item it looks like, all from 1.
@@ -69,16 +71,20 @@ struct InventoryEdit {
 // The walker's eye and aimed ray at the moment the player asks to collect an output. The walker's colliders
 // and cabinet doors bound the ray's reach. The inventory chooses an available unit at an authored pickup profile.
 struct InventoryPickupRay {
+    static constexpr double max_reach = 1.65;
     std::array<double,3> eye{}, direction{};
     double reach{};
     std::int32_t blocked_pose{-1};
 };
+struct InventoryServiceOrder { InventoryOrder order; InventoryPickupRay ray; };
+static_assert(sizeof(InventoryServiceOrder)==96);
 // The actor-aware native use wire preserves the old ray layout and explicitly carries the map's
 // admitted custody slot. The previous fixed-width local wires remain valid when loading older houses.
 struct ActorUseRay {
     InventoryPickupRay ray{};
-    std::uint64_t actor{};
+    ActorAccess actor{};
 };
+static_assert(sizeof(ActorUseRay)==72);
 // Every actor's hand, as a machine that works by the tool held has heard of it.
 class ActorHands {
 public:
@@ -123,6 +129,10 @@ struct InventoryConfig {
     std::vector<std::string> revisions;
     std::vector<bool> output_items, workpieces, fixed_bins, portable;
     std::map<std::size_t,InventoryPickupTarget> pickup_targets;
+    // Grants belong to authored profiles. A fabricated unit inherits only
+    // the grants on its recorded profile. An unknown profile has no grants.
+    enum GuestAction : std::size_t { pickup=1, hold=2, fire=4 };
+    std::vector<std::size_t> guest_actions;
     std::size_t pickup_actor{};
     std::optional<std::size_t> lift_key;
     std::map<std::size_t,InventoryGameItem> game_items;
@@ -135,13 +145,20 @@ struct InventoryConfig {
     std::map<std::size_t,std::string> mount_revisions;
     std::map<std::size_t,InventoryKnob> knobs;
     std::map<std::size_t,std::optional<std::size_t>> covers;
+    // Fixed cover seat -> exact delivered wrench revision. Fasteners use the cover's existing release list.
+    std::map<std::size_t,std::string> fixed_service;
     std::map<std::size_t,std::string> override_sockets, override_cards;
     // What each field holds when the row starts, in InventoryField order (each the field's size): the tool kinds, what
     // is fitted at the start. Empty: every field starts at zero.
     std::vector<std::vector<std::int64_t>> initial;
 };
 
-// The config's saved form (magic 'INVT', version 6): counts, then plain values, then the starting fields. The row's
+inline bool inventory_service_revision(const std::string& revision) {
+    return !revision.empty() && revision.size() < InventoryEdit{}.text.size()-2 &&
+        revision.find_first_of("\0\t\r\n", 0, 4) == std::string::npos;
+}
+
+// The config's saved form (magic 'INVT', version 8): counts, then plain values, then the starting fields. The row's
 // own format, for whoever lays the row; the row reads it back in inventory.cpp.
 namespace inventory_format {
 using U64 = std::uint64_t;
@@ -171,7 +188,7 @@ template <class V> void put(house::Writer& w, const std::map<std::size_t,V>& m) 
 }
 inline bool save(const InventoryConfig& c, OutputArchive& out) {
     house::Writer w{out};
-    if (!house::open_settings(w, house::magic("INVT"), 6)) return false;
+    if (!house::open_settings(w, house::magic("INVT"), c.fixed_service.empty() ? 7 : 8)) return false;
     put(w,c.width); put(w,c.actors);
     put(w,c.release); put(w,c.rack_mounts); put(w,c.harness_plates);
     put(w,c.bench_parent); put(w,c.cover_of_fastener); put(w,c.panel_cover);
@@ -189,6 +206,8 @@ inline bool save(const InventoryConfig& c, OutputArchive& out) {
     put(w,c.game_items);
     w(c.next_game_shot);
     w(std::uint8_t(c.attributed_shots));
+    put(w,c.guest_actions);
+    if (!c.fixed_service.empty()) put(w,c.fixed_service);
     return w.ok;
 }
 } // namespace inventory_format

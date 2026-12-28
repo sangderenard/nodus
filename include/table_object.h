@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-struct ToolTableObject;
+#include "tool_api.h"
 
 namespace nodus {
 
@@ -54,6 +54,29 @@ uint64_t table_storage_itemsize(const std::string& storage);
 class TableObject {
 public:
     explicit TableObject(TableClass cls);
+    // Borrow the existing laid-out object for the duration of a row call.
+    // The host may be a running table or a fused group's held object. Its
+    // representation is private. The field ABI proves the shared layout.
+    static std::shared_ptr<TableObject> borrow(const TableClass& cls, const ToolTableObject* access) {
+        if (!access || !access->host || !access->identity || !access->field || cls.fields.empty()) return {};
+        const auto* name = access->identity(access->host);
+        if (!name || cls.identity != name || cls.fields.front().offset != 0) return {};
+        std::byte* base = nullptr;
+        for (const auto& field : cls.fields) {
+            uint64_t count = 0;
+            const char* storage = nullptr;
+            auto* data = static_cast<std::byte*>(access->field(access->host, field.name.c_str(), &count, &storage));
+            if (!data || count != field.count || !storage || field.storage != storage) return {};
+            if (!base) base = data;
+            if (reinterpret_cast<uintptr_t>(data) != reinterpret_cast<uintptr_t>(base) + field.offset) return {};
+        }
+        // Only the view is ours. Keep the normal owning object's binary
+        // layout and copy semantics, including in independently built rows.
+        return {new TableObject(cls, base), [](TableObject* view) {
+            view->memory_.release();
+            delete view;
+        }};
+    }
     TableObject(const TableObject& other);              // a copy of the class and of every field's values
     TableObject& operator=(const TableObject&) = delete;
 
@@ -63,6 +86,7 @@ public:
     void* data() { return memory_.get(); }
 
 private:
+    TableObject(const TableClass& cls, std::byte* borrowed) : class_(cls), memory_(borrowed) {}
     struct Free { void operator()(std::byte* p) const; };
     TableClass class_;
     std::unique_ptr<std::byte, Free> memory_;

@@ -10,9 +10,10 @@ struct FpsRouteLeg {
 };
 
 // A route arrives whole or as one blocked leg. The wire owns the tensor.
-inline std::uint64_t pack_fps_route(const std::vector<FpsRouteLeg>& legs) {
+inline std::uint64_t pack_fps_route(const std::vector<FpsRouteLeg>& legs, const PlayerJourneySeat* seat=nullptr) {
     const std::uint64_t count=legs.size();
     std::uint64_t size=sizeof(count);
+    if (seat) size+=sizeof(*seat);
     for (const auto& leg:legs) size+=sizeof(JourneyHeader)+leg.spline.size()*sizeof(Vec);
     const auto handle=nodus_tensor_create(NODUS_DTYPE_U8,1,&size);
     if (!handle) return 0;
@@ -22,7 +23,7 @@ inline std::uint64_t pack_fps_route(const std::vector<FpsRouteLeg>& legs) {
         offset+=bytes;
         return sent==static_cast<std::int64_t>(bytes);
     };
-    bool ok=write(&count,sizeof(count));
+    bool ok=(!seat || write(seat,sizeof(*seat))) && write(&count,sizeof(count));
     for (const auto& [plan,spline]:legs) {
         auto header=plan;
         header.count=spline.size();
@@ -33,7 +34,7 @@ inline std::uint64_t pack_fps_route(const std::vector<FpsRouteLeg>& legs) {
     return 0;
 }
 
-inline std::vector<FpsRouteLeg> take_fps_route(std::uint64_t handle,std::size_t bytes) {
+inline std::vector<FpsRouteLeg> take_fps_route(std::uint64_t handle,std::size_t bytes, PlayerJourneySeat* seat=nullptr) {
     NodusTensorDesc desc{};
     std::uint64_t offset=0,count{};
     const auto read=[&](void* data,std::uint64_t size) {
@@ -44,7 +45,7 @@ inline std::vector<FpsRouteLeg> take_fps_route(std::uint64_t handle,std::size_t 
     };
     std::vector<FpsRouteLeg> legs;
     bool ok=bytes==sizeof(handle) && handle && nodus_tensor_describe(handle,&desc)==NODUS_OK &&
-        desc.dtype==NODUS_DTYPE_U8 && desc.rank==1 && read(&count,sizeof(count)) &&
+        desc.dtype==NODUS_DTYPE_U8 && desc.rank==1 && (!seat || read(seat,sizeof(*seat))) && read(&count,sizeof(count)) &&
         count>0 && count<=(desc.shape[0]-offset)/sizeof(JourneyHeader);
     for (std::uint64_t i=0;ok && i<count;++i) {
         FpsRouteLeg leg;

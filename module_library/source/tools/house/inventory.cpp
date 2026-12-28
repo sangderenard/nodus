@@ -23,7 +23,7 @@ namespace studio::machines {
 namespace {
 using Field = InventoryField;
 
-// The config's saved form: counts, then plain values (magic 'INVT', versions 2 through 6). Every count is bounded on reading.
+// The config's saved form: counts, then plain values. Every count is bounded on reading.
 constexpr std::uint64_t max_entries = 1u << 20;
 using inventory_format::U64;
 bool get(house::Reader& r, std::size_t& v) { U64 x{}; if (!r(x).ok) return false; v = std::size_t(x); return true; }
@@ -99,7 +99,7 @@ public:
         house::Reader r{in};
         InventoryConfig c;
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || version > 6) ||
+        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || version > 8) ||
             !get(r,c.width) || !get(r,c.actors) ||
             !get(r,c.release) || !get(r,c.rack_mounts) || !get(r,c.harness_plates) ||
             !get(r,c.bench_parent) || !get(r,c.cover_of_fastener) || !get(r,c.panel_cover) ||
@@ -119,6 +119,25 @@ public:
         std::uint8_t attributed{};
         if (version>=6 && (!r(attributed).ok || attributed>1)) return false;
         c.attributed_shots=attributed!=0;
+        if (version>=7 && (!get(r,c.guest_actions) || c.guest_actions.size()>c.revisions.size() ||
+            std::ranges::any_of(c.guest_actions,[](auto a) {
+                return (a & ~(InventoryConfig::pickup|InventoryConfig::hold|InventoryConfig::fire)) != 0;
+            }))) return false;
+        if (version>=8 && !get(r,c.fixed_service)) return false;
+        for (const auto& [cover,wrench] : c.fixed_service) {
+            const auto release = c.release.find(cover);
+            const auto parent = c.bench_parent.find(cover);
+            if (!c.covers.contains(cover) || release == c.release.end() || release->second.empty() ||
+                parent == c.bench_parent.end() || cover >= c.revisions.size() || parent->second >= c.revisions.size() ||
+                !inventory_service_revision(wrench) || !c.pickup_targets.contains(cover)) return false;
+            for (const auto bolt : release->second) {
+                const auto seat = c.cover_of_fastener.find(bolt);
+                const auto owner = c.bench_parent.find(bolt);
+                if (bolt >= c.revisions.size() || !c.pickup_targets.contains(bolt) ||
+                    seat == c.cover_of_fastener.end() || seat->second != cover ||
+                    owner == c.bench_parent.end() || owner->second != parent->second) return false;
+            }
+        }
         for (const auto& [item,game] : c.game_items)
             if (item >= c.revisions.size() || item >= c.portable.size() || !c.portable[item]) return false;
         if (c.lift_key && (*c.lift_key >= c.revisions.size() || c.pickup_actor >= c.actors ||
@@ -147,7 +166,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 20; }
+    int32_t row_port_count() const override { return 21; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -170,6 +189,7 @@ public:
         case 17: return {ToolPortKind::Argument,0.f,.99f,"slots watched",sizeof(std::int64_t)};
         case 18: return {ToolPortKind::Return,1.f,.99f,"slots",sizeof(HotbarSlots)};
         case 19: return {ToolPortKind::Return,1.f,.995f,"belongings",sizeof(std::uint64_t)};
+        case 20: return {ToolPortKind::Argument,0.f,.75f,"inventory_service_order",sizeof(InventoryServiceOrder)};
         default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
     }
@@ -189,10 +209,25 @@ public:
             if (size != sizeof(order)) { context.succeeded = false; return; }
             if (order.action == inventory_tell) { belongings_sent_.clear(); belongings_dirty_ = true; continue; }
             std::int64_t result = 0;
-            resolve(result,order.actor,order.action,order.target);
+            if (order.actor.valid() && (!order.actor.guest || guest_order(order)) &&
+                (order.action != inventory_use || order.target < 0 || !fixed_cover(std::size_t(order.target))))
+                resolve(result,order.actor.slot,order.action,order.target);
             const InventoryReceipt receipt{order.ticket,result};
             ports.publish(ports.host,1,&receipt,sizeof(receipt));
             mark_changed();
+        }
+        InventoryServiceOrder service{};
+        while (ports.can_publish(ports.host,1,1) && ports.consume(ports.host,20,&service,sizeof(service),&size)) {
+            if (size != sizeof(service)) { context.succeeded = false; return; }
+            const auto& request = service.order;
+            std::int64_t result{};
+            if (request.action == inventory_use && request.actor.valid() && !request.actor.guest &&
+                request.actor.slot < c_.actors && request.target >= 0 && fixed_cover(std::size_t(request.target)) &&
+                aimed_target(service.ray) == std::optional<std::size_t>(std::size_t(request.target)))
+                resolve(result,request.actor.slot,request.action,request.target);
+            const InventoryReceipt receipt{request.ticket,result};
+            ports.publish(ports.host,1,&receipt,sizeof(receipt));
+            if (result > 0) mark_changed();
         }
         for (InventoryPickupRay ray{}; ports.consume(ports.host,6,&ray,sizeof(ray),&size);)
             if (size == sizeof(ray) && !pickup(ray,c_.pickup_actor) && (!ports.connected || ports.connected(ports.host,7)))
@@ -203,7 +238,8 @@ public:
         while(!actor_unclaimed_.empty()&&ports.can_publish(ports.host,10,1)&&
               ports.publish(ports.host,10,&actor_unclaimed_.front(),sizeof(ActorUseRay)))actor_unclaimed_.pop_front();
         for(ActorUseRay request{};actor_unclaimed_.empty()&&ports.consume(ports.host,9,&request,sizeof(request),&size);) {
-            if(size!=sizeof(request)||request.actor>=c_.actors||pickup(request.ray,std::size_t(request.actor)))continue;
+            if(size!=sizeof(request)||!request.actor.valid()||request.actor.slot>=c_.actors||
+               pickup(request.ray,request.actor.slot,request.actor.guest)||request.actor.guest)continue;
             if(!ports.can_publish(ports.host,10,1)||!ports.publish(ports.host,10,&request,sizeof(request)))
                 actor_unclaimed_.push_back(request);
         }
@@ -294,7 +330,12 @@ private:
         return item;
     }
     bool fire_game_item(const AdmittedFire& fire,const ToolRowPortAccess& ports,bool shoots) {
-        const auto item=equipped_pistol(fire.actor);
+        if (!fire.actor.valid()) return true;
+        if (fire.actor.guest) {
+            const auto equipped=selected_item(fire.actor.slot);
+            if (equipped<=0 || !guest_allows(std::size_t(equipped-1),InventoryConfig::fire)) return true;
+        }
+        const auto item=equipped_pistol(fire.actor.slot);
         // A pull with no pistol in the hand fires nothing here: it goes on to whatever works by the trigger of the tool
         // held (the ground fills by the shovel's). A pull its wire cannot take is dropped.
         if (item==c_.game_items.end() && ports.connected && ports.connected(ports.host,16) &&
@@ -307,7 +348,7 @@ private:
         ShotRequest request{c_.next_game_shot,fire.eye,fire.direction,{}};
         std::copy(item->second.mode.begin(),item->second.mode.end(),request.calibre.begin());
         if (c_.attributed_shots) {
-            const ActorShotRequest shot{request,fire.actor,item->first};
+            const ActorShotRequest shot{request,fire.actor.slot,item->first};
             if (!ports.publish(ports.host,12,&shot,sizeof(shot))) return false;
         } else if (!ports.publish(ports.host,12,&request,sizeof(request))) return false;
         item->second.loaded=0;
@@ -499,21 +540,49 @@ private:
         }
         return true;
     }
-    bool pickup(const InventoryPickupRay& ray,std::size_t actor) {
+    bool guest_allows(std::size_t item,InventoryConfig::GuestAction action) const {
+        if (item>=items()) return false;
+        const auto profile=profile_of(item);
+        return profile<c_.guest_actions.size() && (c_.guest_actions[profile]&action)!=0;
+    }
+    bool guest_order(const InventoryOrder& order) {
+        if(order.actor.slot>=c_.actors||order.target<0)return false;
+        // Pickup has to be aimed. A direct item or slot selection cannot
+        // perform any of the inventory's service, mount or editing actions.
+        if(order.action==inventory_put_back)return true;
+        if(order.action==inventory_hold)return guest_allows(std::size_t(order.target),InventoryConfig::hold);
+        if(order.action!=inventory_choose||std::size_t(order.target)>=c_.width)return false;
+        const auto item=field(Field::slots)[order.actor.slot*c_.width+std::size_t(order.target)];
+        return !item || (item>0 && guest_allows(std::size_t(item-1),InventoryConfig::hold));
+    }
+    std::optional<std::size_t> fixed_cover(std::size_t item) const {
+        if (c_.fixed_service.contains(item)) return item;
+        const auto seat = c_.cover_of_fastener.find(item);
+        if (seat != c_.cover_of_fastener.end() && c_.fixed_service.contains(seat->second)) return seat->second;
+        return std::nullopt;
+    }
+    bool fixed_chassis(std::size_t item) const {
+        return std::ranges::any_of(c_.fixed_service,[&](const auto& cover) {
+            return c_.bench_parent.at(cover.first) == item;
+        });
+    }
+    std::optional<std::size_t> aimed_target(const InventoryPickupRay& ray,bool* valid=nullptr) {
         const auto finite=[](const auto& p) {
             return std::ranges::all_of(p,[](double x) { return std::isfinite(x); });
         };
         const auto dot=[](const auto& a,const auto& b) { return a[0]*b[0]+a[1]*b[1]+a[2]*b[2]; };
-        if (!finite(ray.eye) || !finite(ray.direction) || !std::isfinite(ray.reach) ||
-            ray.reach < 0. || std::abs(dot(ray.direction,ray.direction)-1.) > 1e-5) return true;
+        const bool aimed = finite(ray.eye) && finite(ray.direction) && std::isfinite(ray.reach) &&
+            ray.reach >= 0. && std::abs(dot(ray.direction,ray.direction)-1.) <= 1e-5;
+        if (valid) *valid = aimed;
+        if (!aimed) return std::nullopt;
         std::optional<std::size_t> closest;
-        double nearest=1.65, nearest_error=1.;
+        double nearest=InventoryPickupRay::max_reach, nearest_error=1.;
         for (std::size_t i = 0; i < items(); ++i) {
             const auto target = c_.pickup_targets.find(profile_of(i));
             if (target == c_.pickup_targets.end()) continue;
             const bool output=i>=c_.output_items.size() || c_.output_items[i];
-            if (output ? !ready(i) : field(Field::held_by)[i] || is_installed(i) ||
-                                     field(Field::workbench)[0]==std::int64_t(i+1)) continue;
+            if (!fixed_cover(i) && (output ? !ready(i) : field(Field::held_by)[i] || is_installed(i) ||
+                                     field(Field::workbench)[0]==std::int64_t(i+1))) continue;
             const auto& t = target->second;
             const bool oriented=dot(t.normal,t.normal)>0.;
             const auto facing=dot(ray.direction,t.normal);
@@ -522,7 +591,7 @@ private:
             // A sheet grip is a marked point on an authored plane. Intersect that plane first so two adjacent
             // fragments on the same tray cannot hide each other's grip merely by projecting nearer to the eye.
             const auto along=oriented ? dot(offset,t.normal)/facing : dot(offset,ray.direction);
-            if (along < .02 || along > 1.65 || along > nearest+.025 ||
+            if (along < .02 || along > InventoryPickupRay::max_reach || along > nearest+.025 ||
                 (along > ray.reach + .006 && t.pose != ray.blocked_pose)) continue;
             const std::array<double,3> miss{offset[0]-along*ray.direction[0],offset[1]-along*ray.direction[1],
                                              offset[2]-along*ray.direction[2]};
@@ -530,11 +599,19 @@ private:
             if (error > 1. || (along >= nearest-.025 && error >= nearest_error)) continue;
             closest=i; nearest=along; nearest_error=error;
         }
-        if (!closest) return false;
+        return closest;
+    }
+    bool pickup(const InventoryPickupRay& ray,std::size_t actor,bool guest=false) {
+        bool valid{};
+        const auto closest = aimed_target(ray,&valid);
+        if (!closest) return !valid;
         std::int64_t result{};
         const auto index=*closest;
+        // First resolve the actual hit. Skipping a denied target during the
+        // search would let the ray act through it on something behind it.
+        if (guest && (fixed_cover(index) || !guest_allows(index,InventoryConfig::pickup))) return true;
         const bool output=index>=c_.output_items.size() || c_.output_items[index];
-        resolve(result,std::int64_t(actor),output?4:1,std::int64_t(index));
+        resolve(result,std::int64_t(actor),output?4:inventory_use,std::int64_t(index));
         if (result) mark_changed();
         return true;
     }
@@ -596,7 +673,7 @@ private:
             return;
         }
         if (action == 3) {
-            if (!equipped || owners[equipped-1] != actor+1 ||
+            if (!equipped || fixed_chassis(std::size_t(equipped-1)) || owners[equipped-1] != actor+1 ||
                 !(is_workpiece(equipped-1) || (c_.release.contains(equipped-1) && !c_.bench_parent.contains(equipped-1))))
                 return;
             if (workbench) {
@@ -659,7 +736,22 @@ private:
         }
         const auto parent = c_.bench_parent.find(target);
         const bool needs_driver = field(Field::requires_tool)[target];
-        if (parent != c_.bench_parent.end() && workbench != std::int64_t(parent->second)+1) return;
+        if (fixed_chassis(std::size_t(target))) return;
+        const auto fixed = fixed_cover(std::size_t(target));
+        if (!fixed && parent != c_.bench_parent.end() && workbench != std::int64_t(parent->second)+1) return;
+        if (fixed && std::size_t(target) != *fixed) {
+            const auto& wrench = c_.fixed_service.at(*fixed);
+            if (equipped <= 0 || std::size_t(equipped) > items || owners[equipped-1] != actor+1 ||
+                keys[equipped-1] != wrench || c_.unit_codes[equipped-1].empty() ||
+                !field(Field::output_released)[equipped-1]) {
+                result = -1;
+                return;
+            }
+            if (!installed[*fixed]) {
+                result = -4;
+                return;
+            }
+        }
         const auto service_mount = [&](const auto& fits) {
             auto& mounted = installed[target];
             if (mounted) {
@@ -762,7 +854,7 @@ private:
                 result = -6;
                 return;
             }
-            if (needs_driver && (!equipped || kind[equipped-1]!=1)) {
+            if (!fixed && needs_driver && (!equipped || kind[equipped-1]!=1)) {
                 result = -1;
                 return;
             }
@@ -798,7 +890,7 @@ private:
             // The displaced item stays in the same player's inventory.
             if (slot == slots.end()) slot = hotbar_slot(true);
         }
-        if (needs_driver && (!equipped || kind[equipped-1]!=1)) {
+        if (!fixed && needs_driver && (!equipped || kind[equipped-1]!=1)) {
             result = -1;
             return;
         }

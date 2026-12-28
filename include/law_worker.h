@@ -50,6 +50,7 @@ struct LawWorkerSettings {
     uint32_t threads = 0;         // 0: one for each processor of this machine
     uint32_t pending = 64;        // orders held here; the rest wait on their cable
     std::vector<LawProgram> programs;
+    std::vector<uint32_t> load_meter_poses;  // ascending thresholds across the fitted LED ladder
 
     // Version 2 adds each program's levels. Settings that list no level are written as version 1, the bytes they always were.
     bool serialize(OutputArchive& out) const {
@@ -69,7 +70,8 @@ struct LawWorkerSettings {
             for (auto place : all) if (!u32(place)) return false;
             return true;
         };
-        const uint32_t version = std::any_of(programs.begin(), programs.end(), [](const LawProgram& p) { return !p.levels.empty(); }) ? 2 : 1;
+        const uint32_t version = !load_meter_poses.empty() ? 3 :
+            std::any_of(programs.begin(), programs.end(), [](const LawProgram& p) { return !p.levels.empty(); }) ? 2 : 1;
         if (!u32(kMagic) || !u32(version) || !u32(threads) || !u32(pending) || !u32(uint32_t(programs.size()))) return false;
         for (const auto& p : programs) {
             if (!u64(p.id) || !str(p.library) || !str(p.entry) || !u32(p.concurrent) || !buffers(p.inputs) || !buffers(p.outputs)) return false;
@@ -77,7 +79,7 @@ struct LawWorkerSettings {
             if (!u32(uint32_t(p.levels.size()))) return false;
             for (const auto& l : p.levels) if (!str(l.entry) || !places(l.inputs) || !places(l.outputs)) return false;
         }
-        return true;
+        return version < 3 || places(load_meter_poses);
     }
     bool deserialize(InputArchive& in) {
         const auto u32 = [&](uint32_t& v) { return in.read(&v, sizeof(v)); };
@@ -110,7 +112,7 @@ struct LawWorkerSettings {
         };
         LawWorkerSettings read;
         uint32_t magic = 0, version = 0, count = 0;
-        if (!u32(magic) || magic != kMagic || !u32(version) || version < 1 || version > 2 || !u32(read.threads) || !u32(read.pending) ||
+        if (!u32(magic) || magic != kMagic || !u32(version) || version < 1 || version > 3 || !u32(read.threads) || !u32(read.pending) ||
             !u32(count) || read.threads > kMostThreads || !read.pending || read.pending > kMostPending || count > 4096) return false;
         read.programs.resize(count);
         for (auto& p : read.programs) {
@@ -123,6 +125,15 @@ struct LawWorkerSettings {
             p.levels.resize(levels);
             for (auto& l : p.levels)
                 if (!str(l.entry) || l.entry.empty() || !places(l.inputs) || !places(l.outputs) || !l.fits(p.inputs.size(), p.outputs.size())) return false;
+        }
+        if (version >= 3) {
+            if (!places(read.load_meter_poses) || read.load_meter_poses.empty() || read.load_meter_poses.size() > 32)
+                return false;
+            auto poses = read.load_meter_poses;
+            std::sort(poses.begin(), poses.end());
+            if (!poses.front() || std::adjacent_find(poses.begin(), poses.end()) != poses.end()) return false;
+            if (read.programs.empty() || std::any_of(read.programs.begin(), read.programs.end(), [](const LawProgram& p) {
+                    return p.inputs.empty() || p.inputs.front().shape.empty(); })) return false;
         }
         *this = std::move(read);
         return true;

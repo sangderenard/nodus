@@ -193,6 +193,32 @@ int main(int argc,char** argv) {
         CHECK(decoded[1].plan.action==(object<0?JourneyAction::approach_node:JourneyAction::approach_object));
         CHECK(!decoded[1].spline.empty() && decoded[1].plan.room==1);
     }
+    crossing.player_journeys=true;
+    MemoryOutputArchive player_card;
+    CHECK(crossing.serialize(player_card));
+    MemoryInputArchive player_card_input(player_card.bytes);
+    Card restored_card;
+    CHECK(restored_card.deserialize(player_card_input) && restored_card.player_journeys && !restored_card.live_pose_backup);
+    Routes player_routes;
+    player_routes.install(std::move(restored_card));
+    PlayerJourneySeat left_seat{},right_seat{};
+    std::ranges::copy(std::string_view("web-left"),left_seat.identity.begin());
+    std::ranges::copy(std::string_view("web-right"),right_seat.identity.begin());
+    left_seat.session=101;
+    right_seat.session=102;
+    FpsPather left(player_routes,{92,1,-1},{-1,1.65,0,1.65},{},{});
+    FpsPather right(player_routes,{92,0,-1},{1,1.65,0,1.65},{},{});
+    std::optional<std::vector<FpsRouteLeg>> left_plan,right_plan;
+    for (int tick=0;tick<100 && (!left_plan||!right_plan);++tick) {
+        if (!left_plan) left_plan=left.step(player_routes);
+        if (!right_plan) right_plan=right.step(player_routes);
+    }
+    CHECK(left_plan && right_plan && left_plan->size()==2 && right_plan->size()==2);
+    PlayerJourneySeat left_reply{},right_reply{};
+    const auto left_route=take_fps_route(pack_fps_route(*left_plan,&left_seat),sizeof(std::uint64_t),&left_reply);
+    const auto right_route=take_fps_route(pack_fps_route(*right_plan,&right_seat),sizeof(std::uint64_t),&right_reply);
+    CHECK(left_route.size()==2 && right_route.size()==2 && left_reply==left_seat && right_reply==right_seat);
+    CHECK(left_route.back().plan.room==1 && right_route.back().plan.room==0);
     Collider partition{};
     partition.minimum={-.1,0.,-2.}; partition.maximum={.1,3.,2.};
     crossing.solids.push_back(partition);
@@ -448,6 +474,22 @@ int main(int argc,char** argv) {
             chair.minimum={first[0]-.1,first[1],first[2]-.1};chair.maximum={first[0]+.1,first[1]+1.,first[2]+.1};
             const auto beside=seated.standing_places(0,desk,WalkActor::eye_height,open,std::span<const Collider>(&chair,1));
             CHECK(!beside.empty() && std::abs(beside.front()[0]-3.)>.1 && std::hypot(beside.front()[0]-3.,beside.front()[2]-3.5)<1.2);
+            auto grip=desk;
+            grip.pose=1;
+            grip.center[1]=.26;
+            const auto unbounded=seated.standing_places(0,grip,WalkActor::eye_height,open);
+            seated.player_journeys=true;
+            seated.object_archive.clear();
+            const auto available=seated.standing_places(0,grip,WalkActor::eye_height,open);
+            CHECK(!available.empty() && available.size()<unbounded.size());
+            for(const auto& feet:available) {
+                const auto arm=grip.center-(feet+Vec{0.,WalkActor::eye_height,0.});
+                CHECK(std::sqrt(dot(arm,arm))<=studio::machines::InventoryPickupRay::max_reach);
+            }
+            grip.center[1]=.024;
+            CHECK(seated.standing_places(0,grip,WalkActor::eye_height,open).empty());
+            grip.pose=0; // Fixed surfaces can still be observed from farther away.
+            CHECK(!seated.standing_places(0,grip,WalkActor::eye_height,open).empty());
         }
         {
             // By its number in the house's list instead of by a click: from behind the rack, to its front.

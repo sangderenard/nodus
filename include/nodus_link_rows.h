@@ -21,6 +21,7 @@
 #include "tool_registry.h"
 
 #include <array>
+#include <charconv>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -28,6 +29,19 @@
 #include <vector>
 
 namespace nodus::link {
+
+// One seat on one graph. The portal derives the graph digest and seat ordinal
+// from the admitted native roster. A player prefix can never name a service link.
+inline bool play_link_name(const std::string& name) {
+    if (!name.starts_with("play-") || name.size() < 39 || name.size() > 48 || name[37] != '-') return false;
+    for (size_t i = 5; i < 37; ++i)
+        if (!(name[i] >= '0' && name[i] <= '9') && !(name[i] >= 'a' && name[i] <= 'f')) return false;
+    if (name[38] == '0' && name.size() != 39) return false;
+    uint32_t seat{};
+    const auto end = name.data() + name.size();
+    const auto parsed = std::from_chars(name.data() + 38, end, seat);
+    return parsed.ec == std::errc{} && parsed.ptr == end;
+}
 
 struct LinkHostConfig {
     std::string id;                 // rows are <id>.control.send/.receive and <id>.bulk.send/.receive
@@ -112,6 +126,8 @@ private:
 enum class EndpointState : int32_t { Waiting = 0, Linked = 1, Closed = 2, Failed = 3 };
 struct EndpointReport {
     EndpointState state = EndpointState::Waiting;
+    LinkId connection{};                    // opaque identity shared by both ends of the current connection
+    Role role = Role::Host;
     uint16_t listen_port = 0;
     uint64_t account = 0;
     LinkStats link;                         // of the current (or last) link
@@ -174,6 +190,9 @@ bool register_link_route(ToolRegistry& registry, const std::string& id, const st
                          std::string* error = nullptr);
 // State and counters of a registered endpoint (by the id given at registration).
 bool link_endpoint_report(const std::string& id, EndpointReport* out);
+// Only the authenticated host console grants a play link. No lease is serialized.
+bool arm_play_link(const std::string& id, const LinkId& link, uint64_t account, uint64_t expires_at, bool renew);
+bool disarm_play_link(const std::string& id, const LinkId& link);
 // The most bytes of tensors a link holds each way (EndpointReport::buffer_out, buffer_in), while it runs.
 bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in);
 bool set_link_options(const std::string& id, const LinkOptions& options);

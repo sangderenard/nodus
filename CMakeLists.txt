@@ -442,6 +442,7 @@ add_library(nodus_tensor_core SHARED
   # generic_object: one C++ shell type any foreign class becomes, filled from
   # a transportable schema -- no per-class codegen, no SSA class table.
   src/generic_object.cpp
+  src/text_adventure.cpp
   # table_object: a stateful table's object (one per table, shared by its rows), the storage generic_object's fields
   # take. One copy, here, for the canvas and the generic object alike.
   src/table_object.cpp
@@ -2668,6 +2669,32 @@ add_executable(test_generic_object
 target_link_libraries(test_generic_object PRIVATE nodus_tensor_core)
 target_compile_features(test_generic_object PRIVATE cxx_std_20)
 add_test(NAME generic_object_test COMMAND test_generic_object)
+
+add_executable(text_adventure_test tests/text_adventure_test.cpp)
+target_link_libraries(text_adventure_test PRIVATE nodus_tensor_core)
+target_compile_features(text_adventure_test PRIVATE cxx_std_20)
+add_test(NAME text_adventure_test COMMAND text_adventure_test)
+
+target_sources(text_adventure_io PRIVATE src/text_adventure.cpp)
+target_compile_features(text_adventure_io PRIVATE cxx_std_20)
+target_compile_definitions(text_adventure_io PRIVATE NOMINMAX)
+
+add_executable(text_adventure_menu_test tests/text_adventure_menu_test.cpp
+  module_library/source/tools/text_adventure_io.cpp module_library/source/tools/house/house_map.cpp
+  module_library/source/tools/house/walk_world.cpp module_library/source/tools/house/object_store.cpp)
+target_include_directories(text_adventure_menu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(text_adventure_menu_test PRIVATE nodus_tensor_core)
+target_compile_features(text_adventure_menu_test PRIVATE cxx_std_20)
+target_compile_definitions(text_adventure_menu_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME text_adventure_menu_test COMMAND text_adventure_menu_test)
+
+add_executable(nodus_text_adventure_lay tools/text_adventure_lay.cpp src/frame_tensor_packet_tool.cpp
+  module_library/source/tools/house/walk_world.cpp)
+target_include_directories(nodus_text_adventure_lay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(nodus_text_adventure_lay PRIVATE nodus_headless nodus_tensor_core)
+target_compile_features(nodus_text_adventure_lay PRIVATE cxx_std_20)
+target_compile_definitions(nodus_text_adventure_lay PRIVATE NOMINMAX)
 
 # A frontend-emitted GraphIR script executed through the registered
 # abstract_tensor tool vocabulary, checked against source-ecosystem values.

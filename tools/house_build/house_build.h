@@ -15,6 +15,7 @@
 // there is one definition of every format.
 #include "nodus_headless_abi.h"
 #include "tool_api.h"
+#include "house/map_region.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -72,6 +73,7 @@ struct HouseBuild {
     void check_places() const;
     std::string map_identity;
     std::map<std::string, std::string> placement_rooms;
+    studio::machines::MapRegions regions, placement_bounds;
     std::vector<std::string> machine_capsules;
     void read_places();
     std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
@@ -210,6 +212,7 @@ void carry_power(HouseBuild&, Carry&, bool restore);
 void carry_paddles(HouseBuild&, Carry&, bool restore);
 
 void build_machines(HouseBuild&);       // map_machine / map_place / map_seed / map_read: the map and the House
+void build_map_machine(HouseBuild&);    // the authored map machine in the current map root
 void build_compute(HouseBuild&);        // map_compute_*, map_resident_*, video matrix, displays, slime, phong
 void build_power(HouseBuild&);          // estate backbone (map_mv_*), house power, plant, generator, energy controller
 void build_outdoors(HouseBuild&);       // heavens, pond, ground, irrigation, terrain
@@ -222,6 +225,7 @@ void build_plants(HouseBuild&);         // map_plants: object tables of growing 
 void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
 void build_play_boundary(HouseBuild&);  // the map's native player controls and video transport
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
+void build_player_state(HouseBuild&);   // map register and inventory for a map with authored player seats
 void build_fabricators(HouseBuild&);    // each fabricator's output row: finished jobs become units, cabled to the register and inventory
 void build_records(HouseBuild&);        // the records cabinet: units and stock filed in a database of catalogue rows; the register cabled to it
 void build_outdoors_cards(HouseBuild&);  // the cables to the outdoor machines' cabled card sockets, once all is laid

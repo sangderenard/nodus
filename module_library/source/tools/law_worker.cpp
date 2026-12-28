@@ -13,6 +13,7 @@
 #include "nodus_work_records.h"
 #include "platform_library.h"
 #include "value_types.h"
+#include "house/pose_change.h"
 
 #include <algorithm>
 #include <chrono>
@@ -95,6 +96,8 @@ public:
         laws_.clear();
         stop_ = false;
         running_ = 0;
+        load_samples_.clear();
+        last_segments_ = -1;
     }
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
@@ -108,10 +111,12 @@ public:
     }
     int32_t port_count() const override { return 0; }
     ToolPortSpec port_spec(int32_t) const override { return {}; }
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return settings_.load_meter_poses.empty() ? 2 : 3; }
     ToolRowPort row_port(int32_t i) const override {
         if (i == 0) return {ToolPortKind::Argument, 0.f, .5f, "orders", 8};
         if (i == 1) return {ToolPortKind::Return, 1.f, .5f, "results", 8};
+        if (i == 2 && !settings_.load_meter_poses.empty())
+            return {ToolPortKind::Return, 1.f, .8f, "batch load LEDs", 8};
         return {};
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -126,6 +131,7 @@ public:
             const size_t held = pending_.size() + running_ + finished_.size();
             room = held < settings_.pending ? settings_.pending - held : 0;
         }
+        meter(*ports);
         std::vector<uint64_t> taken;
         for (uint64_t h = 0; taken.size() < room; h = 0) {
             size_t got = 0;
@@ -141,6 +147,32 @@ public:
     }
 
 private:
+    using Clock = std::chrono::steady_clock;
+    void meter(const ToolRowPortAccess& ports) {
+        const auto& poses = settings_.load_meter_poses;
+        if (poses.empty() || !ports.can_publish || !ports.can_publish(ports.host, 2, 1)) return;
+        uint64_t capacity = 0;
+        for (const auto& spec : settings_.programs) capacity = std::max(capacity, spec.inputs.front().shape.front());
+        if (!capacity) return;
+        int lit = 0;
+        {
+            std::lock_guard lock(mutex_);
+            const auto cutoff = Clock::now() - std::chrono::seconds(2);
+            while (!load_samples_.empty() && load_samples_.front().first <= cutoff) load_samples_.pop_front();
+            double sum = 0;
+            for (const auto& sample : load_samples_) sum += sample.second;
+            if (!load_samples_.empty()) lit = int(std::ceil(poses.size() * sum / (load_samples_.size() * double(capacity))));
+        }
+        if (lit == last_segments_) return;
+        using namespace studio::machines;
+        const std::array<float,16> visible{1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        std::vector<PoseChange> changes;
+        for (size_t i=0; i<poses.size(); ++i)
+            changes.push_back({poses[i],pose_multiply,int(i) < lit ? visible : pose_hidden()});
+        const auto token = pose_changes_tensor(std::move(changes));
+        if (token && ports.publish(ports.host, 2, &token, sizeof(token))) last_segments_ = lit;
+        else if (token) nodus_tensor_destroy(token);
+    }
     void start() {
         for (const auto& p : settings_.programs) {
             auto law = std::make_unique<Law>();
@@ -179,6 +211,11 @@ private:
         out.id = item.id;
         const auto began = std::chrono::steady_clock::now();
         out.status = call(item, out);
+        if (!out.status && !settings_.load_meter_poses.empty()) {
+            std::lock_guard lock(mutex_);
+            load_samples_.emplace_back(Clock::now(), laws_.at(item.definition)->spec.inputs.front().shape.front());
+            if (load_samples_.size() > 4096) load_samples_.pop_front();
+        }
         if (out.status) out.state.clear();
         out.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
         const auto answer = nodus::link::encode_outputs(out);
@@ -223,6 +260,8 @@ private:
     std::deque<uint64_t> pending_, finished_;
     size_t running_ = 0;
     bool stop_ = false;
+    std::deque<std::pair<Clock::time_point,uint64_t>> load_samples_;
+    int last_segments_ = -1;
 };
 
 }  // namespace

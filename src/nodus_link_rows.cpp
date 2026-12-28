@@ -348,6 +348,19 @@ bool link_endpoint_report(const std::string& id, EndpointReport* out) {
     return true;
 }
 
+bool arm_play_link(const std::string& id, const LinkId& link, uint64_t account, uint64_t until, bool renew) {
+    auto ep = find_endpoint(id);
+    if (!ep || !play_link_name(id)) return false;
+    std::lock_guard<std::mutex> lock(ep->mutex());
+    return ep->arm_play(link, account, until, renew);
+}
+bool disarm_play_link(const std::string& id, const LinkId& link) {
+    auto ep = find_endpoint(id);
+    if (!ep || !play_link_name(id)) return false;
+    std::lock_guard<std::mutex> lock(ep->mutex());
+    return ep->disarm_play(link);
+}
+
 bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in) {
     auto ep = find_endpoint(id);
     if (!ep) return false;

@@ -16,6 +16,7 @@
 // BIOS rows: none. The start prep of each of these (the occupants' seat, the class columns, the inventory's starting
 // fields) is the data of its table or the settings of its row, laid here once.
 #include "house_build.h"
+#include "player_permissions.h"
 
 #include "house/board_controls.h"
 #include "nodus_shell_contract.h"
@@ -48,6 +49,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -237,6 +239,7 @@ void lay_house_map(HouseBuild& h) {
     const auto seat = map_seat(h);
     std::uint64_t capacity{}, identity_bytes{};
     std::int64_t floors{};
+    const bool retain_inventory_on_disconnect = h.has("map_retain_player_inventory");
     {
         auto lines = h.lines_of("map_occupancy");
         if (lines.size() != 1) throw std::runtime_error("The house declares more than one occupancy");
@@ -281,7 +284,27 @@ void lay_house_map(HouseBuild& h) {
     }
     map_settings.circulation_enabled=h.has("map_avatar_circulation_law");
     const auto browser_source=live_browser_source(h);
-    map_settings.keyed_live_actors=!browser_source.empty();
+    map_settings.player_journeys = h.has("map_player_journeys");
+    map_settings.keyed_live_actors=!browser_source.empty()||map_settings.player_journeys;
+    if (map_settings.keyed_live_actors && h.has("map_player_seat_board")) {
+        auto& limits = map_settings.seat_limits.emplace();
+        limits.reserved = 0;
+        std::set<std::string> boards;
+        for (auto& line : h.lines_of("map_player_seat_board")) {
+            std::string board;
+            std::uint32_t reserved{}, public_seats{};
+            if (!(line >> std::quoted(board) >> reserved >> public_seats) || board.empty() ||
+                reserved > 255 || public_seats > 255 || !boards.insert(board).second)
+                throw std::runtime_error("Invalid player machine seat switches");
+            limits.reserved += reserved;
+            limits.public_seats += public_seats;
+        }
+        if (std::uint64_t(limits.reserved) + limits.public_seats > capacity - occupants.size())
+            throw std::runtime_error("The map register has fewer player slots than its fitted player machines");
+    }
+    if (retain_inventory_on_disconnect && !map_settings.keyed_live_actors)
+        throw std::runtime_error("Retained player inventory needs identity-keyed seats");
+    map_settings.retain_inventory_on_disconnect = retain_inventory_on_disconnect;
     if(map_settings.keyed_live_actors) {
         const auto& spawn=occupants[local];map_settings.keyed_spawn_eye=spawn.eye;
         std::int64_t room=0;
@@ -324,14 +347,29 @@ void lay_house_map(HouseBuild& h) {
         if(map.size()!=1||walkers.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip))||!(walkers.front()>>std::quoted(walker)))
             throw std::runtime_error("Live browser actor needs native map and walker");
         const auto source="@"+circuit+"/"+chip+".house_map:";
+        if (map_settings.player_journeys) {
+            const auto card=walker.substr(0,walker.rfind('.'))+".pather";
+            const int input=studio::machines::map_console::pins+22+2*int(map_settings.learning_actors.size());
+            port_in(seat.canvas,"player_destination",seat.table,row,input,packets(sizeof(studio::machines::MapPlayerJourney),8));
+            h.cable(source+"player journey request > @"+card+".pather:player journey request",
+                "bytes "+std::to_string(sizeof(studio::navigation::PlayerJourneyRequest))+" slots 8 empty skip");
+        }
         if(!map_settings.circulation_enabled)
             h.cable(source+"actor admission > @"+walker+".walk_collide:edits","bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 32 empty skip");
-        h.cable(source+"keyed actor camera > @"+browser_source+".browser_phong_preview_source:keyed actor camera",
-            "bytes "+std::to_string(sizeof(studio::machines::MapActorMovement))+" slots 8 empty skip");
-        auto recorders=h.lines_of("map_video_lab_vcr");std::string recorder;
-        if(recorders.size()!=1||!(recorders.front()>>std::quoted(recorder)))throw std::runtime_error("Live browser return needs its existing recorder");
-        h.cable(source+"recorded mode anchor > @"+recorder+"/Remote decision.remote_session:recorded mode anchor",
-            "bytes "+std::to_string(sizeof(studio::machines::RecordedModeAnchor))+" slots 4 empty skip");
+        if (!browser_source.empty()) {
+            h.cable(source+"keyed actor camera > @"+browser_source+".browser_phong_preview_source:keyed actor camera",
+                "bytes "+std::to_string(sizeof(studio::machines::MapActorMovement))+" slots 8 empty skip");
+            auto recorders=h.lines_of("map_video_lab_vcr");std::string recorder;
+            if(recorders.size()!=1||!(recorders.front()>>std::quoted(recorder)))throw std::runtime_error("Live browser return needs its existing recorder");
+            h.cable(source+"recorded mode anchor > @"+recorder+"/Remote decision.remote_session:recorded mode anchor",
+                "bytes "+std::to_string(sizeof(studio::machines::RecordedModeAnchor))+" slots 4 empty skip");
+        } else {
+            const int output=studio::machines::map_console::pins+19+2*int(map_settings.learning_actors.size());
+            port_out(seat.canvas,"player_movement",seat.table,row,output,packets(sizeof(studio::machines::MapActorMovement),16));
+            if (!h.has("map_video_lab_vcr"))
+                port_in(seat.canvas,"player_control_event",seat.table,row,studio::machines::map_console::pins+10,
+                    packets(sizeof(studio::machines::MapPlaybackEvent),32));
+        }
     }
     for (int pin = 0; pin < studio::machines::map_console::pins; ++pin)
         port_in(seat.canvas, kConsolePins[pin], seat.table, row, pin, packets(sizeof(std::int64_t), 2));
@@ -517,8 +555,10 @@ void lay_objects(HouseBuild& h) {
     // "<the Blueprint's machine>/<layer>".
     const auto owner = store_board.substr(0, store_board.rfind('/'));
     if (owner.size() == store_board.size()) throw std::runtime_error("The interior design layer has no Blueprint: " + store_board);
-    auto* blueprint = machine_canvas(h, owner);
-    auto* objects = h.machine(blueprint, store_board);
+    const bool library = h.has("map_player_journeys");
+    auto* holder = library ? h.machine(machine_canvas(h,h.map_identity),owner) : machine_canvas(h, owner);
+    auto* objects = h.machine(holder, store_board);
+    studio::machines::ObjectStoreSettings directory_settings{};
 
     for (auto& cls : classes) {
         const auto text = read_text(h.packaged("objects/" + std::to_string(cls.index) + ".class"));
@@ -541,6 +581,7 @@ void lay_objects(HouseBuild& h) {
         settings.bytes = layout.bytes;
         for (const auto& f : layout.fields) settings.fields.push_back({f.name, f.count, f.itemsize, f.offset, false});
         h.row(objects, cls.table, "object_class", saved(settings));
+        if (library) directory_settings.instance_classes.push_back(settings);
     }
     // The sky: the heavens' object, its three fields fed by the heavens' boards (their cables are the house's).
     if (h.has("map_heavens")) {
@@ -584,8 +625,12 @@ void lay_objects(HouseBuild& h) {
     std::memcpy(column(objects, directory, "names", std::max<std::size_t>(path_bytes.size(), 1), "uint8"),
                 path_bytes.data(), path_bytes.size());
     const int next = h.power_board(objects, directory, always_on(), {});
-    const int store = h.row(objects, directory, "object_store",
-                            saved(studio::machines::ObjectStoreSettings{static_cast<std::uint32_t>(classes.size())}));
+    directory_settings.classes = static_cast<std::uint32_t>(classes.size());
+    const int store = h.row(objects, directory, "object_store", saved(directory_settings));
+    if (library) {
+        port_in(objects,"instance_query",directory,store,2,packets(sizeof(studio::machines::ObjectInstanceQuery),4));
+        port_out(objects,"instance_reply",directory,store,3,tensors(4));
+    }
     (void)next; (void)store;
     {
         std::set<std::string> paths;
@@ -596,7 +641,8 @@ void lay_objects(HouseBuild& h) {
     // the house, invisible: they exist and carry, and are never drawn. Orders reach a class from the machines that move
     // its objects, not from the layer.
     for (const auto& cls : classes)
-        h.cable("@" + h.identity(objects, cls.table) + ".*:changes > " + directory_at + ".*:class changes",
+        h.cable("@" + h.identity(objects, cls.table) + ".*:changes > " + directory_at + ".*:class changes" +
+                (library ? " " + std::to_string(cls.index) : std::string{}),
                 "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible");
     // The authored cable owns the contract when present. Older property
     // exports have no declaration, so lay their original default connection.
@@ -858,6 +904,7 @@ void lay_inventory(HouseBuild& h) {
         throw std::runtime_error("Invalid House Map Server inventory board");
 
     studio::machines::InventoryConfig config;
+    const PlayerPermissions permissions(h.lines_of("map_player_rack"),h.lines_of("map_player_permission"));
     config.width = width;
     config.actors = actors;
     config.revisions.assign(items, {});
@@ -865,6 +912,7 @@ void lay_inventory(HouseBuild& h) {
     config.workpieces.assign(items, false);
     config.fixed_bins.assign(items, false);
     config.portable.assign(items, false);
+    config.guest_actions.assign(items,0);
     std::size_t occupant{};
     for (auto& row : h.lines_of("map_occupant")) {
         std::string identity, room;
@@ -886,6 +934,15 @@ void lay_inventory(HouseBuild& h) {
         config.workpieces[i] = part.workpiece;
         config.fixed_bins[i] = part.output_bin && !part.chassis;
         config.portable[i] = part.portable;
+        // A fastener, chassis or installed component cannot become guest
+        // equipment by adding a grant for its visible label.
+        if (!part.chassis && !part.bench_parent && !part.cover && !part.requires_tool &&
+            (part.portable || part.tool || part.output_item) && config.pickup_targets.contains(i)) {
+            using Access = studio::machines::InventoryConfig;
+            if (permissions.permits(part.identity,"pickup")) config.guest_actions[i] |= Access::pickup;
+            if (permissions.permits(part.identity,"hold")) config.guest_actions[i] |= Access::hold;
+            if (permissions.permits(part.identity,"fire")) config.guest_actions[i] |= Access::fire;
+        }
         if (part.game_item) config.game_items.emplace(i,*part.game_item);
         if (part.identity == "freight_hall/shell/freight-hall-shell.lift_key") {
             if (!part.portable || !config.pickup_targets.contains(i) || config.lift_key)
@@ -947,6 +1004,38 @@ void lay_inventory(HouseBuild& h) {
     }
     config.mount_revisions = std::move(mount_revisions);
 
+    const auto add_fixed_target = [&](std::size_t item) {
+        const auto& part = parts[item];
+        const auto finite = [](double value) { return std::isfinite(value); };
+        if (part.pose <= 0 || !finite(part.radius) || !std::ranges::all_of(part.center,finite) ||
+            !std::ranges::all_of(part.normal,finite) ||
+            std::ranges::none_of(part.normal,[](double value) { return value != 0.; }) ||
+            std::ranges::count(parts,part.pose,&Part::pose) != 1 ||
+            std::ranges::count(parts,part.identity,&Part::identity) != 1 ||
+            !config.pickup_targets.emplace(item,studio::machines::InventoryPickupTarget{
+                part.pose,part.center,part.normal,part.radius}).second)
+            throw std::runtime_error("Invalid fixed inventory seat: " + part.identity);
+    };
+    for (auto& record : h.lines_of("inventory_fixed_service")) {
+        std::size_t cover{};
+        std::string wrench;
+        if (!(record >> cover >> std::quoted(wrench)) || cover >= items || !parts[cover].cover ||
+            parts[cover].output_item || !parts[cover].bench_parent || parts[cover].release.empty() ||
+            !studio::machines::inventory_service_revision(wrench) ||
+            !config.fixed_service.emplace(cover,wrench).second)
+            throw std::runtime_error("Invalid fixed inventory cover or wrench revision");
+        if (record >> std::ws && !record.eof()) throw std::runtime_error("Extra fixed inventory service fields");
+        const auto& chassis = parts[*parts[cover].bench_parent];
+        if (chassis.portable || chassis.output_item)
+            throw std::runtime_error("A fixed inventory chassis cannot be portable");
+        add_fixed_target(cover);
+        for (auto bolt : parts[cover].release) {
+            if (parts[bolt].portable || parts[bolt].output_item || parts[bolt].tool || parts[bolt].lead)
+                throw std::runtime_error("Invalid fixed cover bolt: " + parts[bolt].identity);
+            add_fixed_target(bolt);
+        }
+    }
+
     // What the fields hold at the start (the shell sent these to the board as its first load): the tool kinds, what
     // requires a tool, what is fitted at the start (covers, front-panel boards, the HAL chip, the Slime card) and what
     // a pickup bin has already released.
@@ -1003,6 +1092,17 @@ void lay_inventory(HouseBuild& h) {
     }
     const int row = h.row(server, table, "inventory", settings);
     port_in(server, "inventory_order", table, row, 0, packets(sizeof(studio::machines::InventoryOrder), 64));
+    if (!config.fixed_service.empty()) {
+        port_in(server, "inventory_service_order", table, row, 20, packets(sizeof(studio::machines::InventoryServiceOrder), 64));
+        if(h.has("map_player_journeys")) {
+            auto boards=h.lines_of("map_walk_board");
+            std::string walker;
+            if(boards.size()!=1 || !(boards.front()>>std::quoted(walker)))
+                throw std::runtime_error("Fitted service needs the player walker");
+            h.cable("@"+walker+".walk_collide:player service use > @"+board+".inventory:inventory_service_order",
+                    "bytes "+std::to_string(sizeof(studio::machines::InventoryServiceOrder))+" slots 64 empty skip");
+        }
+    }
     // The number keys: the player's Game I/O chip (build_offices, laid before) chooses the slot.
     for (auto& reader : h.lines_of("map_joystick_reader")) {
         std::string stick, io;
@@ -1011,7 +1111,7 @@ void lay_inventory(HouseBuild& h) {
                 "bytes " + std::to_string(sizeof(studio::machines::InventoryOrder)) + " slots 8 empty skip");
     }
     // A browser player's: the map, which admits them, says which slot they chose, and when they have left.
-    if (const auto map = map_register(h); !map.empty() && !live_browser_source(h).empty())
+    if (const auto map = map_register(h); !map.empty() && (!live_browser_source(h).empty()||h.has("map_player_journeys")))
         h.cable("@" + map + ".house_map:inventory order > @" + board + ".inventory:inventory_order",
                 "bytes " + std::to_string(sizeof(studio::machines::InventoryOrder)) + " slots 32 empty skip");
     // The head's hotbar, on its stream (build_offices, laid before): whose slots it watches in, those slots out.
@@ -1058,7 +1158,7 @@ void lay_inventory(HouseBuild& h) {
     }
     // The parts out of the room (in a hand, a cover off its seat): the pose extra for the raster (port 36), from the
     // inventory's second state pin.
-    if (const auto raster = h.raster_board(); !raster.empty()) {
+    if (const auto raster = h.raster_board(); !raster.empty() || !config.fixed_service.empty()) {
         studio::machines::InventoryPosesSettings poses;
         for (std::size_t i=0;i<parts.size();++i) {
             const auto& part=parts[i];
@@ -1085,7 +1185,10 @@ void lay_inventory(HouseBuild& h) {
         h.power_board(server, poses_table, always_on(), {});
         const int poses_row = h.row(server, poses_table, "inventory_poses", saved(poses));
         wire(server, {table, board_port(row, 5), poses_table, board_port(poses_row, 0)}, tensors(2, 2), "the inventory's parts");
-        h.cable("@Inventory poses.inventory_poses:1 > @" + raster + ".phong_raster:36", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        if (!raster.empty())
+            h.cable("@Inventory poses.inventory_poses:1 > @" + raster + ".phong_raster:36", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        else
+            port_out(server,"inventory_pose_changes",poses_table,poses_row,1,tensors(2,2));
         for (auto& line : h.lines_of("map_view_rack")) {
             std::string camera;
             if (line >> std::quoted(camera) && !camera.empty())
@@ -1528,7 +1631,8 @@ void lay_control_desk(HouseBuild& h) {
     const auto from_walker="@"+walker+".walk_collide:pickup ray";
     const auto to_inventory="@"+inventory+".inventory:aimed pickup";
     const auto to_walker="@"+walker+".walk_collide:unclaimed use";
-    const bool actor_uses=((h.pather_installed()&&h.has("map_video_lab_vcr"))||h.has("map_avatar_learning"))&&h.has("map_occupancy")&&!walker.empty();
+    const bool actor_uses = ((h.pather_installed() && h.has("map_video_lab_vcr")) ||
+        h.has("map_avatar_learning") || h.has("map_player_journeys")) && h.has("map_occupancy") && !walker.empty();
     const auto actor_contract="bytes "+std::to_string(sizeof(studio::machines::ActorUseRay))+" slots 8 empty skip";
     const auto actor_from="@"+walker+".walk_collide:actor use ray";
     const auto actor_inventory="@"+inventory+".inventory:actor pickup";
@@ -1672,6 +1776,7 @@ void lay_control_desk(HouseBuild& h) {
     const std::array<std::string,5> camera_actions{"lens","focus","iris","back","finder"};
     const std::array<std::string,6> light_source_actions{"source_select","source_adjust","source_falloff","source_priority","source_group","source_all"};
     const std::array<std::string,6> blueprint_actions{"map","reference","previous","next","publish","wall"};
+    const PlayerPermissions permissions(h.lines_of("map_player_rack"),h.lines_of("map_player_permission"));
     for (auto& line : h.lines_of("face_control")) {
         std::string owner,identity,label,machine,action;
         bool drag{};
@@ -1680,6 +1785,7 @@ void lay_control_desk(HouseBuild& h) {
         const auto found=sheet_boards.find(owner);
         ControlFace face;
         face.field=action; face.board=-1;
+        face.guest_allowed=!permissions.fitted(owner)&&permissions.permits(identity,action);
         if (found!=sheet_boards.end() && !drag && (action=="start" || action=="pause" || action=="select"))
             face.board=found->second;
         else if (machine=="dyno_cell_chip:dyno_cell" && dyno_board>=0)
@@ -2011,6 +2117,13 @@ void cable_avatar_learning(HouseBuild& h) {
         h.cable(walk + identity + " receipt > " + control + "actor receipt",
                 "bytes " + std::to_string(sizeof(studio::WalkReceipt)) + " slots 1 empty skip");
     }
+}
+
+void build_player_state(HouseBuild& h) {
+    lay_house_map(h);
+    lay_objects(h);
+    lay_inventory(h);
+    lay_control_desk(h);
 }
 
 void build_objects(HouseBuild& h) {
