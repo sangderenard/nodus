@@ -35,7 +35,7 @@ public:
     // No settings (magic 'HSDI', version 1): the row is its ports.
     bool serialize(OutputArchive& out) const override { house::Writer w{out}; return house::open_settings(w,house::magic("HSDI"),1); }
     bool deserialize(InputArchive& in) override { house::Reader r{in}; return house::open_settings(r,house::magic("HSDI"),1); }
-    const char* name_cstr() const noexcept override { return "A/V dish receiver"; }
+    const char* name_cstr() const noexcept override { return "SDL input decoder"; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double,HostAPI&) override {}

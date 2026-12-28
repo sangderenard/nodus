@@ -862,7 +862,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber", "map_phong_target_fps",
-        "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
+        "map_cable", "map_joystick_reader", "map_av_dish", "map_wired_head", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf", "map_place", "map_placement_bounds", "map_inventory_board", "inventory_part", "inventory_portable",
         "map_hidden_pose",
         "map_blank_service_rack", "map_blank_power", "map_surface", "map_spawn",
@@ -877,6 +877,41 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     if (build.lines.count("surface") != 1 || build.lines.count("map_machine") != 1 ||
         build.lines.count("map_walk_board") != 1)
         throw std::runtime_error("A blank map needs one support surface and one Walk / Collide board");
+
+    const bool wired = build.has("map_wired_head");
+    if (wired && (build.lines.count("map_wired_head") != 1 || !build.has("map_native_head_peer") ||
+                  !build.has("map_blank_service_rack") || build.has("map_av_dish")))
+        throw std::runtime_error("A Blank wired head needs its fitted service rack and a native peer");
+    if (build.has("map_blank_service_rack")) {
+        std::set<std::string> fitted;
+        for (auto& record : build.lines_of("map_placement_bounds")) {
+            std::string machine;
+            if (record >> std::quoted(machine)) fitted.insert(std::move(machine));
+        }
+        for (const char* key : {"map_compute_board", "map_video_matrix"}) {
+            for (auto& record : build.lines_of(key)) {
+                std::string machine;
+                if (!(record >> std::quoted(machine)) || !fitted.contains(machine))
+                    throw std::runtime_error("Blank render rack has no fitted machine for " + machine);
+            }
+        }
+        if (wired) {
+            auto readers = build.lines_of("map_joystick_reader");
+            std::string reader, io;
+            if (readers.size() != 1 || !(readers.front() >> std::quoted(reader) >> std::quoted(io)) ||
+                !fitted.contains(reader.substr(0,reader.rfind('/'))) ||
+                !fitted.contains(io.substr(0,io.rfind('/'))) || build.lines.count("map_video_matrix") != 1)
+                throw std::runtime_error("A Blank wired head needs fitted Game I/O, Joystick Reader, and Video Mixer");
+        }
+        for (auto& record : build.lines_of("map_compute_fiber")) {
+            std::string writer, reader, output, input, cable;
+            int slots{};
+            if (!(record >> std::quoted(writer) >> std::quoted(reader) >> slots >>
+                  std::quoted(output) >> std::quoted(input) >> std::quoted(cable)) ||
+                cable.empty() || !fitted.contains(cable.substr(0, cable.rfind('/'))))
+                throw std::runtime_error("Blank render rack has no fitted fiber from " + writer + " to " + reader);
+        }
+    }
 
     const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)>
         root(nodus_headless_create(), nodus_headless_destroy);

@@ -1188,11 +1188,25 @@ void lay_game_events(HouseBuild& h) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The Joystick Reader, the Game I/O controller chip, the Antenna Driver's receiver and transmitter, on the walker's canvas.
+std::string wired_head_input(HouseBuild& h) {
+    auto readers = h.lines_of("map_joystick_reader");
+    if (readers.size() != 1) throw std::runtime_error("A wired head needs one Game I/O board");
+    word(readers.front(), "Joystick Reader board");
+    return word(readers.front(), "Game I/O board");
+}
+
+std::string wired_head_display(HouseBuild& h) {
+    auto matrices = h.lines_of("map_video_matrix");
+    if (matrices.size() != 1) throw std::runtime_error("A wired head needs one Video Mixer");
+    return word(matrices.front(), "Video Mixer");
+}
+
+// The player input chips and, where fitted, the radio path.
 void lay_player_controls(HouseBuild& h) {
     auto readers = h.lines_of("map_joystick_reader");
     auto antennas = h.lines_of("map_antenna_driver");
     auto dishes = h.lines_of("map_av_dish");
+    const bool wired = h.has("map_wired_head");
     if (readers.empty() && antennas.empty() && dishes.empty()) return;
     if (dishes.size()>1 || antennas.size()>1) throw std::runtime_error("Expected one A/V dish and radio mast");
     auto machines = h.lines_of("map_walk_board");
@@ -1236,18 +1250,21 @@ void lay_player_controls(HouseBuild& h) {
         auto walk = h.lines_of("map_walk_board");
         if (walk.empty()) throw std::runtime_error("The Joystick Reader needs the Walk / Collide board");
         const auto walk_board = word(walk[0], "Walk / Collide board");
-        const int reader = h.table(canvas, reader_board);
-        h.table_class(canvas, reader, with_power(studio::machines::joystick_schema));
+        const auto reader_machine = wired ? machine_of(h,h.place_parent(reader_board),owner_of(reader_board)) : walker;
+        const auto io_machine = wired ? machine_of(h,h.place_parent(io_board),owner_of(io_board)) : walker;
+        auto* io_canvas = io_machine.canvas;
+        const int reader = h.table(reader_machine.canvas, reader_board);
+        h.table_class(reader_machine.canvas, reader, with_power(studio::machines::joystick_schema));
         FieldInitSettings select;
         select.set_one<std::int64_t>("select", 1);
-        h.power_board(canvas, reader, always_on(), {{"field_init", saved(select)}});
-        h.row(canvas, reader, "joystick_reader");
+        h.power_board(reader_machine.canvas, reader, always_on(), {{"field_init", saved(select)}});
+        h.row(reader_machine.canvas, reader, "joystick_reader");
         // The controller chip shares the Game I/O AI receiver's board when it names the same one.
         bool shared = false;
-        const int io = table_of(h, canvas, io_board, &shared);
+        const int io = table_of(h, io_canvas, io_board, &shared);
         if (!shared) {
-            h.table_class(canvas, io, classed("GameIo"));
-            h.power_board(canvas, io, always_on(), {});
+            h.table_class(io_canvas, io, classed("GameIo"));
+            h.power_board(io_canvas, io, always_on(), {});
         }
         studio::machines::GameControllerSettings controller;
         std::uint64_t occupant{};
@@ -1257,11 +1274,11 @@ void lay_player_controls(HouseBuild& h) {
             if(line>>std::quoted(identity)>>std::quoted(room)>>local&&local)controller.player=occupant;
             ++occupant;
         }
-        const int controller_row=h.row(canvas, io, "game_controller", saved(controller));
+        const int controller_row=h.row(io_canvas, io, "game_controller", saved(controller));
         auto camera=h.lines_of("map_view_rack");
         if(!camera.empty()) {
-            if(!h.has("map_native_head_peer"))port_in(canvas,nodus_shell_wheel,io,contact(controller_row,5),fifo(sizeof(double),8));
-            if(!nodus_headless_set_port_empty(canvas,io,contact(controller_row,5),nodus::kPortEmptySkip))
+            if(!h.has("map_native_head_peer"))port_in(io_canvas,nodus_shell_wheel,io,contact(controller_row,5),fifo(sizeof(double),8));
+            if(!nodus_headless_set_port_empty(io_canvas,io,contact(controller_row,5),nodus::kPortEmptySkip))
                 throw std::runtime_error("Cannot set optional wheel input");
             h.cable("@"+io_board+".game_controller:player lens > @"+word(camera.front(),"camera")+".rack_camera:player lens",
                     cable_text(sizeof(studio::signals::LensAdjustment),4)+" empty skip");
@@ -1274,10 +1291,11 @@ void lay_player_controls(HouseBuild& h) {
 
         // The Antenna Driver's receiver: its own table, Free, so it runs whenever a dump reaches it. Its one input is the
         // shell contract's input port; its four wires go to the boards that plug into them.
-        const std::string sdl_name = antenna.empty() ? std::string("SDL Input") : antenna + "/receiver";
-        auto* canvas=radio.canvas;
+        const std::string sdl_name = wired ? io_board + "/wired input" :
+            antenna.empty() ? std::string("SDL Input") : antenna + "/receiver";
+        auto* canvas=wired ? io_canvas : radio.canvas;
         const int sdl = h.table(canvas, sdl_name);
-        h.table_class(canvas, sdl, classed(dishes.empty()?"AntennaReceiver":"AvDishReceiver"));
+        h.table_class(canvas, sdl, classed(wired?"WiredHeadInput":dishes.empty()?"AntennaReceiver":"AvDishReceiver"));
         h.power_board(canvas, sdl, always_on(), {});
         const int sdl_row = h.row(canvas, sdl, "sdl_input");
         if(!h.has("map_native_head_peer"))
@@ -1295,6 +1313,10 @@ void lay_player_controls(HouseBuild& h) {
         h.cable("@" + sdl_name + ".*:pad 2 > @" + reader_board + ".*:pad 2", pad);
         h.cable("@" + reader_board + ".*:control > @" + io_board + ".*:input B", control);
         h.cable("@" + io_board + ".*:control > @" + walk_board + ".*:player control", control);
+        if (wired) {
+            refresh(reader_machine);
+            refresh(io_machine);
+        }
     }
 
     if (!antenna.empty()) {
@@ -1694,13 +1716,18 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if (const auto board=go_to_board(h); !board.empty()) lay_go_to(h,canvas,board);
     auto dishes=h.lines_of("map_av_dish");
     auto masts=h.lines_of("map_antenna_driver");
-    if(dishes.empty() && masts.empty())throw std::runtime_error("Native device peer needs an A/V antenna");
-    const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
-    head_stream(h,canvas,"Native head input",device_port(h,head_input_port),sizeof(NodusShellInputV2),false,false,false,true);
+    const bool wired = h.has("map_wired_head");
+    if (!wired && dishes.empty() && masts.empty()) throw std::runtime_error("Native device peer needs an A/V antenna");
+    const auto av = wired ? std::string{} : word(dishes.empty() ? masts.front() : dishes.front(), "A/V antenna");
+    const auto io = wired ? wired_head_input(h) : std::string{};
+    const auto input = wired ? machine_of(h, h.place_parent(io), owner_of(io)) : Machine{};
+    head_stream(h, wired ? input.canvas : canvas, "Native head input", device_port(h, head_input_port),
+                sizeof(NodusShellInputV2), false, false, false, true);
     if (h.has("map_inventory_camera") && h.has("map_studio_spectral_photo"))
         head_stream(h,canvas,"Native head camera menu",device_port(h,head_camera_menu_port),
                     sizeof(studio::machines::PlayerCameraMenu),true,false,false);
-    h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
+    const auto receiver = wired ? io + "/wired input" : av + "/receiver";
+    h.cable("@Native head input.tcp_byte_stream:receive > @"+receiver+".sdl_input:shell input v2",
             cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
     if (h.has("map_walk_board"))
         head_stream(h,canvas,"Native head photo controls",device_port(h,head_photo_control_port),
@@ -1739,9 +1766,13 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
                 "bytes 8 slots 1 keep 1 type abstract-tensor empty skip");
     }
     const char* tensor="bytes 8 slots 2 type abstract-tensor";
-    head_codec(h,canvas,"Native head display packet",false,true);
-    head_stream(h,canvas,"Native head display",device_port(h,head_display_port),-1,true,false,true);
-    h.cable("@"+av+"/transmitter.sdl_transmitter:sdl video > @Native head display packet.frame_tensor_packet:tensor in",tensor);
+    const auto mixer = wired ? wired_head_display(h) : std::string{};
+    const auto display = wired ? machine_of(h,h.place_parent(mixer),mixer) : Machine{};
+    auto* display_canvas = wired ? display.canvas : canvas;
+    head_codec(h,display_canvas,"Native head display packet",false,true);
+    head_stream(h,display_canvas,"Native head display",device_port(h,head_display_port),-1,true,false,true);
+    const auto picture = wired ? "@"+mixer+".*:window_video" : "@"+av+"/transmitter.sdl_transmitter:sdl video";
+    h.cable(picture+" > @Native head display packet.frame_tensor_packet:tensor in",tensor);
     h.cable("@Native head display packet.frame_tensor_packet:tensor out > @Native head display.tcp_byte_stream:send",tensor);
     NodusHeadlessGraph* audio_canvas=nullptr;
     if(nodus_headless_find_place(h.top,"@Game audio out board",&audio_canvas)>=0) {
@@ -1749,6 +1780,10 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         head_stream(h,canvas,"Native head audio",device_port(h,head_audio_port),-1,true,false,true);
         h.cable("@Game audio out board.game_audio_out:shell audio > @Native head audio packet.frame_tensor_packet:tensor in",tensor);
         h.cable("@Native head audio packet.frame_tensor_packet:tensor out > @Native head audio.tcp_byte_stream:send",tensor);
+    }
+    if (wired) {
+        refresh(input);
+        refresh(display);
     }
 }
 
