@@ -1996,6 +1996,11 @@ void lay_edit_asker(HouseBuild& h) {
 
 }  // namespace
 
+void build_blank_inventory(HouseBuild& h) {
+    lay_objects(h);
+    lay_inventory(h);
+}
+
 void build_creature_view(HouseBuild& h) {
     if (!h.has("map_creature_view")) return;
     lay_creature_view(h);

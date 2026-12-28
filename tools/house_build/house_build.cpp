@@ -362,13 +362,13 @@ Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std:
 
 Bytes on_mains() { return latch_settings(0, 85., 60., 2); }
 // A power switch row's settings (power_switch.cpp: 'NPSW' v1): the rocker's position, and no volts yet.
-Bytes switch_settings(bool closed) {
+Bytes switch_settings(bool closed, double initial_line) {
     Bytes b;
     const auto put = [&](const auto& v) {
         const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
         b.insert(b.end(), p, p + sizeof(v));
     };
-    put(std::uint32_t(0x5753504Eu)); put(std::uint32_t(1)); put(std::uint32_t(closed)); put(0.);
+    put(std::uint32_t(0x5753504Eu)); put(std::uint32_t(1)); put(std::uint32_t(closed)); put(initial_line);
     return b;
 }
 
@@ -386,6 +386,10 @@ std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
 }
 
 std::string rocker_board(const HouseBuild& h, const std::string& owner) {
+    for (auto& line : h.lines_of("map_blank_power")) {
+        std::string floor, ups;
+        if (line >> std::quoted(floor) >> std::quoted(ups) && owner == ups) return ups + "/Output switch";
+    }
     for (auto& line : h.lines_of("map_bench_factory_power")) {
         std::string floor, ups, winder;
         if (!(line >> std::quoted(floor) >> std::quoted(ups) >> std::quoted(winder))) continue;
@@ -861,6 +865,9 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf", "map_place", "map_placement_bounds", "map_inventory_board", "inventory_part", "inventory_portable",
         "map_hidden_pose",
+        "map_blank_service_rack", "map_blank_power", "map_surface", "map_spawn",
+        "map_object_class", "map_object", "map_unit", "map_developer_item", "map_developer_catalogue",
+        "map_developer_slot", "map_stock_pile", "map_blank_rack_line", "map_object_store",
         "panel_screen", "map_bench", "map_phosphor", "map_bench_scalar", "map_face_photo", "map_rack_photo",
         "map_photo_base", "map_photo_key", "map_photo_state",
         "map_bnc_stock", "map_bnc_jack", "map_bnc_mesh", "map_bench_factory_power",
@@ -877,6 +884,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     build.top = build.house = root.get();
     const bool playable = build.has("map_native_head_peer");
     lay_blank_regions(build);
+    if (playable) house_build::build_blank_server_ring(build);
     if (playable) house_build::build_compute(build);
     house_build::build_walk(build);
 
@@ -886,7 +894,11 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     if (playable) {
         house_build::build_benches(build);
         house_build::build_play_boundary(build);
+        house_build::build_blank_graph_board(build);
+        house_build::build_blank_inventory(build);
+        house_build::build_blank_power(build);
         house_build::build_creature_view(build);
+        house_build::wire_blank_power(build);
         house_build::build_cables(build);
         auto peer = std::filesystem::path(destination);
         peer.replace_extension(".head.canvas");

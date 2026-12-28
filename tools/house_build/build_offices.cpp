@@ -10,6 +10,7 @@
 // (the old boot's way); a machine another subsystem laid is found by its identity and used, never made twice.
 #include "house_build.h"
 #include "port_empty.h"
+#include "port_split.h"
 #include "ring_clock.h"
 
 #include "house/blueprint_display.h"
@@ -1837,7 +1838,291 @@ void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas
 
 void build_play_boundary(HouseBuild& h) {
     lay_player_controls(h);
-    lay_head_transport(h,h.top);
+    auto racks = h.lines_of("map_blank_service_rack");
+    std::string server;
+    if (!racks.empty()) racks.front() >> std::quoted(server);
+    lay_head_transport(h, server.empty() ? h.top : h.place_parent(server));
+}
+
+static std::string blank_server_name(HouseBuild& h) {
+    auto racks = h.lines_of("map_blank_service_rack");
+    if (racks.empty()) return {};
+    std::string server_name;
+    if (racks.size() != 1 || !(racks.front() >> std::quoted(server_name)) || server_name.empty())
+        throw std::runtime_error("The graph board needs its rack server");
+    return server_name;
+}
+
+void build_blank_server_ring(HouseBuild& h) {
+    const auto server_name = blank_server_name(h);
+    if (server_name.empty()) return;
+    std::string ups_name;
+    for (auto& line : h.lines_of("map_blank_power")) {
+        std::string floor, ups, descriptor, manifest;
+        double rated{};
+        if (line >> std::quoted(floor) >> std::quoted(ups) >> std::quoted(descriptor) >> rated) {
+            if (descriptor.ends_with(".txt") || (line >> std::quoted(manifest))) ups_name = ups;
+        }
+    }
+    const auto unpack = h.tool_id("stack_unpack"), pack = h.tool_id("stack_pack");
+    const auto holder = h.tool_id("canvas_row");
+    if (unpack.empty() || pack.empty() || holder.empty() || h.tool_id("ring_controller").empty())
+        throw std::runtime_error("Cannot build the minimum rack IBM ring rows");
+    auto* region = h.place_parent(server_name);
+    if (!nodus_headless_set_scheduler_mode(h.top, 1) || !nodus_headless_set_scheduler_mode(region, 1))
+        throw std::runtime_error("Cannot schedule the IBM ring");
+    const int stations = ups_name.empty() ? 1 : 2;
+    const int rack = nodus_headless_add_rack(region, "minimum-rack-ring", stations, unpack.c_str(), holder.c_str(), pack.c_str());
+    if (rack < 0 || !nodus_headless_set_module_identity(region, rack, server_name.c_str()))
+        throw std::runtime_error("Cannot lay the IBM ring and its server station");
+    constexpr int station_row = 2, ups_row = 3;
+    const int controller_row = station_row + stations;
+    static constexpr char empty[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+    MemoryOutputArchive station;
+    const std::uint32_t canvas_header[]{0x3152434E, 1};
+    const std::uint64_t bytes = sizeof(empty) - 1;
+    station.write(canvas_header, sizeof(canvas_header));
+    station.write(&bytes, sizeof(bytes));
+    station.write(empty, bytes);
+    const std::uint64_t address = nodus_headless_row_address(region, rack, station_row);
+    MemoryOutputArchive controller;
+    const std::uint32_t controller_header[]{0x31544352, 2};
+    controller.write(controller_header, sizeof(controller_header));
+    controller.write(&rack, sizeof(rack));
+    controller.write(&address, sizeof(address));
+    if (!address || !nodus_headless_set_row_state(region, rack, station_row, station.bytes.data(), station.bytes.size()) ||
+        !nodus_headless_set_row_state(region, rack, controller_row, controller.bytes.data(), controller.bytes.size()) ||
+        !nodus_headless_row_canvas(region, rack, station_row) ||
+        !nodus_headless_set_module_empty_input(region, rack, 1) ||
+        !nodus_headless_set_port_empty(region, rack, contact(controller_row, 1), nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot start the IBM ring controller");
+    lay_cable(region, {rack, 1, rack, 0}, tensors(8));
+    if (ups_name.empty()) return;
+    if (!nodus_headless_set_row_state(region, rack, ups_row, station.bytes.data(), station.bytes.size()))
+        throw std::runtime_error("Cannot seat the UPS on the rack's IBM bus");
+    auto* device = nodus_headless_row_canvas(region, rack, ups_row);
+    if (!device) throw std::runtime_error("Cannot open the UPS IBM station");
+    const int table = h.table(device, ups_name + "/Stack card");
+    const auto card = h.tool_id("ring_card");
+    const GP_CanvasModuleRowDesc rows[] = {{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, unpack.c_str()},
+        {1, 0, 0, 1, card.c_str()}, {1, 0, 0, 1, pack.c_str()}, {2, 0, 1, 0, nullptr}};
+    if (card.empty() || !nodus_headless_set_module_rows(device, table, rows, std::size(rows)))
+        throw std::runtime_error("Cannot lay the UPS IBM circuit");
+    port_in(device, "ring_in", table, 0, tensors(8));
+    port_out(device, "ring_out", table, 1, tensors(8));
+}
+
+void build_blank_graph_board(HouseBuild& h) {
+    const auto server_name = blank_server_name(h);
+    if (server_name.empty()) return;
+    auto* region = h.place_parent(server_name);
+    int holder = -1, holder_row = -1;
+    auto* server = h.machine(region, server_name, &holder, &holder_row);
+    auto link = head_policy;
+    link.port = device_port(h, link.port);
+    const int table = h.table(server, server_name + "/Graph board");
+    h.table_class(server, table, classed("GraphBoard"));
+    h.power_board(server, table, always_on(), {});
+    const int stream = h.row(server, table, "tcp_byte_stream", saved(policy_stream_config(link)));
+    if (!nodus_headless_set_port_empty(server, table, contact(stream, 0), nodus::kPortEmptySkip) ||
+        !nodus_headless_set_module_empty_input(server, table, 1))
+        throw std::runtime_error("Cannot clock the graph board");
+    const int stack = h.table(server, server_name + "/Stack card");
+    const auto unpack = h.tool_id("stack_unpack"), card = h.tool_id("ring_card"), pack = h.tool_id("stack_pack");
+    const GP_CanvasModuleRowDesc rows[] = {{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, unpack.c_str()},
+        {1, 0, 0, 1, card.c_str()}, {1, 0, 0, 1, pack.c_str()}, {2, 0, 1, 0, nullptr}};
+    const int controller_row = nodus_headless_get_module_row_count(region, holder) - 3;
+    const std::uint64_t controller = nodus_headless_row_address(region, holder, controller_row);
+    const std::uint32_t header[]{0x31444352, 2};
+    MemoryOutputArchive card_state;
+    card_state.write(header, sizeof(header));
+    card_state.write(&controller, sizeof(controller));
+    if (card.empty() || !controller || !nodus_headless_set_module_rows(server, stack, rows, std::size(rows)) ||
+        !nodus_headless_set_row_state(server, stack, 2, card_state.bytes.data(), card_state.bytes.size()) ||
+        !nodus_headless_set_module_empty_input(server, stack, 1) ||
+        !nodus_headless_set_port_empty(server, stack, 0, nodus::kPortEmptySkip) ||
+        !nodus_headless_set_port_empty(server, stack, contact(2, 0), nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot seat the graph board's IBM stack card");
+    const auto frames = tensors(8);
+    port_in(server, "ring_in", stack, 0, frames);
+    port_out(server, "ring_out", stack, 1, frames);
+    edge(server, table, contact(stream, 1), stack, contact(2, 0), frames, "Graph request to IBM stack card");
+    edge(server, stack, contact(2, 1), table, contact(stream, 0), frames, "Graph reply from IBM stack card");
+    nodus_headless_row_canvas(region, holder, holder_row);
+}
+
+static void lay_floor_ups(HouseBuild& h, const std::string& floor, const std::string& ups, const std::string& descriptor,
+                          const std::string& manifest, double rated_w) {
+    const bool compiled = descriptor.ends_with(".txt");
+    const bool installed_cards = compiled || !manifest.empty();
+
+    const auto clock = [](NodusHeadlessGraph* canvas, int table, const std::string& name) {
+        if (!nodus_headless_set_module_empty_input(canvas, table, 1))
+            throw std::runtime_error("Cannot clock " + name);
+    };
+    auto* cabinet = h.machine(h.top, ups);
+    auto* floor_region = h.place_parent(floor);
+    const int inlet = h.table(floor_region, floor);
+    h.row(floor_region, inlet, "power_switch", switch_settings(true, 120.));
+    clock(floor_region, inlet, floor);
+
+    const std::string board = ups + (installed_cards ? "/Simulation board" : "/Power board");
+    const std::string output = ups + "/Output switch";
+    const int power = h.table(cabinet, board);
+    h.table_class(cabinet, power, "nodus.table-class.v1\nclass BlankRackUPS\n"
+        "field line_v float64 1\nfield rack_v float64 1\nfield period_s float64 1\n"
+        "field rated_load_w float64 1\nfield output_v float64 1\n"
+        + std::string(compiled ? "field firmware_started int64 1\nfield firmware_state float64 128\n"
+                              : "field state uint8 8192\n")
+        + std::string(manifest.empty() ? "" : "field chip_manifest uint8 4096\n"));
+    FieldInitSettings rating;
+    rating.set_one("rated_load_w", rated_w);
+    if (!manifest.empty()) {
+        const auto path = utf8(h.packaged(manifest));
+        if (path.size() >= 4096 || !fs::is_regular_file(h.packaged(manifest)))
+            throw std::runtime_error("Cannot locate the UPS simulation board's native chip manifest");
+        rating.set_bytes("chip_manifest", path, 0, true);
+    }
+    h.row(cabinet, power, "field_init", saved(rating));
+    h.row(cabinet, power, "ups_power_ports");
+    if (compiled) {
+        const auto path = h.packaged(descriptor);
+        if (!fs::is_regular_file(path)) throw std::runtime_error("Missing compiled UPS simulation card");
+        MemoryOutputArchive settings;
+        const std::uint32_t header[]{0x43535055, 1}; // UPSC
+        settings.write(header, sizeof(header));
+        const auto text = utf8(path);
+        const std::uint64_t length = text.size();
+        settings.write(&length, sizeof(length));
+        settings.write(text.data(), text.size());
+        h.row(cabinet, power, "ups_simulation", settings.bytes);
+    } else {
+        chip_row(cabinet, power, python_chip(h, descriptor));
+    }
+    clock(cabinet, power, board);
+    const int switch_table = h.table(cabinet, output);
+    h.row(cabinet, switch_table, "power_switch", switch_settings(true));
+    clock(cabinet, switch_table, output);
+
+    const std::string volts = "bytes 8 slots 2 keep 2 empty skip";
+    auto line = "@" + floor + ".power_switch:load";
+    if (installed_cards) {
+        const auto utility = ups + "/Utility rocker";
+        const int rocker = h.table(cabinet, utility);
+        h.row(cabinet, rocker, "power_switch", switch_settings(rear_rocker(h, ups).value_or(true)));
+        clock(cabinet, rocker, utility);
+        h.cable(line + " > @" + utility + ".power_switch:line", volts);
+        line = "@" + utility + ".power_switch:load";
+
+        const auto name = ups + "/Power board";
+        const int control = h.table(cabinet, name);
+        h.table_class(cabinet, control, classed("UpsPowerBoard", "field crystal_hz float64 1\n"));
+        FieldInitSettings bios;
+        bios.set_one("crystal_hz", 16'000'000.);
+        h.power_board(cabinet, control, on_mains(), {{"field_init", saved(bios)}});
+        clock(cabinet, control, name);
+        h.split(board, "ups_power_ports", {"output"}, sizeof(double), false, true);
+        h.cable("@" + board + ".ups_power_ports:output > @" + name + ".power_latch:supply", volts);
+    }
+    h.cable(line + " > @" + board + ".ups_power_ports:line", volts);
+    h.cable("@" + board + ".ups_power_ports:output > @" + output + ".power_switch:line", volts);
+    h.split(output, "power_switch", {"load"}, sizeof(double), false, true);
+    const auto backed = "@" + output + ".power_switch:load";
+    h.cable(backed + " > @" + board + ".ups_power_ports:load sense", volts);
+}
+
+void build_blank_power(HouseBuild& h) {
+    auto declarations = h.lines_of("map_blank_power");
+    if (declarations.empty()) return;
+    std::string floor, ups, descriptor, manifest;
+    double rated_w{};
+    if (declarations.size() != 1 ||
+        !(declarations.front() >> std::quoted(floor) >> std::quoted(ups) >> std::quoted(descriptor) >> rated_w) ||
+        floor.empty() || ups.empty() || !(rated_w > 0.))
+        throw std::runtime_error("The rack requires one floor outlet and its UPS");
+    declarations.front() >> std::quoted(manifest);
+    lay_floor_ups(h, floor, ups, descriptor, manifest, rated_w);
+
+}
+
+void wire_blank_power(HouseBuild& h) {
+    auto declarations = h.lines_of("map_blank_power");
+    if (declarations.empty()) return;
+    std::string floor, ups;
+    if (!(declarations.front() >> std::quoted(floor) >> std::quoted(ups)))
+        throw std::runtime_error("Cannot locate the Blank UPS distribution");
+    auto* cabinet = h.machine(h.top, ups);
+    const std::string backed = "@" + ups + "/Output switch.power_switch:load";
+    const std::string volts = "bytes 8 slots 2 keep 2 empty skip";
+    struct Load { std::string identity, row; bool wakes; };
+    std::vector<Load> loads;
+    const auto collect = [&](auto&& scan, NodusHeadlessGraph* canvas) -> void {
+        for (int table = 0; table < nodus_headless_get_module_count(canvas); ++table) {
+            int latch = -1, rocker = -1, input = -1;
+            const int rows = nodus_headless_get_module_row_count(canvas, table);
+            for (int row = 0; row < rows; ++row) {
+                if (auto* child = nodus_headless_row_canvas(canvas, table, row)) scan(scan, child);
+                GP_CanvasModuleRowInfo info{};
+                char tool[512]{};
+                if (!nodus_headless_get_module_row(canvas, table, row, &info, tool, sizeof(tool))) continue;
+                if (info.kind == 0 && input < 0) input = row;
+                if (same_tool("power_latch", tool)) latch = row;
+                if (same_tool("power_switch", tool)) rocker = row;
+            }
+            if (latch < 0) continue;
+            const auto identity = h.identity(canvas, table);
+            std::uint8_t current[64]{};
+            std::size_t count{};
+            std::uint32_t mode{};
+            if (!nodus_headless_get_row_state(canvas, table, latch, current, sizeof(current), &count) || count < 12)
+                throw std::runtime_error("Cannot read a Blank machine's power latch");
+            std::memcpy(&mode, current + 8, sizeof(mode));
+            if (mode == 3) {
+                const auto state = on_mains();
+                if (!nodus_headless_set_row_state(canvas, table, latch, state.data(), state.size()))
+                    throw std::runtime_error("Cannot connect a Blank latch to its rack supply");
+            }
+            if (identity == ups + "/Power board") continue;
+            std::int32_t exec_mode{};
+            if (!nodus_headless_get_module_exec_mode(canvas, table, &exec_mode))
+                throw std::runtime_error("Cannot read a Blank machine's execution mode");
+            // Sample-clocked inputs already wake a Free board. Power comes
+            // only on a change, so it cannot be the only "any" port there.
+            bool sample_clocked = false;
+            if (exec_mode == 3 && input > latch) {
+                const auto count = nodus_headless_list_port_empty(canvas, table, nullptr, nullptr, 0);
+                if (count > 0) {
+                    std::vector<int> contacts(count), settings(count);
+                    const auto listed = nodus_headless_list_port_empty(canvas, table, contacts.data(), settings.data(), count);
+                    for (int i = 0; i < listed; ++i)
+                        sample_clocked |= contacts[i] < GP_CANVAS_ROW_PORT_CONTACT_BASE && settings[i] == nodus::kPortEmptyWait;
+                }
+            }
+            loads.push_back({identity, rocker < 0 ? "power_latch:supply" : "power_switch:line",
+                             exec_mode == 3 && input > latch && !sample_clocked});
+            if (rocker >= 0)
+                h.cable("@" + identity + ".power_switch:load > @" + identity + ".power_latch:supply", volts);
+        }
+    };
+    collect(collect, h.top);
+
+    const auto distribute = [&](auto&& self, const std::string& source, std::size_t first, std::size_t last) -> void {
+        if (first == last) return;
+        if (last - first == 1) {
+            const auto& load = loads[first];
+            h.cable(source + " > @" + load.identity + "." + load.row,
+                    load.wakes ? "bytes 8 slots 2 keep 2 empty any" : volts);
+            return;
+        }
+        const auto name = ups + "/PDU/" + std::to_string(first) + "-" + std::to_string(last);
+        h.split_table(cabinet, name, sizeof(double), false, true);
+        const auto pin = "@" + name + ".port_split:";
+        h.cable(source + " > " + pin + "0", volts);
+        const std::size_t size = (last - first + 7) / 8;
+        for (std::size_t next = first, n = 1; next < last; next += size, ++n)
+            self(self, pin + std::to_string(n), next, std::min(last, next + size));
+    };
+    distribute(distribute, backed, 0, loads.size());
 }
 
 void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
