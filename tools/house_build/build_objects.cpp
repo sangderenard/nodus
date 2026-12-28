@@ -852,7 +852,7 @@ void lay_inventory(HouseBuild& h) {
         lines.front() >> std::quoted(board) >> std::quoted(tool) >> items >> width >> actors;
         if (!lines.front()) throw std::runtime_error("Invalid House Map Server inventory board");
     }
-    std::uint64_t occupant_capacity{};
+    std::uint64_t occupant_capacity = h.has("map_blank_service_rack") && h.has("map_native_head_peer") ? 1 : 0;
     for (auto& row : h.lines_of("map_occupancy")) row >> occupant_capacity;
     const auto parts = read_parts(h);
     if (board.empty() || tool != "nodus.studio.inventory" || items != parts.size() || width != 10 || !actors ||
