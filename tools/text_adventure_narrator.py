@@ -54,7 +54,7 @@ def validate_narration(message, nonce, paragraphs, maximum):
 def prompt_for(nonce, command, prose, scene):
     begin, end = markers(nonce)
     return (
-        "Rewrite the draft as plain, concrete, present-tense House narration. Keep its paragraphs "
+        "Rewrite the draft in your House voice using concrete, present-tense prose. Keep its paragraphs "
         "in order, with two descriptive sentences and one connections sentence per place. Preserve "
         "its facts and notices. Room state is context only. Never reveal unnoticed objects, invent "
         "movement or infer door states. Return prose without headings, Markdown or menus.\n"

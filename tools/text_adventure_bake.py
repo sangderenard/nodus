@@ -52,7 +52,7 @@ def read_house(path):
     return rooms
 
 
-def generate(model, room, extent, ground, objects, earlier):
+def generate(model, soul, room, extent, ground, objects, earlier):
     # An array keeps the output short. Each array position names an immediate object in the input.
     schema = {
         "type": "object",
@@ -65,11 +65,16 @@ def generate(model, room, extent, ground, objects, earlier):
         "additionalProperties": False,
     }
     prompt = (
-        "Write plain text for an exploration game. The room paragraph is two short sentences: "
+        "Narrate in your House voice. The room paragraph is two short sentences: "
         "name the room in the first sentence, give its stated measurements exactly, and describe its ground. "
         "Do not put the room name on its own as a heading. "
         "Mention no objects, connections, exits or actions in the room paragraph. "
-        "For each listed object in order, write one short independent sentence naming that object exactly. "
+        "For each object in order, give it a brief stage introduction or an aside addressed to the player. "
+        "Write one complete sentence with a verb and the object's exact name. "
+        "Each string in the objects array introduces only the object at that index. "
+        "It will be displayed in isolation. Mention no other object, and never recap the group in a string. "
+        "A bare label or an announcement that something exists is incomplete. "
+        "Put the flourish in the introduction itself. "
         "Use only the supplied facts. Never infer the object's appearance, condition or operation. "
         "Use the previous room paragraphs only to choose different phrasing. Return only the JSON object.\n"
         + json.dumps({"room": room, "dimensions": extent, "ground": ground,
@@ -78,7 +83,7 @@ def generate(model, room, extent, ground, objects, earlier):
     )
     body = {
         "model": model.alias,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [{"role": "system", "content": soul}, {"role": "user", "content": prompt}],
         "response_format": {"type": "json_schema", "json_schema": {"name": "house_room", "schema": schema}},
         "max_tokens": 150 + 40 * len(objects),
         "temperature": 0.55,
@@ -95,6 +100,15 @@ def generate(model, room, extent, ground, objects, earlier):
         if (not isinstance(paragraph, str) or not paragraph.strip() or len(paragraph) > 480 or
                 not paragraph.isprintable() or name.casefold() not in paragraph.casefold()):
             raise ValueError(f"Invalid paragraph for {name}")
+    for name, paragraph in zip(objects, paragraphs):
+        words = re.sub(re.escape(name), "", paragraph, count=1, flags=re.I)
+        if any(re.search(r"(?<!\w)" + re.escape(other) + r"(?!\w)", words, re.I)
+               for other in objects if other != name):
+            raise ValueError(f"Gemma mentioned another object in the paragraph for {name}")
+        introduction = " ".join(re.findall(r"[a-z]+", words.casefold()))
+        if re.fullmatch(r"(?:(?:a|an|the)(?: |$))?(?:is here|is present|exists|is located here)?"
+                        r"|there (?:is|stands)(?: a| an| the)?", introduction):
+            raise ValueError(f"Gemma returned a bare object mention for {name}")
     if not all(number in prose for number in re.findall(r"\d+\.\d+", extent)):
         raise ValueError("Gemma changed the room measurements")
     if any(re.search(r"\b" + re.escape(name) + r"\b", prose, re.I) for name in objects if name != room):
@@ -124,12 +138,13 @@ def main():
     if lock is None:
         parser.error("This prose catalog is already being baked")
     try:
-        return bake(hermes_agent.local_model, model, rooms, args.catalog, args.layers)
+        return bake(hermes_agent.local_model, model, hermes_agent.read_narrator_soul(),
+                    rooms, args.catalog, args.layers)
     finally:
         hermes_agent.release_lock(lock)
 
 
-def bake(local_model, model, rooms, path, layers):
+def bake(local_model, model, soul, rooms, path, layers):
     catalog = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     drafts = {room: f"{room} spans {extent}. It has {ground}."
               for room, (extent, ground, _) in rooms.items()}
@@ -154,7 +169,7 @@ def bake(local_model, model, rooms, path, layers):
                     extent, ground, objects = rooms[room]
                     variants = catalog[drafts[room]]
                     try:
-                        variant = generate(model, room, extent, ground, objects, variants)
+                        variant = generate(model, soul, room, extent, ground, objects, variants)
                     except (OSError, ValueError, KeyError, IndexError) as error:
                         print(f"{room}: layer {layer + 1} rejected ({error})", file=sys.stderr, flush=True)
                         skipped += 1
