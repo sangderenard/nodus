@@ -141,13 +141,14 @@ private:
         if (out_) return;
         std::vector<std::uint8_t> bytes;
         Kind kind;
-        ++tag_;
+        tag_ = (tag_ + 1) & ~nodus::graph_peer::kLookLinkTopology;
         if (past(metered_, 5.)) {
             kind = Kind::meter;
             metered_ = Clock::now();
             bytes = hook::request(hook::Op::MeterEdges, tag_, -1, -1, lease_ticks, -1, window_name, nullptr, 0);
         } else if (gathering_) {
             kind = Kind::peer;
+            tag_ |= nodus::graph_peer::kLookLinkTopology;
             bytes = hook::request(hook::Op::PeerGraph, tag_, -1, next_, -2, -1, "", nullptr, 0);
         } else if (!orders_.empty()) {
             auto next = std::move(orders_.front());
@@ -162,6 +163,7 @@ private:
         } else if (past(sampled_, spacings[every_])) {
             kind = Kind::sample;
             sampled_ = Clock::now();
+            tag_ |= nodus::graph_peer::kLookLinkTopology;
             bytes = hook::timing_request(tag_, true, true);
         } else return;
         const std::uint64_t shape[1]{bytes.size()};
@@ -204,6 +206,7 @@ private:
             if (result.status == 1 && ++next_ < result.value) return;
             auto now = std::move(*gathering_);
             gathering_.reset();
+            connect_reported_links(now);
             // The samples an average may start from, about a fifteenth of its length apart: the newest one old enough is
             // the start, and until there is one, the average is over what there is. The page does the same.
             const double wide = widths[over_];

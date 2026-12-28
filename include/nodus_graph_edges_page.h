@@ -78,18 +78,29 @@ function gradient(p){ if(p.grad) return p.grad; const at=new Map(), E=[], id=t=>
 // another passed on is joined to that other, which is before it in the list.
 function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) return; p.crossing=[];
   if(p.peers?.length) p.instances=[];
-  const shown=new Set(), connections=new Map();
+  const shown=new Set(), connections=new Map(), joined=new Map();
   const ends=(c,m)=>{ const t=c&&c.tables[m], row=t&&t.rows.find(r=>r.endsWith('.bulk.send')); if(!row) return ()=>null; const id=row.slice(0,-10);
     return kind=>{ for(const x of c.tables){ const r=x.rows.indexOf(id+kind); if(r>=0) return [x,r]; } return null; }; };
-  const connect=(here,a,there,b,l=[])=>{
+  const connect=(here,a,there,b,l=[],reported=false)=>{
     const left=here?.tables[a], right=there?.tables[b];
-    if(!left||!right||left===right||(shown.has(left)&&shown.has(right))) return;
+    if(!left||!right||left===right) return;
     const mine=ends(here,a), its=ends(there,b), n=i=>l[i]||0;
-    if(!mine('.bulk.send')||!its('.bulk.send')) return;
-    shown.add(left); shown.add(right);
-    const lay=(from,to,packets,bytes,refused,dropped)=>{ if(from&&to) p.crossing.push([from[0],to[0],from[1],to[1],[3,1,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]); };
-    lay(mine('.bulk.send'),its('.bulk.receive'),n(4),n(2),n(7),0); lay(its('.bulk.send'),mine('.bulk.receive'),n(5),n(3),0,n(8));
-    lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0); lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0);
+    const prior=joined.get(left);
+    if(prior?.has(right)||joined.get(right)?.has(left)) return;
+    const lay=(from,to,packets,bytes,refused,dropped)=>{
+      if(!from||!to)return false;
+      p.crossing.push([from[0],to[0],from[1],to[1],[3,1,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]);
+      return true;
+    };
+    const routes=[
+      lay(mine('.bulk.send'),its('.bulk.receive'),n(4),n(2),n(7),0),
+      lay(its('.bulk.send'),mine('.bulk.receive'),n(5),n(3),0,n(8)),
+      lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0),
+      lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0)
+    ];
+    if(!routes.some(Boolean)&&(!reported||!lay([left,0],[right,0],0,0,0,0))) return;
+    if(!prior)joined.set(left,new Set());
+    joined.get(left).add(right);shown.add(left);shown.add(right);
   };
   const collect=(graph,root)=>{
     for(const link of graph.connections||[]){
@@ -100,21 +111,25 @@ function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) ret
   };
   collect(p,p.canvases[0]);
   for(const q of p.peers||[]){
-    const by=q.via&&p.instances.find(i=>i.inst.name===q.via);
-    if(q.via&&!by) continue;
-    const home=p.canvases[by?by.at:0], at=p.canvases.length;
-    const hub=((home.tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10);
-    const inst={name:q.name,run:q.run,ticks:q.ticks,link:by?q.via+'/'+hub:hub,q};
+    const at=p.canvases.length;
+    const inst={name:q.name,run:q.run,ticks:q.ticks,link:'',q};
     q.canvases.forEach(c=>{ c.id+=at; c.tables.forEach(t=>{ t.inst=inst; t.name=q.name+'/'+t.name; t.kids=t.kids.map(k=>k+at); }); p.canvases.push(c); });
     q.wires.forEach(w=>{ w[0]+=at; w[2]+=at; p.wires.push(w); }); p.instances.push({at,inst});
     collect(q,p.canvases[at]);
+  }
+  for(const {at,inst} of p.instances||[]){
+    const q=inst.q, by=q.via&&p.instances.find(i=>i.inst.name===q.via);
+    if(q.via&&!by) continue;
+    const home=p.canvases[by?by.at:0];
+    const hub=((home?.tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10);
+    inst.link=by?q.via+'/'+hub:hub;
     connect(home,q.here,p.canvases[at],q.there,q.link);
   }
   // The same opaque connection identity appears at both ends, even on links used only for work.
   p.unmatchedLinks=[];
   for(const candidates of connections.values()){
     const host=candidates.find(x=>x.role===1), dialer=candidates.find(x=>x.role===2);
-    if(host&&dialer&&host.root!==dialer.root) connect(host.root,host.table,dialer.root,dialer.table,host.counts);
+    if(host&&dialer&&host.root!==dialer.root) connect(host.root,host.table,dialer.root,dialer.table,host.counts,true);
     else for(const end of candidates) {
       const t=end.root.tables[end.table];
       if(!shown.has(t)) p.unmatchedLinks.push(t.name.replace(/ bulk send$/,''));
