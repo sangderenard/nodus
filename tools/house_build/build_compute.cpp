@@ -198,11 +198,12 @@ struct Row {
     Bytes settings;
 };
 struct Layout {
-    int inputs = 0, outputs = 0;      // an Input row of `inputs` contacts first, an Output row of `outputs` last
+    int inputs = 0, outputs = 0;
     std::vector<Row> bios, work;
     std::vector<Row> dark;            // rows that run without power too, above the break: they read `powered` themselves
     std::optional<bool> rocker;       // on the mains behind a rear rocker, which starts closed or open; none: always on
     bool switched_supply = false;   // supplied by a rear rocker on another table
+    bool power_before_input = false;
 };
 // The power latch of a compute board: always on (the rack's boards are fed from the rack itself).
 Bytes board_latch() { return latch_settings(3, 1., 0., 1); }
@@ -232,8 +233,9 @@ Row flow(HouseBuild& h, const std::string& kind, const std::string& condition = 
 // A row of a catalogue row that carries its settings in a tool class with serialize().
 template <class T> Row row_of(const std::string& tool, const T& settings) { return {tool, house_build::saved(settings)}; }
 
-// Lays the table's rows: Input | power board (latch, break, if boot, BIOS, end) | work rows | Output. Returns the row
-// index of the first work row (where the machine's own rows begin: row ports are pin(row, p) from it).
+// Lays the power board and work rows, with optional stack inputs and outputs.
+// Powered Blank compute boards put the input after BIOS so a dark board leaves jobs in the FIFO.
+// Returns the row index of the first work row.
 int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
     std::vector<Row> rows;
     if (spec.rocker) rows.push_back({"power_switch", switch_settings(*spec.rocker)});
@@ -243,6 +245,7 @@ int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
     rows.push_back(flow(h, "flow_if", "boot", 1));
     for (const auto& r : spec.bios) rows.push_back(r);
     rows.push_back(flow(h, "flow_end"));
+    const auto work_start = rows.size();
     for (const auto& r : spec.work) rows.push_back(r);
     std::vector<std::string> ids;
     ids.reserve(rows.size());
@@ -251,19 +254,25 @@ int lay(HouseBuild& h, NodusHeadlessGraph* g, int table, const Layout& spec) {
         ids.push_back(h.tool_ids[r.tool]);
     }
     std::vector<GP_CanvasModuleRowDesc> descs;
-    if (spec.inputs) descs.push_back({0, 0, spec.inputs, 0, nullptr});
-    for (const auto& id : ids) descs.push_back({1, 0, 0, 1, id.c_str()});
+    const auto input_at = spec.power_before_input ? work_start : std::size_t{0};
+    for (std::size_t i = 0; i <= ids.size(); ++i) {
+        if (spec.inputs && i == input_at) descs.push_back({0, 0, spec.inputs, 0, nullptr});
+        if (i < ids.size()) descs.push_back({1, 0, 0, 1, ids[i].c_str()});
+    }
     if (spec.outputs) descs.push_back({2, 0, spec.outputs, 0, nullptr});
     if (!nodus_headless_set_module_rows(g, table, descs.data(), static_cast<int>(descs.size())) ||
         !nodus_headless_set_module_stack_contract(g, table, 1))
         throw std::runtime_error("Cannot lay the rows of a table");
     const int base = spec.inputs ? 1 : 0;
-    for (std::size_t i = 0; i < rows.size(); ++i)
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const int row = static_cast<int>(i) + (i >= input_at ? base : 0);
         if (!rows[i].settings.empty() &&
-            !nodus_headless_set_row_state(g, table, base + static_cast<int>(i), rows[i].settings.data(), rows[i].settings.size()))
+            !nodus_headless_set_row_state(g, table, row, rows[i].settings.data(), rows[i].settings.size()))
             throw std::runtime_error("The row " + rows[i].tool + " refused its settings");
-    if (!spec.dark.empty()) return base + (spec.rocker ? 2 : 1);   // the first of them
-    return base + (spec.rocker ? 5 : 4) + static_cast<int>(spec.bios.size());
+    }
+    if (!spec.dark.empty())
+        return (spec.power_before_input ? 0 : base) + (spec.rocker ? 2 : 1);
+    return base + static_cast<int>(work_start);
 }
 
 // A table (class, rows) on a canvas.
