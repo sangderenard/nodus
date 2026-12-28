@@ -2353,7 +2353,18 @@ void build_blank_power(HouseBuild& h) {
         throw std::runtime_error("The rack requires one floor outlet and its UPS");
     declarations.front() >> std::quoted(manifest);
     lay_floor_ups(h, floor, ups, descriptor, manifest, rated_w);
-
+    if (auto factories = h.lines_of("map_bench_factory_power"); !factories.empty()) {
+        std::string outlet, supply, winder;
+        double watts{};
+        if (factories.size() != 1 || !(factories.front() >> std::quoted(outlet) >> std::quoted(supply) >> std::quoted(winder) >> watts) ||
+            outlet.empty() || supply.empty() || winder.empty() || !(watts > 0.) || outlet == floor || supply == ups)
+            throw std::runtime_error("The Fabricator requires its own floor outlet and UPS");
+        lay_floor_ups(h, outlet, supply, descriptor, manifest, watts);
+        h.cable("@" + supply + "/Output switch.power_switch:load > @" + winder + "/Cable relaxer.power_switch:line",
+                "bytes 8 slots 2 keep 2 empty skip");
+        h.cable("@" + winder + "/Cable relaxer.power_switch:load > @" + winder + "/Cable relaxer.power_latch:supply",
+                "bytes 8 slots 2 keep 2 empty skip");
+    }
 }
 
 void wire_blank_power(HouseBuild& h) {
@@ -2365,6 +2376,11 @@ void wire_blank_power(HouseBuild& h) {
     auto* cabinet = h.machine(h.top, ups);
     const std::string backed = "@" + ups + "/Output switch.power_switch:load";
     const std::string volts = "bytes 8 slots 2 keep 2 empty skip";
+    std::string factory_ups, wire_factory;
+    if (auto factories = h.lines_of("map_bench_factory_power"); !factories.empty()) {
+        std::string outlet;
+        factories.front() >> std::quoted(outlet) >> std::quoted(factory_ups) >> std::quoted(wire_factory);
+    }
     struct Load { std::string identity, row; bool wakes; };
     std::vector<Load> loads;
     const auto collect = [&](auto&& scan, NodusHeadlessGraph* canvas) -> void {
@@ -2382,6 +2398,8 @@ void wire_blank_power(HouseBuild& h) {
             }
             if (latch < 0) continue;
             const auto identity = h.identity(canvas, table);
+            if ((!factory_ups.empty() && identity.starts_with(factory_ups + "/")) ||
+                (!wire_factory.empty() && identity.starts_with(wire_factory + "/"))) continue;
             std::uint8_t current[64]{};
             std::size_t count{};
             std::uint32_t mode{};
