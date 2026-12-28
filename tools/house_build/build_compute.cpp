@@ -28,6 +28,7 @@
 #include "house/chicken_flock.h"
 #include "house/plants.h"
 #include "house/phosphor_screen.h"
+#include "house/bench_cable_stock.h"
 #include "house/walk_world.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"
@@ -2957,6 +2958,7 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
     const NodusHeadlessFifoConfig fifo{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0};
     std::map<std::string, int> table;
     std::map<std::string, const MachineTable*> design;
+    std::map<std::pair<int,int>, std::pair<int,int>> input_normals, output_normals;
     std::vector<std::pair<int, int>> ending;    // what ends on the bench: every table's used-up blocks, every outlet with nothing in it
     for (const auto& m : bench.machines) {
         auto& kind = bench.kinds.at(m.kind);
@@ -2978,8 +2980,30 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
             if (const auto count = width(field)) start.set(field, std::vector<double>(count, value));
         for (const auto& [field, list] : kind.vectors)
             if (const auto count = width(field)) start.set(field, std::vector<double>(list.begin(), list.begin() + std::ptrdiff_t(std::min(count, list.size()))));
-        std::vector<Row> board{{"power_latch", board_latch()}, flow(h, "flow_break", "powered", 0), flow(h, "flow_if", "boot", 1),
-                               row_of("field_init", start), flow(h, "flow_end")};
+        const auto rocker = rear_rocker(h, identity + "/chassis");
+        std::vector<Row> board;
+        if (rocker) board.push_back({"power_switch", switch_settings(*rocker)});
+        board.insert(board.end(), {{"power_latch", rocker ? on_mains() : board_latch()},
+                                   flow(h, "flow_break", "powered", 0), flow(h, "flow_if", "boot", 1),
+                                   row_of("field_init", start), flow(h, "flow_end")});
+        BoardPhotoSettings photos;
+        for (auto& line : h.lines_of("map_photo_state")) {
+            if (q(line)!=identity) continue;
+            const auto layer=q(line), field=q(line);
+            BoardPhotoState state;
+            std::string kind;
+            if (!(line >> kind >> state.step >> state.keys >> state.visual.key) || state.keys<2 ||
+                layer.size()>=state.visual.layer.size() || field.size()>=state.field.size() || width(field)!=1)
+                throw std::runtime_error("The photo layer has no scalar control state: "+layer);
+            std::ranges::copy(layer,state.visual.layer.begin());
+            std::ranges::copy(field,state.field.begin());
+            state.kind=kind=="digit"?BoardPhotoState::digit:kind=="kilo"?BoardPhotoState::kilo:
+                       kind=="switch"?BoardPhotoState::selector:kind=="sign"?BoardPhotoState::sign:
+                       kind=="scale"?BoardPhotoState::scale:BoardPhotoState::add;
+            photos.states.push_back(state);
+        }
+        if (!photos.states.empty() || std::ranges::any_of(h.lines_of("map_bench_scalar"), [&](auto& control) { return q(control) == identity; }))
+            board.push_back(row_of("board_controls",photos));
         int at = 0;    // at the head of the table, before its Input rows: what these leave is not under the law's own results
         for (const auto& r : board) {
             load_tool(h, r.tool);
@@ -3000,39 +3024,49 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
         fed.insert({c.to, c.to_socket});
         led.insert({c.from, c.from_socket});
     }
-    std::vector<std::pair<int, int>> open;    // sockets with nothing in them
-    for (const auto& m : bench.machines)
+    if (!(bench.rate > 0.)) throw std::runtime_error(name + ": invalid sample rate");
+    bool has_clock = false;
+    for (const auto& m : bench.machines) {
+        const int machine = table.at(m.placement);
+        std::vector<int> open;    // sockets with nothing in them
         for (const auto& [socket, field] : design.at(m.placement)->inputs) {
             (void)field;
             const int contact = machine_contact(*design.at(m.placement), socket);
-            if (!nodus_headless_set_port_empty(canvas, table.at(m.placement), contact, nodus::kPortEmptyWait)) throw std::runtime_error(name + ": " + socket + " does not wait for its block");
-            if (!fed.contains({m.placement, socket})) open.push_back({table.at(m.placement), contact});
+            if (!nodus_headless_set_port_empty(canvas, machine, contact, nodus::kPortEmptyWait)) throw std::runtime_error(name + ": " + socket + " does not wait for its block");
+            if (!fed.contains({m.placement, socket})) open.push_back(contact);
         }
-    if (open.empty() || open.size() > 64 || !(bench.rate > 0.)) throw std::runtime_error(name + ": no open socket to keep the bench's time");
-    Layout clock, crystal, mint_rows;
-    clock.work.push_back({"timing_system_clock", {}});
-    crystal.work.push_back(row_of("tone_sample_clock", ToneSampleClockSettings{double(bench.frame) / bench.rate, std::int32_t(open.size())}));
-    int clock_row = 0, crystal_row = 0;
-    const int clock_table = board(h, canvas, name + "/clock", cls("BenchClock"), clock, &clock_row);
-    const int crystal_table = board(h, canvas, name + "/crystal", cls("BenchCrystal"), crystal, &crystal_row);
-    edge(canvas, clock_table, pin(clock_row, 0), crystal_table, pin(crystal_row, 0), bytes_fifo(sizeof(double), 2));
-    // A mint lends the blocks, eight wires to a mint.
-    constexpr std::size_t mint_wires = 8;
-    for (std::size_t first = 0; first < open.size(); first += mint_wires) {
-        MintSettings mint;
-        mint.dtype = NODUS_DTYPE_F64;
-        mint.rank = 1;
-        mint.shape = {bench.frame, 0, 0, 0};
-        mint.depth = 4;
-        Layout rows;
-        rows.work.push_back(row_of("tensor_mint", mint));
-        int mint_row = 0;
-        const int mint_table = board(h, canvas, name + "/silence " + std::to_string(first / mint_wires + 1), cls("BenchSilence"), rows, &mint_row);
-        for (std::size_t k = first; k < std::min(open.size(), first + mint_wires); ++k) {
-            edge(canvas, crystal_table, pin(crystal_row, 1 + int(k)), open[k].first, open[k].second, fifo);
-            edge(canvas, mint_table, pin(mint_row, 1 + int(k - first)), crystal_table, pin(crystal_row, 1 + int(open.size() + k)), fifo);
+        if (open.empty()) continue;
+        has_clock = true;
+        const auto instrument = name + "/" + m.placement;
+        if (open.size() > 64) throw std::runtime_error(instrument + ": too many sockets for its sample clock");
+        // Each instrument clocks its own empty inputs. A scope waiting for its
+        // first signal must not stop the generator from receiving its blocks.
+        Layout clock, crystal;
+        clock.work.push_back({"timing_system_clock", {}});
+        crystal.work.push_back(row_of("tone_sample_clock", ToneSampleClockSettings{double(bench.frame) / bench.rate, std::int32_t(open.size())}));
+        int clock_row = 0, crystal_row = 0;
+        const int clock_table = board(h, canvas, instrument + "/clock", cls("BenchClock"), clock, &clock_row);
+        const int crystal_table = board(h, canvas, instrument + "/crystal", cls("BenchCrystal"), crystal, &crystal_row);
+        edge(canvas, clock_table, pin(clock_row, 0), crystal_table, pin(crystal_row, 0), bytes_fifo(sizeof(double), 2));
+        constexpr std::size_t mint_wires = 8;
+        for (std::size_t first = 0; first < open.size(); first += mint_wires) {
+            MintSettings mint;
+            mint.dtype = NODUS_DTYPE_F64;
+            mint.rank = 1;
+            mint.shape = {bench.frame, 0, 0, 0};
+            mint.depth = 4;
+            Layout rows;
+            rows.work.push_back(row_of("tensor_mint", mint));
+            int mint_row = 0;
+            const int mint_table = board(h, canvas, instrument + "/silence " + std::to_string(first / mint_wires + 1), cls("BenchSilence"), rows, &mint_row);
+            for (std::size_t k = first; k < std::min(open.size(), first + mint_wires); ++k) {
+                edge(canvas, crystal_table, pin(crystal_row, 1 + int(k)), machine, open[k], fifo);
+                input_normals[{machine, open[k]}] = {crystal_table, pin(crystal_row, 1 + int(k))};
+                edge(canvas, mint_table, pin(mint_row, 1 + int(k - first)), crystal_table, pin(crystal_row, 1 + int(open.size() + k)), fifo);
+            }
         }
     }
+    if (!has_clock) throw std::runtime_error(name + ": no open socket to keep the bench's time");
     for (auto& s : h.lines_of("map_phosphor")) {
         const auto owner = q(s), instrument = q(s), glsl = q(s);
         if (owner != name) continue;
@@ -3043,6 +3077,13 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
         std::size_t count = 0;
         s >> count;
         for (std::size_t k = 0; s && k < count && k < 64; ++k) { const auto field = q(s); double value{}; s >> value; screen.parameters.emplace_back(field, value); }
+        if (s && !s.eof() && (s >> std::ws) && !s.eof()) {
+            const auto shader = read_text(h.packaged(q(s)));
+            if (shader.size() < 5 * sizeof(std::uint32_t) || shader.size() % sizeof(std::uint32_t))
+                throw std::runtime_error(name + ": invalid scope SPIR-V");
+            screen.tensor_shader.resize(shader.size() / sizeof(std::uint32_t));
+            std::memcpy(screen.tensor_shader.data(), shader.data(), shader.size());
+        }
         screen.functions = read_text(h.packaged(glsl));
         screen.sample_s = 1. / bench.rate;
         if (!s || !screen.valid() || !table.contains(instrument)) throw std::runtime_error(name + ": an invalid screen for " + instrument);
@@ -3055,12 +3096,25 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
         for (int k = 0; k < PhosphorScreenSettings::landings; ++k) {
             const int contact = machine_contact(*design.at(instrument), std::string("screen.") + PhosphorScreenSettings::landing[k]);
             if (contact < 0) throw std::runtime_error(instrument + " lands no " + PhosphorScreenSettings::landing[k]);
-            edge(canvas, table.at(instrument), contact, t, pin(row, k), fifo);
+            const int landing = pin(row, k);
+            edge(canvas, table.at(instrument), contact, t, landing, fifo);
+            // The screen holds arrivals across runs and joins the eight columns itself.
+            if (!nodus_headless_set_port_empty(canvas, t, landing, nodus::kPortEmptyAny))
+                throw std::runtime_error(identity + ": cannot accept staggered phosphor inputs");
             led.insert({instrument, std::string("screen.") + PhosphorScreenSettings::landing[k]});
         }
         // A face is seen as it is now. A bench by itself has nobody behind it: its picture ends here, and is seen on its cable.
-        if (h.house != h.top) port_out(canvas, t, pin(row, PhosphorScreenSettings::picture_pin), "screen", tensor_fifo(2, true));
-        else ending.push_back({t, pin(row, PhosphorScreenSettings::picture_pin)});
+        const auto bound = std::ranges::any_of(h.lines_of("panel_screen"), [&](auto& face) {
+            std::string glass, source;
+            double skipped{};
+            face >> std::quoted(glass);
+            for (int i = 0; i < 13; ++i) face >> skipped;
+            return face >> std::quoted(source) && source == "@" + identity + ".phosphor_screen:picture";
+        });
+        if (!bound) {
+            if (h.house != h.top) port_out(canvas, t, pin(row, PhosphorScreenSettings::picture_pin), "screen", tensor_fifo(2, true));
+            else ending.push_back({t, pin(row, PhosphorScreenSettings::picture_pin)});
+        }
     }
     // An outlet with nothing in it still gives its signal, so it has a terminator. (An Output row without a cable takes nothing, and
     // the next outlet would send what was meant for it.)
@@ -3075,8 +3129,129 @@ void lay_bench(HouseBuild& h, const std::string& name, const std::string& file, 
     for (std::size_t k = 0; k < ending.size(); ++k) ends.work.push_back({"tensor_mint", {}});
     int end_row = 0;
     const int end_table = board(h, canvas, name + "/terminators", cls("BenchTerminators"), ends, &end_row);
-    for (std::size_t k = 0; k < ending.size(); ++k)
+    for (std::size_t k = 0; k < ending.size(); ++k) {
         edge(canvas, ending[k].first, ending[k].second, end_table, pin(end_row + int(k), 0), {8, 32, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0});
+        output_normals[ending[k]] = {end_table, pin(end_row + int(k), 0)};
+    }
+    for (auto& declaration : h.lines_of("map_bnc_stock")) {
+        if (q(declaration) != name) continue;
+        BenchCableStockSettings stock;
+        if (!(declaration >> stock.item >> stock.remaining) || stock.item < 1 || !stock.remaining)
+            throw std::runtime_error("Invalid stock for " + name);
+        std::string descriptor;
+        if (declaration >> stock.lead_m) {
+            if (!(declaration >> stock.crimper >> stock.spool_m >> stock.ends >> std::quoted(descriptor)))
+                throw std::runtime_error("Invalid wire factory stock for " + name);
+            for (auto& mesh : h.lines_of("map_bnc_mesh")) {
+                BenchCableMesh slot;
+                if (!(mesh >> slot.first >> slot.capacity >> slot.origin[0] >> slot.origin[1] >> slot.origin[2]))
+                    throw std::runtime_error("Invalid patch lead geometry reservation");
+                stock.meshes.push_back(slot);
+            }
+            if (stock.meshes.empty()) throw std::runtime_error("No live jacket geometry for " + name);
+        }
+        for (auto& jack : h.lines_of("map_bnc_jack")) {
+            if (q(jack) != name) continue;
+            const auto placement = q(jack), socket = q(jack), flow = q(jack);
+            if (!jack || !design.contains(placement) || (flow != "in" && flow != "out"))
+                throw std::runtime_error("Invalid bench socket " + placement + "/" + socket);
+            const auto& machine = *design.at(placement);
+            const bool output = flow == "out";
+            const auto& sockets = output ? machine.outputs : machine.inputs;
+            const auto contact = machine_contact(machine, socket);
+            if (contact < 0 || !std::ranges::any_of(sockets, [&](const auto& port) { return port.first == socket; }))
+                throw std::runtime_error("The fitted socket has no matching machine contact: " + socket);
+            const auto module = table.at(placement);
+            const auto& normals = output ? output_normals : input_normals;
+            const auto normal = normals.find({module,contact});
+            stock.jacks.push_back({module, contact, normal == normals.end() ? -1 : normal->second.first,
+                                   normal == normals.end() ? -1 : normal->second.second, std::uint8_t(output),
+                                   std::uint8_t(normal == normals.end())});
+            if (!descriptor.empty()) {
+                auto& pose = stock.poses.emplace_back();
+                for (auto& coordinate : pose)
+                    if (!(jack >> coordinate) || !std::isfinite(coordinate)) throw std::runtime_error("Invalid BNC plug pose");
+                int dress{};
+                if (jack >> dress) {
+                    if (dress<=0) throw std::runtime_error("Invalid BNC plug placement pose");
+                    stock.plug_poses.push_back(dress);
+                }
+            }
+        }
+        if (stock.jacks.empty()) throw std::runtime_error(name + " has cable stock without sockets");
+        if (!stock.plug_poses.empty()) {
+            if (stock.plug_poses.size()!=stock.jacks.size()) throw std::runtime_error("Some BNC plugs have no placement pose");
+            stock.attached.resize(stock.jacks.size());
+            const auto jack_index=[&](const std::string& placement,const std::string& socket,bool output) {
+                const int module=table.at(placement), contact=machine_contact(*design.at(placement),socket);
+                return std::ranges::find_if(stock.jacks,[&](const auto& jack) {
+                    return jack.module==module && jack.contact==contact && bool(jack.output)==output;
+                });
+            };
+            for (const auto& wire : bench.cables) {
+                const auto from=jack_index(wire.from,wire.from_socket,true), to=jack_index(wire.to,wire.to_socket,false);
+                if (from!=stock.jacks.end() && to!=stock.jacks.end())
+                    stock.prewired.push_back({std::uint32_t(from-stock.jacks.begin()),std::uint32_t(to-stock.jacks.begin())});
+            }
+            if (stock.prewired.size()>stock.meshes.size()) throw std::runtime_error("Missing jacket slots for preconnected BNC leads");
+        }
+        // The cable and its plugs are passive. Aim and custody arrive from the
+        // powered control and inventory machines on their own wires.
+        const int patch_table = h.table(canvas, name + "/Cable stock");
+        const int patch_row = h.row(canvas, patch_table, "bench_cable_stock", saved(stock));
+        if (!stock.plug_poses.empty()) {
+            auto walkers=h.lines_of("map_walk_board");
+            if (walkers.size()!=1) throw std::runtime_error("The fitted plugs need a walk board");
+            h.cable("@"+name+"/Cable stock.bench_cable_stock:fitted plugs > @"+q(walkers.front())+".walk_collide:edits",
+                    "bytes "+std::to_string(sizeof(WalkEdit))+" slots 32 empty skip");
+        }
+        const int hook = nodus_headless_declare_canvas_port(canvas, "bench_patch", GP_CANVAS_PORT_HOOK, 0);
+        if (hook < 0) throw std::runtime_error("Cannot declare " + name + "'s patch hook");
+        edge(canvas, patch_table, pin(patch_row, 2), root_of(canvas), hook, tensor_fifo(4));
+        edge(canvas, root_of(canvas), hook, patch_table, pin(patch_row, 3), tensor_fifo(4));
+        const auto arrivals = descriptor.empty() ? nodus::kPortEmptyAny : nodus::kPortEmptySkip;
+        for (const int inlet : {0, 1, 3})
+            if (!nodus_headless_set_port_empty(canvas, patch_table, pin(patch_row, inlet), arrivals))
+                throw std::runtime_error("Cannot clock " + name + "'s cable stock");
+        if (!nodus_headless_set_module_empty_input(canvas, patch_table, descriptor.empty()))
+            throw std::runtime_error("Cannot run " + name + "'s cable stock");
+        if (!descriptor.empty()) {
+            auto power = h.lines_of("map_bench_factory_power");
+            if (power.size() != 1) throw std::runtime_error("The wire factory needs a power circuit");
+            q(power.front()); q(power.front());
+            const auto identity = q(power.front());
+            if (identity.empty()) throw std::runtime_error("The cable relaxer is missing its wire factory");
+            char tool[1024]{};
+            const auto source = h.packaged(descriptor);
+            const auto library = (source.parent_path() / "wire-factory-modules").string();
+            if (!nodus_headless_deploy_python_row(source.string().c_str(), "cpython", nullptr, nullptr, nullptr, nullptr,
+                                                  NODUS_REPO_ROOT, library.c_str(), nullptr, tool, sizeof(tool), nullptr, 0, nullptr, 0))
+                throw std::runtime_error("The wire factory's cable relaxer did not deploy");
+            h.tool_ids[tool] = tool;
+            auto* factory = h.machine(h.top, identity);
+            Layout firmware;
+            firmware.inputs = firmware.outputs = 1;
+            firmware.rocker = rear_rocker(h, identity).value_or(true);
+            firmware.power_before_input = true;
+            firmware.work.push_back({tool, {}});
+            const auto solver = board(h, factory, identity + "/Cable relaxer", cls("WireFactoryRelaxer"), firmware);
+            if (!nodus_headless_set_port_empty(factory, solver, 0, nodus::kPortEmptyWait) ||
+                !nodus_headless_set_module_exec_mode(factory, solver, 3))
+                throw std::runtime_error("Cannot clock the wire factory's cable relaxer");
+            const auto fifo = tensor_fifo(2);
+            char why[256]{};
+            if (nodus_headless_connect_across(canvas, patch_table, pin(patch_row, 5), factory, solver, 0,
+                                             "cable_work", &fifo, why, sizeof(why)) < 0 ||
+                nodus_headless_connect_across(factory, solver, 1, canvas, patch_table, pin(patch_row, 6),
+                                             "cable_receipt", &fifo, why, sizeof(why)) < 0 ||
+                !nodus_headless_set_port_empty(canvas, patch_table, pin(patch_row, 6), nodus::kPortEmptySkip))
+                throw std::runtime_error(std::string("Cannot wire the cable relaxer: ") + why);
+            const auto raster = h.raster_board();
+            if (raster.empty()) throw std::runtime_error("The wire factory needs a live geometry receiver");
+            h.cable("@"+name+"/Cable stock.bench_cable_stock:jacket mesh > @"+raster+".phong_raster:28",
+                    "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
+        }
+    }
 }
 
 // ---- the Resident rack and the SpeakToMe Bridge --------------------------------------------------------------------------------

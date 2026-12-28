@@ -32,6 +32,7 @@ struct PhosphorScreenSettings {
     std::string functions;           // the laws, as Turing wrote them
     std::string texel_call, phosphor_call;                      // how the shader calls them, by their columns' names
     std::vector<std::pair<std::string, double>> parameters;     // the tube's columns that the shader is given
+    std::vector<std::uint32_t> tensor_shader;                   // optional SPIR-V for the fitted screen's tensor job
 
     bool valid() const {
         return sample_s > 0. && span > 0. && texels >= 16 && texels <= 4096 && frames >= 1 && exposure > 0. && std::isfinite(exposure) &&
@@ -49,11 +50,16 @@ struct PhosphorScreenSettings {
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
         auto copy = *this;
-        return house::open_settings(w, house::magic("HPHO"), 1) && copy.pass(w).ok;
+        const auto version = tensor_shader.empty() ? 1u : 2u;
+        return house::open_settings(w, house::magic("HPHO"), version) && copy.pass(w).ok &&
+               (version == 1 || w(tensor_shader).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
-        return house::open_settings(r, house::magic("HPHO"), 1) && pass(r).ok && valid();
+        std::uint32_t tag{}, version{};
+        tensor_shader.clear();
+        return r(tag)(version).ok && tag == house::magic("HPHO") && (version == 1 || version == 2) &&
+               pass(r).ok && (version == 1 || (r(tensor_shader).ok && !tensor_shader.empty())) && valid();
     }
 };
 ITool* make_phosphor_screen();
