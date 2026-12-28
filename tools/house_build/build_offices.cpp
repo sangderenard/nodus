@@ -33,6 +33,7 @@
 #include "house/heavens_ephemeris.h"
 #include "house/phong_board.h"
 #include "house/photo_order.h"
+#include "house/face_photo.h"
 #include "house/vcr_capture.h"
 #include "house/playback_signals.h"
 #include "house/data_dish.h"
@@ -1337,6 +1338,9 @@ static_assert(distinct_ports({head_input_port,head_display_info_port,head_displa
               "two of the head's streams share a port");
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 constexpr std::uint16_t head_carried_port=18819;
+constexpr std::uint16_t head_work_readout_port=18821;
+constexpr std::uint16_t head_photo_control_port=18822;
+constexpr std::uint16_t head_photo_pose_port=18823;
 constexpr std::uint16_t head_camera_menu_port=18820;
 constexpr std::uint16_t head_go_to_port=18821;
 static_assert(distinct_ports({head_go_to_port,head_carried_port,head_camera_menu_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
@@ -1378,6 +1382,261 @@ HeadRow head_codec(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& n
     const int row=h.row(canvas,table,"frame_tensor_packet",saved(Codec(video?2:0,0,head_packet_limit,
                                                                  decode?Codec::Mode::decode:Codec::Mode::encode)));
     return {table,row};
+}
+
+std::vector<studio::machines::WorkControl> read_work_controls(HouseBuild& h) {
+    using namespace studio::machines;
+    std::vector<WorkControl> controls;
+    for(auto& line:h.lines_of("face_control")) {
+        WorkControl c;
+        std::string identity,machine,action;
+        bool drag{};
+        std::array<double,6> plane{};
+        if(!(line>>std::quoted(c.machine)>>std::quoted(identity)>>std::quoted(c.label)>>std::quoted(machine)>>std::quoted(action)>>drag))continue;
+        for(auto& v:c.center)line>>v;
+        for(auto& v:plane)line>>v;
+        for(auto& v:c.normal)line>>v;
+        for(auto& v:c.half)line>>v;
+        if(!line)continue;
+        if(c.label.empty())c.label=identity;
+        c.drag=drag;
+        c.identity=identity;
+        controls.push_back(std::move(c));
+    }
+    return controls;
+}
+
+struct WorkStation {
+    studio::machines::WorkControl glass;
+    std::string side, screen_source;
+};
+std::optional<WorkStation> work_station(HouseBuild& h) {
+    auto records = h.lines_of("map_face_photo");
+    if (records.empty()) return {};
+    WorkStation station;
+    std::string screen;
+    if (records.size() != 1 || !(records.front() >> std::quoted(station.glass.machine) >>
+                                 std::quoted(station.side) >> std::quoted(screen)))
+        throw std::runtime_error("Invalid rack photograph");
+    for (auto& line : h.lines_of("panel_screen")) {
+        std::string identity;
+        line >> std::quoted(identity);
+        if (identity != screen) continue;
+        std::array<double, 3> right{}, up{};
+        for (auto& v : station.glass.center) line >> v;
+        for (auto& v : right) line >> v;
+        for (auto& v : up) line >> v;
+        for (auto& v : station.glass.half) line >> v;
+        int width{}, height{};
+        if (!(line >> width >> height >> std::quoted(station.screen_source)) || !station.screen_source.starts_with('@'))
+            throw std::runtime_error("The rack photograph has no live screen");
+        station.glass.normal = {right[1]*up[2]-right[2]*up[1], right[2]*up[0]-right[0]*up[2], right[0]*up[1]-right[1]*up[0]};
+        return station;
+    }
+    throw std::runtime_error("Cannot find rack photograph screen " + screen);
+}
+
+void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
+    using namespace studio::machines;
+    const auto station = work_station(h);
+    if (!station) return;
+    std::ifstream scene(h.packaged("studio-property.sdl.txt"));
+    FacePhotoSettings photo;
+    const auto stacks = h.lines_of("map_rack_photo");
+    std::string stack;
+    if (!stacks.empty()) {
+        std::string extra;
+        std::istringstream record(stacks.front().str());
+        if (stacks.size() != 1 || !(record >> std::quoted(stack)) || (record >> extra) ||
+            stack.empty() || !station->glass.machine.starts_with(stack + "/"))
+            throw std::runtime_error("Invalid assembly for the rack photograph");
+    }
+    struct Face {
+        std::string name, title;
+        Spot middle{}, low{}, high{};
+        std::array<double, 2> half{};
+        double yaw{};
+    };
+    std::optional<Face> subject_face;
+    std::vector<Face> faces;
+    std::string line;
+    while (std::getline(scene, line)) {
+        if (!line.starts_with("photo_subject ")) continue;
+        std::istringstream subject(line.substr(14));
+        Face face;
+        std::string side;
+        if (!(subject >> std::quoted(face.name) >> std::quoted(face.title) >> std::quoted(side)) ||
+            side != station->side) continue;
+        const bool primary = face.name == station->glass.machine;
+        if (!primary && (stack.empty() || !face.name.starts_with(stack + "/") || !face.name.ends_with("/chassis")))
+            continue;
+        if (!(subject >> face.yaw >> face.middle[0] >> face.middle[1] >> face.middle[2] >>
+                        face.half[0] >> face.half[1]) || face.half[0] <= 0 || face.half[1] <= 0)
+            throw std::runtime_error("Invalid rack photograph framing");
+        if (!stack.empty()) {
+            for (auto& v : face.low) subject >> v;
+            for (auto& v : face.high) subject >> v;
+            if (!subject) throw std::runtime_error("Missing bounds for " + face.name);
+        }
+        if (primary) subject_face = face;
+        else faces.push_back(std::move(face));
+    }
+    if (!subject_face) throw std::runtime_error("No authored faceplate for " + station->glass.machine);
+    auto& frame = *subject_face;
+    const auto right = face_right(frame.yaw), facing = face_out(frame.yaw);
+    if (!stack.empty()) {
+        const auto touches = [](const Face& a, const Face& b) {
+            constexpr double contact_tolerance = .001;
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                if (a.high[axis] + contact_tolerance < b.low[axis] ||
+                    b.high[axis] + contact_tolerance < a.low[axis]) return false;
+            return true;
+        };
+        std::vector<Face> touching{frame};
+        for (std::size_t i = 0; i < touching.size(); ++i) {
+            for (auto it = faces.begin(); it != faces.end();) {
+                if (dot(facing, face_out(it->yaw)) > .98 && touches(touching[i], *it)) {
+                    touching.push_back(std::move(*it));
+                    it = faces.erase(it);
+                } else ++it;
+            }
+        }
+        if (touching.size() > 1) {
+            double left = dot(right, frame.middle) - frame.half[0], rightmost = left + 2 * frame.half[0];
+            double bottom = frame.middle[1] - frame.half[1], top = bottom + 2 * frame.half[1];
+            double front = dot(facing, frame.middle);
+            for (const auto& face : touching) {
+                const double x = dot(right, face.middle);
+                left = std::min(left, x - face.half[0]);
+                rightmost = std::max(rightmost, x + face.half[0]);
+                bottom = std::min(bottom, face.middle[1] - face.half[1]);
+                top = std::max(top, face.middle[1] + face.half[1]);
+                front = std::max(front, dot(facing, face.middle));
+            }
+            const double x = (left + rightmost) * .5;
+            frame.middle = {right[0] * x + facing[0] * front, (bottom + top) * .5,
+                            right[2] * x + facing[2] * front};
+            frame.half = {(rightmost - left) * .5, (top - bottom) * .5};
+            frame.name = frame.title = stack;
+        }
+    }
+    FacePhotoShot shot;
+    const auto copy = [](auto& destination, const std::string& in) {
+        std::copy_n(in.begin(), std::min(in.size(), destination.size() - 1), destination.begin());
+    };
+    copy(shot.print.name, frame.name);
+    copy(shot.print.title, frame.title);
+    copy(shot.print.side, station->side);
+    shot.print.yaw = frame.yaw;
+    shot.print.middle = frame.middle;
+    const auto wide = 2.2 * frame.half[0], tall = 2.2 * frame.half[1];
+    const auto density = std::min(8000., 8192. / std::max(wide, tall));
+    PhotoOrder order;
+    order.width = std::max(16, int(std::lround(wide * density)));
+    order.height = std::max(16, int(std::lround(tall * density)));
+    shot.print.distance = std::max(wide, tall);
+    shot.print.scale = tall / order.height;
+    order.vertical_fov = 2. * std::atan(.5 * tall / shot.print.distance) * 180. / std::numbers::pi;
+    order.ticket = 1;
+    for (std::size_t i = 0; i < 3; ++i) {
+        order.eye[i] = frame.middle[i] + facing[i] * shot.print.distance;
+        order.direction[i] = -facing[i];
+    }
+    std::map<int,std::array<double,16>> base;
+    for (auto& line : h.lines_of("map_photo_base"))
+        for (int pose{}; line >> pose;) {
+            auto& transform=base[pose];
+            transform[15]=1.;
+        }
+    order.stands.assign(base.begin(),base.end());
+    for (auto& line : h.lines_of("map_photo_key")) {
+        FacePhotoShot layer;
+        WorkControl footprint;
+        footprint.machine=frame.name;
+        footprint.normal=facing;
+        std::string identity;
+        int count{};
+        if (!(line >> std::quoted(identity) >> layer.patch.key)) throw std::runtime_error("Invalid photo key");
+        for (auto& v : footprint.center) line >> v;
+        for (auto& v : footprint.half) line >> v;
+        if (!(line >> count) || count<1 || count>100) throw std::runtime_error("Invalid photo key poses for "+identity);
+        auto transforms=base;
+        while (count--) {
+            int pose{};
+            if (!(line >> pose) || pose<=0) throw std::runtime_error("Invalid photo key pose for "+identity);
+            for (auto& v : transforms[pose]) line >> v;
+        }
+        if (!line) throw std::runtime_error("Incomplete photo key for "+identity);
+        const auto box=work_box(shot.print,order.width,order.height,footprint);
+        if (!box) throw std::runtime_error("Photo key is outside the sensor: "+identity);
+        // Keep every exposure in the original sensor coordinates. The LCD slots
+        // already have disjoint extents, so round their boundaries consistently.
+        const auto [x,y,hw,hh]=*box;
+        const auto bound=[](double v,int size) { return std::clamp(int(std::lround(v*size)),0,size); };
+        const int left=bound(x-hw,order.width), top=bound(y-hh,order.height);
+        const int right=bound(x+hw,order.width), bottom=bound(y+hh,order.height);
+        if (right<=left || bottom<=top) throw std::runtime_error("Empty photo key crop for "+identity);
+        auto exposure=order;
+        exposure.ticket=2+photo.shots.size();
+        exposure.window=PhotoWindow{left,top,right-left,bottom-top};
+        exposure.stands.assign(transforms.begin(),transforms.end());
+        layer.patch.photo=shot.print.name;
+        layer.patch.side=shot.print.side;
+        copy(layer.patch.layer,identity);
+        layer.patch.sequence=exposure.ticket;
+        layer.patch.x=left; layer.patch.y=top;
+        layer.request=encode_photo_order(exposure);
+        photo.shots.push_back(std::move(layer));
+    }
+    shot.request = encode_photo_order(order);
+    photo.shots.push_back(std::move(shot));
+
+    const auto raster = h.raster_board();
+    const auto make = [&](const std::string& name, const std::string& tool, const Bytes& settings) {
+        const int table = h.table(canvas, name);
+        h.power_board(canvas, table, always_on(), {});
+        h.row(canvas, table, tool, settings);
+        return table;
+    };
+    const auto folder = (h.home / "photos").u8string();
+    if (photo.shots.size()>1) {
+        photo.album.assign(folder.begin(),folder.end());
+        const auto version=fs::last_write_time(h.packaged("studio-property.sdl.txt")).time_since_epoch();
+        photo.revision=std::to_string(version.count())+"-"+std::to_string(photo.shots.size());
+    }
+    make("Rack face camera", "face_photo", saved(photo));
+    const int album=make("Rack photo album", "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}, read_work_controls(h),photo.revision}));
+    if (!nodus_headless_set_module_exec_mode(canvas,album,3))
+        throw std::runtime_error("Cannot run the rack photo album on its own");
+    constexpr auto image = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+    h.cable("@Rack face camera.face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin),
+            "bytes 8 slots 2 type abstract-tensor dtype 16 empty any");
+    h.cable("@" + raster + ".phong_raster:" + std::to_string(raster_photo_pin) + " > @Rack face camera.face_photo:photo",
+            "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 2 empty skip");
+    h.cable("@Rack face camera.face_photo:print > @Rack photo album.photo_album:prints",
+            "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty any");
+    if (photo.shots.size()>1)
+        h.cable("@Rack face camera.face_photo:pose patch > @Rack photo album.photo_album:pose patch",
+                "bytes " + std::to_string(sizeof(PhotoPatch)) + " slots 4 empty any");
+
+    const auto colon = station->screen_source.rfind(':');
+    const auto dot = station->screen_source.rfind('.', colon);
+    if (colon == std::string::npos || dot == std::string::npos)
+        throw std::runtime_error("Invalid rack readout source");
+    h.split(station->screen_source.substr(1, dot - 1), station->screen_source.substr(dot + 1, colon - dot - 1),
+            {station->screen_source.substr(colon + 1)}, 8, true, true);
+    head_codec(h, canvas, "Native readout packet", false, false);
+    head_stream(h, canvas, "Native readout", device_port(h, head_work_readout_port), -1, true, false, true);
+    h.cable(station->screen_source + " > @Native readout packet.frame_tensor_packet:tensor in", image);
+    h.cable("@Native readout packet.frame_tensor_packet:tensor out > @Native readout.tcp_byte_stream:send", image);
+    if (h.has("map_photo_state")) {
+        head_stream(h,canvas,"Native equipment pose",device_port(h,head_photo_pose_port),sizeof(PhotoVisualState),true,false,true);
+        std::set<std::string> machines;
+        for (auto& line : h.lines_of("map_photo_state")) machines.insert(word(line,"equipment pose machine"));
+        for (const auto& machine : machines)
+            h.cable("@"+machine+".board_controls:equipment pose > @Native equipment pose.tcp_byte_stream:send",
+                    cable_text(sizeof(PhotoVisualState),16));
+    }
 }
 
 std::string go_to_board(HouseBuild& h) {
@@ -1443,6 +1702,9 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
                     sizeof(studio::machines::PlayerCameraMenu),true,false,false);
     h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
             cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
+    if (h.has("map_walk_board"))
+        head_stream(h,canvas,"Native head photo controls",device_port(h,head_photo_control_port),
+                    sizeof(studio::machines::PhotoControlUse),false,false);
     head_stream(h,canvas,"Native head display info",device_port(h,head_display_info_port),sizeof(NodusShellDisplayInfo),false,false,false,true);
     auto cameras=h.lines_of("map_view_rack");
     if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");
@@ -1456,6 +1718,7 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
     }
     head_stream(h,canvas,"Native head pointer",device_port(h,head_pointer_port),sizeof(NodusShellPointer),true,false,true);
+    lay_work_station(h, canvas);
     // Where the player stands and looks, for the head's work view; the newest.
     if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
         const auto walker=word(walkers.front(),"walk board");
@@ -1803,33 +2066,45 @@ void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas
     const auto tool=peer.tool_id("work_view"),shelf_tool=peer.tool_id("photo_shelf");
     if(tool.empty()||shelf_tool.empty()||!house.has("map_walk_board"))return;
     WorkViewSettings settings;
+    if (const auto station = work_station(house)) settings.readout = station->glass;
     for(auto& line:house.lines_of("controls")) {
         double move{},run{},jump{},look{};
         if(line>>move>>run>>jump>>look&&look>0)settings.sensitivity=look;
     }
-    for(auto& line:house.lines_of("face_control")) {
-        WorkControl c;
-        std::string identity,machine,action;
-        bool drag{};
-        std::array<double,6> plane{};
-        if(!(line>>std::quoted(c.machine)>>std::quoted(identity)>>std::quoted(c.label)>>std::quoted(machine)>>std::quoted(action)>>drag))continue;
-        for(auto& v:c.center)line>>v;
-        for(auto& v:plane)line>>v;
-        for(auto& v:c.normal)line>>v;
-        for(auto& v:c.half)line>>v;
-        if(!line)continue;
-        if(c.label.empty())c.label=identity;
-        settings.controls.push_back(std::move(c));
-    }
+    settings.controls=read_work_controls(house);
     const auto aim=head_stream(peer,canvas,"Device aim",device_port(house,head_aim_port),sizeof(InventoryPickupRay),false,true);
     const auto [view,row]=lay_row(canvas,"Work view",tool.c_str(),saved(settings));
     const auto folder=(house.home/"photos").u8string();
     const auto [shelf,reader]=lay_row(canvas,"Photo shelf",shelf_tool.c_str(),saved(PhotoAlbumSettings{{folder.begin(),folder.end()}}));
     lay_view_between(canvas,view,row);
+    const auto action=head_stream(peer,canvas,"Device photo controls",device_port(house,head_photo_control_port),
+                                  sizeof(PhotoControlUse),true,true);
+    lay_cable(canvas,{view,row_contact(row,14),action.table,contact(action.row,0)},fifo(sizeof(PhotoControlUse),8));
     lay_cable(canvas,{aim.table,contact(aim.row,1),view,row_contact(row,5)},fifo(sizeof(InventoryPickupRay),2));
     lay_cable(canvas,{view,row_contact(row,11),shelf,row_contact(reader,0)},fifo(sizeof(PhotoAsk),2));
-    lay_cable(canvas,{shelf,row_contact(reader,1),view,row_contact(row,12)},fifo(sizeof(PhotoPrint),2));
+    lay_cable(canvas,{shelf,row_contact(reader,1),view,row_contact(row,12)},fifo(sizeof(PhotoWorkPrint),2));
+    lay_cable(canvas,{shelf,row_contact(reader,2),view,row_contact(row,15)},fifo(sizeof(PhotoPatch),32));
+    if (!nodus_headless_set_port_empty(canvas,view,row_contact(row,15),nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the pose patches");
+    if (settings.readout) {
+        const auto stream = head_stream(peer, canvas, "Device readout", device_port(house, head_work_readout_port), -1, false, true);
+        const auto unpack = head_codec(peer, canvas, "Device readout packet", true, false);
+        auto frames = tensors(2);
+        frames.top_k = 1;
+        edge(canvas, stream.table, contact(stream.row, 1), unpack.table, contact(unpack.row, 0), frames, "rack readout packet");
+        lay_cable(canvas, {unpack.table, contact(unpack.row, 1), view, row_contact(row, 13)}, frames);
+        if (!nodus_headless_set_port_empty(canvas, view, row_contact(row, 13), nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot clock the rack readout");
+    }
+    if (house.has("map_photo_state")) {
+        const auto state=head_stream(peer,canvas,"Device equipment pose",device_port(house,head_photo_pose_port),
+                                    sizeof(PhotoVisualState),false,true);
+        lay_cable(canvas,{state.table,contact(state.row,1),view,row_contact(row,16)},fifo(sizeof(PhotoVisualState),16));
+        if (!nodus_headless_set_port_empty(canvas,view,row_contact(row,16),nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot clock the equipment pose state");
+    }
     if(!nodus_headless_set_port_empty(canvas,view,row_contact(row,12),nodus::kPortEmptySkip)||
+       !nodus_headless_set_port_empty(canvas,shelf,row_contact(reader,0),nodus::kPortEmptyAny)||
        !nodus_headless_set_module_empty_input(canvas,shelf,1)||!nodus_headless_set_module_exec_mode(canvas,shelf,3))
         throw std::runtime_error("Cannot clock the work view");
 }
