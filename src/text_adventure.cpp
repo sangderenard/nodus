@@ -93,6 +93,12 @@ bool project_room(GenericObject& self, std::uint32_t count) {
     return true;
 }
 
+bool roll_notice(std::uint32_t& seed, std::uint32_t odds = 2) {
+    std::minstd_rand dice(seed);
+    seed = static_cast<std::uint32_t>(dice());
+    return seed <= dice.max() / odds;
+}
+
 bool append_notices(GenericObject& self, std::size_t place, std::string_view room,
                     std::string& paragraph, std::string* error) {
     auto& seed = *static_cast<std::uint32_t*>(self.data("notice_seed"));
@@ -104,11 +110,7 @@ bool append_notices(GenericObject& self, std::size_t place, std::string_view roo
         if (error) *error = "Object count exceeds the text adventure's place layout";
         return false;
     }
-    std::minstd_rand dice(seed);
-    const auto notice = [&] {
-        seed = static_cast<std::uint32_t>(dice());
-        return seed <= dice.max() / 2;
-    };
+    const auto notice = [&] { return roll_notice(seed); };
     if (!count) {
         if (notice()) {
             paragraph += "\n\nYou notice there are no objects in ";
@@ -129,6 +131,45 @@ bool append_notices(GenericObject& self, std::size_t place, std::string_view roo
         paragraph += ".";
     }
     return true;
+}
+
+bool inspect_object(GenericObject& self, std::uint32_t place, std::string_view target, std::string& reply) {
+    const auto room = read_room(self, place);
+    const auto room_name = read_text(room.label.data(), room.label.size());
+    const auto count = std::min<std::size_t>(room.object_count, text_adventure_objects_per_place);
+    for (std::size_t item = 0; item < count; ++item) {
+        const auto name = read_text(room.objects.data() + item * text_adventure_label_bytes, text_adventure_label_bytes);
+        if (normalized(name) != target) continue;
+        reply = "You examine " + std::string(name) + " in " + std::string(room_name) + ".";
+        auto& seed = *static_cast<std::uint32_t*>(self.data("notice_seed"));
+        if (!seed) return true;
+        const auto* details = static_cast<const char*>(self.data("object_details"));
+        if (!details) return true;
+        auto lines = read_text(details, text_adventure_object_details_bytes);
+        const auto key = std::string(room_name) + "\t" + std::string(name) + "\t";
+        while (!lines.empty()) {
+            const auto end = lines.find('\n');
+            auto line = lines.substr(0, end);
+            lines.remove_prefix(end == std::string_view::npos ? lines.size() : end + 1);
+            if (!line.starts_with(key)) continue;
+            line.remove_prefix(key.size());
+            const auto separator = line.find('\t');
+            if (separator == std::string_view::npos) continue;
+            const auto kind = line.substr(0, separator);
+            const auto label = line.substr(separator + 1);
+            if (kind.empty() || label.empty() || !roll_notice(seed, kind == "front control" ? 2 : 4))
+                continue;
+            if (reply.size() + kind.size() + label.size() + 28 >= text_adventure_paragraph_bytes)
+                break;
+            reply += "\n\nYou notice the ";
+            reply += kind;
+            reply += " labeled ";
+            reply += label;
+            reply += ".";
+        }
+        return true;
+    }
+    return false;
 }
 
 // Record the same place and object data the native turn used, including
@@ -230,6 +271,8 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
     std::uint32_t selection{};
     std::string paragraph;
     const auto verb = normalized(input);
+    const auto examination = verb.starts_with("examine ") ? std::string_view(verb).substr(8) :
+                             verb.starts_with("look at ") ? std::string_view(verb).substr(8) : std::string_view{};
     const auto* visited = static_cast<const std::uint8_t*>(self.data("visited_rooms"));
     const auto current = *static_cast<const std::uint32_t*>(self.data("current_room"));
     const bool carrying_map = *static_cast<const std::uint32_t*>(self.data("map_carried")) != 0;
@@ -282,6 +325,8 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
             paragraph += read_room(self, static_cast<std::uint32_t>(destination)).label.data();
             paragraph += ".";
         }
+    } else if (room_count && !examination.empty() && inspect_object(self, current, examination, paragraph)) {
+        // Object examinations roll their own authored details on this turn.
     } else if (verb == "where") {
         paragraph = "You are in ";
         paragraph += static_cast<const char*>(self.data("title"));
@@ -379,8 +424,8 @@ bool respond(GenericObject& self, const std::vector<SlotValue>&, SlotValue*, std
 
 } // namespace
 
-const ClassBinding& text_adventure_binding() {
-    static const ClassBinding binding = [] {
+const ClassBinding& text_adventure_binding(bool object_details) {
+    const auto make_binding = [](bool include_details) {
         ClassSchema schema;
         schema.identity = "text_adventure";
         schema.origin_language = "c++";
@@ -408,12 +453,16 @@ const ClassBinding& text_adventure_binding() {
             {"paragraph", "uint8", -1, text_adventure_paragraph_bytes},
             {"selection", "uint32"},
         };
+        if (include_details)
+            schema.fields.push_back({"object_details", "uint8", -1, text_adventure_object_details_bytes});
         schema.methods = {{"respond", "nodus.text_adventure.respond", 0, false}};
         ClassBinding result(std::move(schema));
         result.bind("respond", respond);
         return result;
-    }();
-    return binding;
+    };
+    static const auto full = make_binding(true);
+    static const auto previous = make_binding(false);
+    return object_details ? full : previous;
 }
 
 } // namespace nodus::oop

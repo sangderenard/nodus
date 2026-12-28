@@ -82,6 +82,8 @@ int main() {
     write(rooms[0].label.data(), "Rear Path");
     write(rooms[1].label.data(), "West Courtyard");
     write(rooms[2].label.data(), "East Courtyard");
+    write(rooms[0].objects.data(), "Lamp");
+    rooms[0].object_count = 1;
     rooms[0].adjacent[0] = 1;
     rooms[0].adjacent_count = 1;
     rooms[1].adjacent[0] = 0;
@@ -114,6 +116,21 @@ int main() {
     map_carried = 0;
     if (!ask("go to East Courtyard", 0, "I haven't seen East Courtyard.") || *destination != -1) {
         std::cerr << "An unvisited destination remained unlocked after removing the map: " << paragraph << '\\n';
+        return 1;
+    }
+    write(table->field("object_details"),
+          "Rear Path\tLamp\tfront control\tswitch\n"
+          "Rear Path\tLamp\trear connector\tcord socket\n"
+          "West Courtyard\tLamp\tfront control\tother switch\n");
+    seed = 1;
+    if (!ask("LOOK AT Lamp", 0, "You examine Lamp in Rear Path.\n\nYou notice the front control labeled switch.\n\nYou notice the rear connector labeled cord socket.")) {
+        std::cerr << "Object detail roll failed: " << paragraph << '\n';
+        return 1;
+    }
+    seed = 182605794;
+    if (!ask("examine Lamp", 0, "You examine Lamp in Rear Path.") ||
+        !ask("examine unknown device", 0, "I haven't seen unknown device.")) {
+        std::cerr << "Object examination leaked details: " << paragraph << '\n';
         return 1;
     }
     std::cout << "Text adventure dispatched through the object bound to the table's shared fields\n";

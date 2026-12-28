@@ -52,7 +52,7 @@ def read_house(path):
     return rooms
 
 
-def generate(model, soul, room, extent, ground, objects, earlier):
+def generate(model, soul, room, extent, ground, objects, earlier, count):
     # An array keeps the output short. Each array position names an immediate object in the input.
     schema = {
         "type": "object",
@@ -76,23 +76,37 @@ def generate(model, soul, room, extent, ground, objects, earlier):
         "A bare label or an announcement that something exists is incomplete. "
         "Put the flourish in the introduction itself. "
         "Use only the supplied facts. Never infer the object's appearance, condition or operation. "
-        "Use the previous room paragraphs only to choose different phrasing. Return only the JSON object.\n"
+        f"Return {count} distinct tellings, each with its own room paragraph and object array. "
+        "Vary the phrasing and the introductions within this batch. Use previous room paragraphs only "
+        "to choose different phrasing. Return only the JSON object.\n"
         + json.dumps({"room": room, "dimensions": extent, "ground": ground,
                       "objects": objects, "previous_room_paragraphs": [item["room"] for item in earlier]},
                      ensure_ascii=False)
     )
+    schema = {
+        "type": "object",
+        "properties": {"variants": {"type": "array", "items": schema, "minItems": count, "maxItems": count}},
+        "required": ["variants"],
+        "additionalProperties": False,
+    }
     body = {
         "model": model.alias,
         "messages": [{"role": "system", "content": soul}, {"role": "user", "content": prompt}],
         "response_format": {"type": "json_schema", "json_schema": {"name": "house_room", "schema": schema}},
-        "max_tokens": 150 + 40 * len(objects),
+        "max_tokens": 32 + count * (150 + 40 * len(objects)),
         "temperature": 0.55,
     }
     request = Request(f"http://127.0.0.1:{model.port}/v1/chat/completions",
                       data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     with urlopen(request, timeout=model.timeout_seconds) as response:
         content = json.load(response)["choices"][0]["message"]["content"]
-    result = json.loads(content)
+    variants = json.loads(content)["variants"]
+    if not isinstance(variants, list) or len(variants) != count:
+        raise ValueError("Gemma returned the wrong number of variants")
+    return variants
+
+
+def checked_variant(result, room, extent, objects):
     prose, paragraphs = result["room"], result["objects"]
     if not isinstance(paragraphs, list) or len(paragraphs) != len(objects):
         raise ValueError("Gemma returned the wrong number of object descriptions")
@@ -160,29 +174,41 @@ def bake(local_model, model, soul, rooms, path, layers):
 
     skipped = 0
     with local_model(model):
-        for layer in range(layers):
-            for _ in range(3):
-                pending = [room for room, draft in drafts.items() if len(catalog[draft]) <= layer]
-                if not pending:
-                    break
-                for room in pending:
-                    extent, ground, objects = rooms[room]
-                    variants = catalog[drafts[room]]
+        # Complete a place before asking for another. Budget the output from
+        # the size of a telling and leave room for the soul and authored facts.
+        for room, (extent, ground, objects) in rooms.items():
+            variants = catalog[drafts[room]]
+            failures = 0
+            while len(variants) < layers and failures < 5:
+                fit = max(1, (model.context - 2048) // (150 + 40 * len(objects)))
+                count = min(layers - len(variants), fit)
+                if failures:
+                    count = max(1, count // (failures + 1))
+                result = []
+                try:
+                    result = generate(model, soul, room, extent, ground, objects, variants, count)
+                except (OSError, ValueError, KeyError, IndexError, TypeError) as error:
+                    print(f"{room}: batch rejected ({error})", file=sys.stderr, flush=True)
+                    skipped += 1
+                before = len(variants)
+                for item in result:
                     try:
-                        variant = generate(model, soul, room, extent, ground, objects, variants)
-                    except (OSError, ValueError, KeyError, IndexError) as error:
-                        print(f"{room}: layer {layer + 1} rejected ({error})", file=sys.stderr, flush=True)
-                        skipped += 1
-                        continue
-                    if variant in variants:
-                        print(f"{room}: layer {layer + 1} duplicated an earlier variant", file=sys.stderr, flush=True)
+                        variant = checked_variant(item, room, extent, objects)
+                        if variant in variants:
+                            raise ValueError("duplicated an earlier variant")
+                    except (ValueError, KeyError, TypeError) as error:
+                        print(f"{room}: variant rejected ({error})", file=sys.stderr, flush=True)
                         skipped += 1
                         continue
                     variants.append(variant)
-                    temporary = path.with_suffix(path.suffix + ".tmp")
-                    temporary.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                    temporary.replace(path)
-                    print(f"{room}: layer {layer + 1} saved ({len(objects)} unique objects)", flush=True)
+                if len(variants) == before:
+                    failures += 1
+                    continue
+                failures = 0
+                temporary = path.with_suffix(path.suffix + ".tmp")
+                temporary.write_text(json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                temporary.replace(path)
+                print(f"{room}: {len(variants)}/{layers} variants saved ({len(objects)} objects)", flush=True)
     incomplete = sum(len(catalog[draft]) < layers for draft in drafts.values())
     print(f"{len(rooms) - incomplete}/{len(rooms)} rooms have {layers} layers ({skipped} rejected attempts).", flush=True)
     return bool(incomplete)

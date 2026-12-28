@@ -26,6 +26,16 @@ def render_baked_prose(reply, catalog):
     prose, separator, menu = reply.partition("\n\nChoices\n")
     paragraphs = prose.split("\n\n")
     notices = {}
+    if paragraphs[0].startswith("You examine "):
+        for key, variants in catalog.items():
+            room = key.partition(" spans ")[0]
+            place = f" in {room}."
+            if not variants or not paragraphs[0].endswith(place):
+                continue
+            name = paragraphs[0].removeprefix("You examine ").removesuffix(place)
+            description = random.choice(variants)["objects"].get(name)
+            if description:
+                return paragraphs[0] + "\n\n" + description + reply[len(paragraphs[0]):]
     for index, paragraph in enumerate(paragraphs):
         dimensions, marker, rest = paragraph.partition(". It has ")
         if not marker:

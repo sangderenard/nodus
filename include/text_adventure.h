@@ -21,6 +21,7 @@ struct TextAdventureOrder {
 };
 
 inline constexpr std::size_t text_adventure_state_bytes = 16384;
+inline constexpr std::size_t text_adventure_object_details_bytes = 65536;
 inline constexpr std::size_t text_adventure_room_capacity = 64;
 inline constexpr std::uint64_t text_adventure_progress = std::uint64_t{1} << 63;
 
@@ -52,6 +53,6 @@ static_assert(sizeof(TextAdventureOrder) == 264 && sizeof(TextAdventureReply) ==
 
 // The faculty's class binding. It can own an object or view a table's
 // existing TableObject using GenericObject's shared-storage constructor.
-const ClassBinding& text_adventure_binding();
+const ClassBinding& text_adventure_binding(bool object_details = true);
 
 } // namespace nodus::oop

@@ -88,13 +88,13 @@ public:
         TextAdventureOrder order;
         TextAdventureReply reply;
         std::size_t size{};
-        const auto& binding = text_adventure_binding();
         // The native object accessors identify a TableObject. Borrow it only
         // for this turn, so the adapter neither replaces nor owns table state.
         const auto access = nodus::table_object_access(nullptr);
         auto* table = context.object && context.object->host && context.object->field == access.field &&
                       context.object->identity == access.identity
             ? static_cast<nodus::TableObject*>(context.object->host) : nullptr;
+        const auto& binding = text_adventure_binding(table && table->field("object_details"));
         if (table && table->table_class().same_layout(binding.table_class())) {
             GenericObject adventure(binding, std::shared_ptr<nodus::TableObject>(
                 std::shared_ptr<nodus::TableObject>{}, table));

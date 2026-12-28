@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <memory>
@@ -430,8 +431,13 @@ CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map
 } // namespace
 
 int main(int argc, char** argv) try {
+    const char* details_file{};
+    if (argc >= 3 && std::string_view(argv[argc - 2]) == "--object-details") {
+        details_file = argv[argc - 1];
+        argc -= 2;
+    }
     if (argc < 7 || argc > 15 || argc == 11 || argc == 13 || argc == 14) {
-        std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity [walk board identity [narrator eth0 localhost port]]\n");
+        std::fprintf(stderr, "usage: nodus_text_adventure_lay <input.canvas> <output.canvas> <map table identity> <port> <text_adventure_io library> <tcp_byte_stream library> [map state table identity [walk board identity [narrator eth0 localhost port]] [--object-details FILE]\n");
         return 2;
     }
     const int port = localhost_port(argv[4]);
@@ -502,6 +508,16 @@ int main(int argc, char** argv) try {
         if (!data) throw std::runtime_error(std::string("Missing text adventure field ") + name);
         return data;
     };
+    if (details_file) {
+        std::ifstream details(details_file, std::ios::binary);
+        if (!details) throw std::runtime_error("Cannot open the text adventure object details");
+        auto* target = static_cast<char*>(field("object_details"));
+        details.read(target, text_adventure_object_details_bytes - 1);
+        const auto bytes = details.gcount();
+        if (details.bad() || details.peek() != std::char_traits<char>::eof())
+            throw std::runtime_error("The text adventure object details exceed the table capacity");
+        target[bytes] = '\0';
+    }
     const auto write = [](void* target, std::string_view value) {
         if (value.size() >= text_adventure_label_bytes)
             throw std::runtime_error("A map fact does not fit the text adventure object");
