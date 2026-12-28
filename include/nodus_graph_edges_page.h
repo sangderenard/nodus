@@ -87,9 +87,9 @@ function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) ret
     const mine=ends(here,a), its=ends(there,b), n=i=>l[i]||0;
     const prior=joined.get(left);
     if(prior?.has(right)||joined.get(right)?.has(left)) return;
-    const lay=(from,to,packets,bytes,refused,dropped)=>{
+    const lay=(from,to,packets,bytes,refused,dropped,metered=true)=>{
       if(!from||!to)return false;
-      p.crossing.push([from[0],to[0],from[1],to[1],[3,1,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]);
+      p.crossing.push([from[0],to[0],from[1],to[1],[metered?3:1,metered?1:0,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]);
       return true;
     };
     const routes=[
@@ -98,7 +98,7 @@ function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) ret
       lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0),
       lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0)
     ];
-    if(!routes.some(Boolean)&&(!reported||!lay([left,0],[right,0],0,0,0,0))) return;
+    if(!routes.some(Boolean)&&(!reported||!lay([left,0],[right,0],0,0,0,0,false))) return;
     if(!prior)joined.set(left,new Set());
     joined.get(left).add(right);shown.add(left);shown.add(right);
   };
