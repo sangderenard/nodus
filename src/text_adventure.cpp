@@ -461,9 +461,11 @@ bool inspect_object(GenericObject& self, std::uint32_t place, std::string_view t
                     auto end = rows.find('\n');
                     auto row = rows.substr(0,end);
                     auto separator = row.find('\t');
-                    if (separator != row.npos && ((present[tool]==1 && row.starts_with("service_remove_words\t")) ||
-                        (present[tool]==2 && row.starts_with("service_install_words\t"))))
-                        reply += "\n" + std::string(row.substr(separator+1)) + " " + name;
+                    if (separator != row.npos) {
+                        const auto pose = text_adventure_service_pose(row.substr(0,separator));
+                        if (pose && present[tool]==pose)
+                            reply += "\n" + std::string(row.substr(separator+1)) + " " + name;
+                    }
                     rows.remove_prefix(end == rows.npos ? rows.size() : end+1);
                 }
             }

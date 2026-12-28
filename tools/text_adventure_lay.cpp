@@ -681,11 +681,12 @@ PlayerFitting fit_players(NodusHeadlessGraph* root, const char* scene) {
         if (!nodes.insert(id->s).second) throw std::runtime_error("Duplicate instance " + id->s);
         ordinal.emplace(id->s, std::int32_t(result.instances++));
         std::string words;
-        for (auto key : {"service_remove_words","service_install_words"}) {
+        for (auto [key, operation] : {std::pair{"service_remove_words","remove"},
+                                     std::pair{"service_install_words","install"}}) {
             if (const auto* verbs = node.get(key)) for (const auto& verb : verbs->a) {
                 if (verb.s.empty() || verb.s.find_first_of("\t\r\n") != std::string::npos)
                     throw std::runtime_error("Invalid authored service phrase");
-                words += std::string(key) + "\t" + verb.s + "\n";
+                words += std::string(operation) + "\t" + verb.s + "\n";
             }
         }
         if (!words.empty()) result.service_words.emplace(id->s, std::move(words));
@@ -828,8 +829,10 @@ void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int na
         static_cast<std::int32_t*>(field("item_instance"))[i] = players.item_instances.at(i);
         std::memcpy(static_cast<char*>(field("item_identities")) + i*128,part.identity.c_str(),part.identity.size()+1);
         if (auto phrases=players.service_words.find(part.identity); phrases!=players.service_words.end()) {
-            if (!players.service.contains(i) || index<0 || phrases->second.size()>=text_adventure_command_bytes)
+            if (!players.service.contains(i) || index<0)
                 throw std::runtime_error("Unbound service target " + part.identity);
+            if (phrases->second.size()>=text_adventure_command_bytes)
+                throw std::runtime_error("Service vocabulary exceeds storage for " + part.identity);
             std::memcpy(static_cast<char*>(field("service_words")) + i*text_adventure_command_bytes,
                         phrases->second.c_str(),phrases->second.size()+1);
         }
@@ -880,8 +883,9 @@ void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int na
     int control_row{}, state_row{}, safe_row{};
     stream_board(cabinet, "Player control", 1820, tcp, players.controls, 0, sizeof(MapPlaybackEvent), false, control_row, 32);
     stream_board(cabinet, "Player map state", 2100, tcp, players.state, -1, 0, false, state_row, 4);
-    stream_board(cabinet, "Safe", 1200, tcp, players.safe, sizeof(PlayerTextOrder), sizeof(PlayerTextReply), true, safe_row);
-    const auto safe = "@Safe." + std::to_string(safe_row) + ":";
+    const char* safe_link = "Safe connection";
+    stream_board(cabinet, safe_link, 1200, tcp, players.safe, sizeof(PlayerTextOrder), sizeof(PlayerTextReply), true, safe_row);
+    const auto safe = std::string("@") + safe_link + "." + std::to_string(safe_row) + ":";
     cable(graph, text + "Safe order", safe + "send", record(sizeof(PlayerTextOrder), 4));
     cable(graph, safe + "receive", text + "Safe reply", record(sizeof(PlayerTextReply), 4));
     cable(graph, safe + "connected", text + "Safe connected", record(sizeof(std::int32_t), 4));

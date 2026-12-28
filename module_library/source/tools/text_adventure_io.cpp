@@ -329,6 +329,8 @@ public:
                                 phrases.remove_prefix(end==phrases.npos ? phrases.size() : end+1);
                                 const auto tab = line.find('\t');
                                 if (tab==line.npos) continue;
+                                const auto pose = text_adventure_service_pose(line.substr(0,tab));
+                                if (!pose) continue;
                                 const auto verb = normalized(std::string(line.substr(tab+1)));
                                 if (verb.empty() || !command.starts_with(verb + " ")) continue;
                                 auto target = command.substr(verb.size()+1);
@@ -338,7 +340,7 @@ public:
                                 if (resolved!=int(i)) continue;
                                 if (!state->allows(ControlPermission::rack)) { answer(order.ticket,rack_refusal); return; }
                                 if (!have_poses_ || !present[i]) { answer(order.ticket,script::awaiting); return; }
-                                if ((present[i]==1) != (line.substr(0,tab)=="service_remove_words")) {
+                                if (present[i]!=pose) {
                                     answer(order.ticket,script::wrong_pose); return;
                                 }
                                 const auto ticket = std::int64_t(++request_id_);

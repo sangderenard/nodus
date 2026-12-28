@@ -193,7 +193,7 @@ static void exercise(bool fused, bool fitted=false, bool library=false) {
         std::strcpy(static_cast<char*>(table.field("item_identities")),"Service cabinet/Room editor/room-tool.grip");
         std::strcpy(static_cast<char*>(table.field("item_identities"))+128,"Service cabinet/map-service-cabinet.front_bolt_top_left");
         std::strcpy(static_cast<char*>(table.field("service_words"))+text_adventure_command_bytes,
-                    "service_remove_words\tloosen\nservice_install_words\ttighten\n");
+                    "remove\tloosen\nservice_install_words\ttighten\n");
         ports.available[26]=true;
     }
     if (fitted) {

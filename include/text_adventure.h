@@ -19,6 +19,12 @@ inline constexpr std::size_t text_adventure_objects_per_place = 32;
 inline constexpr std::size_t text_adventure_command_bytes = 256;
 inline constexpr std::size_t text_adventure_paragraph_bytes = 16384;
 
+inline constexpr int text_adventure_service_pose(std::string_view operation) {
+    if (operation=="remove" || operation=="service_remove_words") return 1;
+    if (operation=="install" || operation=="service_install_words") return 2;
+    return 0;
+}
+
 // The narrator's intrinsic script. It supplies language and examples only.
 // Places, object headings, contents, actions and permissions belong to the
 // objects on the map and the machines connected to this narrator.
