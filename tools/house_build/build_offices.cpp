@@ -132,7 +132,7 @@ Bytes always_on() { return latch_settings(3, 85., 60., 1); }
 struct Machine {
     NodusHeadlessGraph* canvas{};
     NodusHeadlessGraph* parent{};
-    int holder{-1};
+    int holder{-1}, holder_row{-1};
 };
 int place_table(HouseBuild& h, const std::string& identity, NodusHeadlessGraph** canvas) {
     NodusHeadlessGraph* where = nullptr;
@@ -142,16 +142,11 @@ int place_table(HouseBuild& h, const std::string& identity, NodusHeadlessGraph**
 }
 Machine machine_of(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& name) {
     NodusHeadlessGraph* where = nullptr;
-    const int t = place_table(h, name, &where);
-    if (t >= 0) {
-        auto* child = nodus_headless_row_canvas(where, t, 0);
-        if (!child) throw std::runtime_error(name + " is a table, not a machine");
-        return {child, where, t};
-    }
-    int holder = -1;
-    if (parent==h.house) parent=h.place_parent(name);
-    auto* child = h.machine(parent, name, &holder);
-    return {child, parent, holder};
+    if (place_table(h, name, &where) >= 0) parent = where;
+    else if (parent == h.house) parent = h.place_parent(name);
+    int holder = -1, holder_row = -1;
+    auto* child = h.machine(parent, name, &holder, &holder_row);
+    return {child, parent, holder, holder_row};
 }
 // A table of a canvas by its identity: the one already there (another subsystem laid it), else a new one.
 // `existing` is set when it was already there.
@@ -165,7 +160,8 @@ int table_of(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& ident
 }
 // The canvas row takes up the canvas ports declared since its canvas was last handed out.
 void refresh(const Machine& m) {
-    if (m.parent && m.holder >= 0) nodus_headless_row_canvas(m.parent, m.holder, 0);
+    if (m.parent && m.holder >= 0 && m.holder_row >= 0)
+        nodus_headless_row_canvas(m.parent, m.holder, m.holder_row);
 }
 
 // The mains of `board`'s machine to the power board of the table `name`: to its switch when it has one, and from there to
