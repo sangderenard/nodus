@@ -6,6 +6,7 @@
 #include "port_empty.h"
 #include "tcp_byte_stream_tool.h"
 #include "text_adventure.h"
+#include "true_blank.h"
 
 #include <algorithm>
 #include <charconv>
@@ -39,8 +40,9 @@ int add_table(NodusHeadlessGraph* canvas, const char* label, int x) {
     return table;
 }
 
-NodusHeadlessGraph* add_machine(NodusHeadlessGraph* parent) {
-    const int table = add_table(parent, "Text adventure", 80);
+NodusHeadlessGraph* add_machine(NodusHeadlessGraph* parent, const char* label = "Text adventure",
+                              int x = 80) {
+    const int table = add_table(parent, label, x);
     const int row = nodus_headless_bind_plugin_tool(parent, table, nodus::canvas_row::kCanvasRowToolId);
     constexpr std::string_view empty_canvas = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
     MemoryOutputArchive state;
@@ -208,6 +210,97 @@ void cable(NodusHeadlessGraph* tree, const std::string& from, const std::string&
     const auto pair = from + " > " + to;
     if (nodus_headless_lay_cable(tree, pair.c_str(), contract.c_str(), &kind, error, sizeof(error)) < 0)
         throw std::runtime_error(pair + ": " + error);
+}
+
+int lay_true_blank(const char* output, const char* port_name, const char* firmware, const char* tcp, const char* canvas_row) {
+    using nodus::true_blank::starting_cents;
+    using BlankBoard = nodus::true_blank::Board;
+    const int port = localhost_port(port_name);
+    if (std::filesystem::exists(output) || std::filesystem::exists(std::string(output) + ".modules"))
+        throw std::runtime_error("Output canvas or sidecar already exists");
+    const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)>
+        graph(nodus_headless_create(), nodus_headless_destroy);
+    if (!graph) throw std::runtime_error("Cannot create True Blank");
+    char canvas_id[512]{};
+    if (!nodus_headless_load_row_library(canvas_row, canvas_id, sizeof(canvas_id)))
+        throw std::runtime_error("Cannot load the canvas row");
+    auto* map = add_machine(graph.get(), "True Blank");
+    add_table(map, "Plane", 80);
+    auto* cabinet = add_machine(map, "Service cabinet", 360);
+    const auto object = [&](NodusHeadlessGraph* canvas, const char* label, int x, const std::string& layout) {
+        const int table = add_table(canvas, label, x);
+        if (!nodus_headless_set_module_class(canvas, table, layout.c_str()))
+            throw std::runtime_error(std::string("Cannot author ") + label);
+        return table;
+    };
+    using nodus::true_blank::cover_poses;
+    const auto pose_count = std::to_string(cover_poses.size());
+    const int cover = object(cabinet, "Bolted cover", 80,
+        "nodus.table-class.v1\nclass true_blank.service_cover\n"
+        "field installed_bolts uint8 1\nfield current_pose uint8 1\n"
+        "field lift_fraction float32 " + pose_count + "\nfield location uint8 " + pose_count +
+        "\nfield pose_names uint8 " + std::to_string(cover_poses.size() * 16) + "\n");
+    const auto cover_field = [&](const char* name) {
+        auto* field = nodus_headless_module_object_field(cabinet, cover, name, nullptr, nullptr);
+        if (!field) throw std::runtime_error(std::string("Missing cover field ") + name);
+        return field;
+    };
+    *static_cast<std::uint8_t*>(cover_field("installed_bolts")) = 4;
+    auto* lift = static_cast<float*>(cover_field("lift_fraction"));
+    auto* location = static_cast<std::uint8_t*>(cover_field("location"));
+    auto* names = static_cast<char*>(cover_field("pose_names"));
+    for (std::size_t i = 0; i < cover_poses.size(); ++i) {
+        lift[i] = cover_poses[i].lift_fraction;
+        location[i] = static_cast<std::uint8_t>(cover_poses[i].location);
+        std::copy(cover_poses[i].name.begin(), cover_poses[i].name.end(), names + i * 16);
+    }
+    object(cabinet, "Player state", 360, "nodus.table-class.v1\nclass true_blank.player\nfield place uint32 1\n");
+    const int map_state = object(cabinet, "Map state", 640,
+        "nodus.table-class.v1\nclass true_blank.map\nfield dimensions uint8 1\n");
+    auto* dimensions = static_cast<std::uint8_t*>(
+        nodus_headless_module_object_field(cabinet, map_state, "dimensions", nullptr, nullptr));
+    if (!dimensions) throw std::runtime_error("Missing plane dimensions");
+    *dimensions = 2;
+
+    char id[512]{};
+    if (!nodus_headless_load_row_library(firmware, id, sizeof(id)))
+        throw std::runtime_error("Cannot load True Blank firmware");
+    struct Endpoint { int table; int row; std::string label; };
+    const auto board = [&](NodusHeadlessGraph* canvas, const char* name, int x, BlankBoard role) {
+        const int table = add_table(canvas, name, x);
+        const int row = nodus_headless_bind_plugin_tool(canvas, table, id);
+        const std::uint32_t state[] = {static_cast<std::uint32_t>(role), starting_cents, 0, 0};
+        if (row < 0 || !nodus_headless_set_row_state(canvas, table, row, reinterpret_cast<const std::uint8_t*>(state), sizeof(state)) ||
+            !nodus_headless_set_module_empty_input(canvas, table, 1))
+            throw std::runtime_error(std::string("Cannot configure ") + name);
+        for (const int pin : {0, 3, 5})
+            if (!nodus_headless_set_port_empty(canvas, table, contact(row, pin), nodus::kPortEmptySkip))
+                throw std::runtime_error(std::string("Cannot configure input on ") + name);
+        return Endpoint{table, row, "@" + std::string(name) + "." + std::to_string(row) + ":"};
+    };
+    const auto terminal = board(map, "Ordering terminal", 640, BlankBoard::terminal);
+    const auto safe = board(map, "Safe", 920, BlankBoard::safe);
+    const auto narrator = board(cabinet, "Narrator", 920, BlankBoard::narrator);
+    const auto shelf = board(cabinet, "Delivery shelf", 1200, BlankBoard::cabinet);
+    int stream_row{};
+    const int stream = stream_board(map, "Terminal localhost port", 1200, tcp, port,
+                                    sizeof(TextAdventureReply), sizeof(TextAdventureOrder), false, stream_row);
+    wire(map, {stream, contact(stream_row, 1), terminal.table, contact(terminal.row, 0)}, sizeof(TextAdventureOrder));
+    wire(map, {terminal.table, contact(terminal.row, 1), stream, contact(stream_row, 0)}, sizeof(TextAdventureReply));
+    wire(map, {terminal.table, contact(terminal.row, 4), safe.table, contact(safe.row, 0)}, sizeof(TextAdventureOrder));
+    wire(map, {safe.table, contact(safe.row, 1), terminal.table, contact(terminal.row, 5)}, sizeof(TextAdventureReply));
+
+    const auto contract = [](std::size_t bytes) {
+        return "bytes " + std::to_string(bytes) + " slots 4 empty skip";
+    };
+    cable(graph.get(), terminal.label + "narration command", narrator.label + "command", contract(sizeof(TextAdventureOrder)));
+    cable(graph.get(), narrator.label + "response", terminal.label + "board response", contract(sizeof(TextAdventureReply)));
+    cable(graph.get(), safe.label + "narration command", shelf.label + "command", contract(sizeof(TextAdventureOrder)));
+    cable(graph.get(), shelf.label + "response", safe.label + "board response", contract(sizeof(TextAdventureReply)));
+
+    if (!nodus_headless_save_file(graph.get(), output)) throw std::runtime_error("Cannot save True Blank");
+    std::printf("True Blank terminal on 127.0.0.1:%d\n", port);
+    return 0;
 }
 
 // A saved board can predate the appended FPS ports. For an isolated lay,
@@ -431,6 +524,13 @@ CrossingMap read_crossing_map(NodusHeadlessGraph* canvas, const std::string& map
 } // namespace
 
 int main(int argc, char** argv) try {
+    if (argc > 1 && std::string_view(argv[1]) == "--true-blank") {
+        if (argc != 7) {
+            std::fprintf(stderr, "usage: nodus_text_adventure_lay --true-blank <output.canvas> <port> <true_blank_board library> <tcp_byte_stream library> <canvas_row library>\n");
+            return 2;
+        }
+        return lay_true_blank(argv[2], argv[3], argv[4], argv[5], argv[6]);
+    }
     const char* details_file{};
     if (argc >= 3 && std::string_view(argv[argc - 2]) == "--object-details") {
         details_file = argv[argc - 1];

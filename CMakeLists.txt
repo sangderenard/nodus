@@ -2674,6 +2674,11 @@ target_link_libraries(text_adventure_test PRIVATE nodus_tensor_core)
 target_compile_features(text_adventure_test PRIVATE cxx_std_20)
 add_test(NAME text_adventure_test COMMAND text_adventure_test)
 
+add_library(true_blank_board MODULE module_library/source/tools/true_blank_board.cpp)
+target_include_directories(true_blank_board PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(true_blank_board PRIVATE cxx_std_20)
+target_compile_definitions(true_blank_board PRIVATE NOMINMAX)
+
 add_executable(nodus_text_adventure_lay tools/text_adventure_lay.cpp)
 target_link_libraries(nodus_text_adventure_lay PRIVATE nodus_headless nodus_tensor_core)
 target_compile_features(nodus_text_adventure_lay PRIVATE cxx_std_20)

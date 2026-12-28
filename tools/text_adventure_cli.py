@@ -60,7 +60,7 @@ def render_baked_prose(reply, catalog):
     return "\n\n".join(notices.get(paragraph, paragraph) for paragraph in paragraphs) + separator + menu
 
 
-def run(port, catalog=None):
+def run(port, catalog=None, title=None):
     with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
         # Allow the adapter to deliver its fallback after 730 seconds.
         sock.settimeout(740)
@@ -90,6 +90,9 @@ def run(port, catalog=None):
                 print(text, flush=True)
                 if not (reply_ticket & progress_flag):
                     break
+        if title:
+            from terminal_header import terminal_header
+            print(terminal_header(title, "NODUS  /  TEXT TERMINAL"), flush=True)
         ask("look")
         while True:
             try:
@@ -105,10 +108,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", type=int)
     parser.add_argument("--prose", type=Path, help="pre-baked House prose catalog")
+    parser.add_argument("--title", help="display a terminal header")
     args = parser.parse_args()
     try:
         catalog = json.loads(args.prose.read_text(encoding="utf-8")) if args.prose else None
-        run(args.port, catalog)
+        run(args.port, catalog, args.title)
     except (OSError, ValueError, KeyboardInterrupt) as error:
         print(f"Text adventure: {error}", file=sys.stderr)
         sys.exit(1)
