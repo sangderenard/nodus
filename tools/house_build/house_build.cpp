@@ -386,6 +386,21 @@ std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
 }
 
 std::string rocker_board(const HouseBuild& h, const std::string& owner) {
+    for (auto& line : h.lines_of("map_bench_factory_power")) {
+        std::string floor, ups, winder;
+        if (!(line >> std::quoted(floor) >> std::quoted(ups) >> std::quoted(winder))) continue;
+        if (owner == winder || owner == winder + "/chassis") return winder + "/Cable relaxer";
+        if (owner == ups || owner == ups + "/chassis") return ups + "/Utility rocker";
+    }
+    if (owner.ends_with("/chassis")) {
+        const auto instrument = owner.substr(0, owner.size() - std::string_view("/chassis").size());
+        for (auto& line : h.lines_of("map_bench")) {
+            std::string bench;
+            if (line >> std::quoted(bench) && instrument.starts_with(bench + "/") &&
+                nodus_headless_find_place(h.top, ("@" + instrument).c_str(), nullptr) >= 0)
+                return instrument;
+        }
+    }
     // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity, and the
     // Resident, whose supply feeds its receiver's table.
     for (const char* key : {"map_sheet_motion", "map_panel_order", "map_assembler_job", "map_freight_board", "map_hal_panel", "map_resident_rack"})
@@ -844,7 +859,11 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber", "map_phong_target_fps",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
-        "face_control", "door", "hinge", "cabinet_leaf", "map_place", "map_placement_bounds",
+        "face_control", "door", "hinge", "cabinet_leaf", "map_place", "map_placement_bounds", "map_inventory_board", "inventory_part", "inventory_portable",
+        "map_hidden_pose",
+        "panel_screen", "map_bench", "map_phosphor", "map_bench_scalar", "map_face_photo", "map_rack_photo",
+        "map_photo_base", "map_photo_key", "map_photo_state",
+        "map_bnc_stock", "map_bnc_jack", "map_bnc_mesh", "map_bench_factory_power",
     };
     for (const auto& [key, value] : build.ordered)
         if (!keys.contains(key)) throw std::runtime_error("Unexpected blank map declaration " + key);
@@ -865,6 +884,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     place_flock(build);
     house_build::build_plants(build);
     if (playable) {
+        house_build::build_benches(build);
         house_build::build_play_boundary(build);
         house_build::build_creature_view(build);
         house_build::build_cables(build);
