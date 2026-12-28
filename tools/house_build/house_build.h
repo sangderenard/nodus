@@ -226,6 +226,7 @@ void build_device_peer(HouseBuild&,const std::filesystem::path&); // independent
 void build_benches(HouseBuild&);        // map_bench, map_phosphor: a bench of instruments, each its own table, and its tube's screen
 void build_plants(HouseBuild&);         // map_plants: object tables of growing plants, cabled to the walker
 void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
+void wire_native_head_hand(HouseBuild&, const std::string& control_board);
 void build_play_boundary(HouseBuild&);  // the map's native player controls and video transport
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
 void build_fabricators(HouseBuild&);    // each fabricator's output row: finished jobs become units, cabled to the register and inventory

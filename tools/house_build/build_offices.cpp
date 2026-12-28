@@ -1728,7 +1728,8 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         head_stream(h,canvas,"Native head camera menu",device_port(h,head_camera_menu_port),
                     sizeof(studio::machines::PlayerCameraMenu),true,false,false);
     const auto receiver = wired ? io + "/wired input" : av + "/receiver";
-    h.cable("@Native head input.tcp_byte_stream:receive > @"+receiver+".sdl_input:shell input v2",
+    if (!wired)
+        h.cable("@Native head input.tcp_byte_stream:receive > @"+receiver+".sdl_input:shell input v2",
             cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
     if (h.has("map_walk_board"))
         head_stream(h,canvas,"Native head photo controls",device_port(h,head_photo_control_port),
@@ -1743,7 +1744,8 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         word(readers.front(),"Joystick Reader board");
         const auto io=word(readers.front(),"Game I/O board");
         head_stream(h,canvas,"Native head wheel",device_port(h,head_wheel_port),sizeof(double),false,false);
-        h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
+        if (!wired)
+            h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
     }
     head_stream(h,canvas,"Native head pointer",device_port(h,head_pointer_port),sizeof(NodusShellPointer),true,false,true);
     lay_work_station(h, canvas);
@@ -2146,6 +2148,37 @@ void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas
 }
 
 }  // namespace
+
+void wire_native_head_hand(HouseBuild& h, const std::string& control_board) {
+    if (!h.has("map_native_head_peer") || !h.has("map_wired_head")) return;
+    auto dishes=h.lines_of("map_av_dish"), masts=h.lines_of("map_antenna_driver");
+    const bool wired = h.has("map_wired_head");
+    if (!wired && dishes.empty() && masts.empty()) throw std::runtime_error("Native device peer needs an A/V antenna");
+    const auto receiver = wired ? wired_head_input(h) + "/wired input" :
+        word(dishes.empty()?masts.front():dishes.front(),"A/V antenna") + "/receiver";
+    const bool through_desk = !control_board.empty();
+    const std::string desk = "@" + control_board + ".control_desk:";
+    std::string input="@Native head input.tcp_byte_stream:receive";
+    const auto input_wire=cable_text(sizeof(NodusShellInputV2),16);
+    if (through_desk) {
+        h.cable(input+" > "+desk+"device input",input_wire+" empty skip");
+        input=desk+"player input";
+        h.cable("@Native head photo controls.tcp_byte_stream:receive > "+desk+"photo controls",
+                cable_text(sizeof(studio::machines::PhotoControlUse),8)+" empty skip");
+    }
+    h.cable(input+" > @"+receiver+".sdl_input:shell input v2",input_wire+" empty wait");
+    auto readers=h.lines_of("map_joystick_reader");
+    if (readers.empty()) return;
+    word(readers.front(),"Joystick Reader board");
+    const auto io=word(readers.front(),"Game I/O board");
+    std::string wheel="@Native head wheel.tcp_byte_stream:receive";
+    const auto wheel_wire=cable_text(sizeof(double),8)+" empty skip";
+    if (through_desk) {
+        h.cable(wheel+" > "+desk+"device wheel",wheel_wire);
+        wheel=desk+"player wheel";
+    }
+    h.cable(wheel+" > @"+io+".game_controller:wheel",wheel_wire);
+}
 
 void build_play_boundary(HouseBuild& h) {
     lay_player_controls(h);

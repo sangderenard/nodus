@@ -1822,31 +1822,50 @@ void lay_control_desk(HouseBuild& h) {
         if (!line || face.pose<0 || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
         desk.faces.push_back(std::move(face));
     }
-    const int table = h.table(h.house, "Control desk");
-    h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
-    h.power_board(h.house, table, always_on(), {});
-    const int row = h.row(h.house, table, "control_desk",
+    std::string automator;
+    if (auto rack = h.lines_of("map_blank_service_rack"); !rack.empty()) {
+        std::string server;
+        if (rack.size() != 1 || !(rack.front() >> std::quoted(server) >> std::quoted(automator)) || automator.empty())
+            throw std::runtime_error("The minimum rack needs its Automator");
+    }
+    const bool aimed = !desk.faces.empty() || !automator.empty();
+    desk.local_hand=h.has("map_wired_head") && aimed && !walker.empty() && h.has("map_native_head_peer") && h.has("map_joystick_reader");
+    if (targets.empty() && !aimed) {
+        if (!walker.empty() && !inventory.empty()) h.cable(from_walker+" > "+to_inventory,ray_contract+" empty skip");
+        if (actor_uses && !inventory.empty()) h.cable(actor_from+" > "+actor_inventory,actor_contract);
+        wire_native_head_hand(h, {});
+        return;
+    }
+    auto* canvas = automator.empty() ? h.house : h.machine(h.house, automator);
+    const std::string control_board = automator.empty() ? "Control desk" : automator + "/Aim board";
+    const std::string endpoint = "@" + control_board + ".control_desk:";
+    const int table = h.table(canvas, control_board);
+    h.table_class(canvas, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
+    h.power_board(canvas, table, always_on(), {});
+    const int row = h.row(canvas, table, "control_desk",
                           saved(desk));
-    if (!desk.faces.empty()) {
-        const int contacts = desk.boards + 8 + int(native_targets.size());
-        const int rows = nodus_headless_get_module_row_count(h.house, table);
+    if (aimed) {
+        const int contacts = desk.boards + (desk.local_hand ? 13 : 8) + int(native_targets.size());
+        const int rows = nodus_headless_get_module_row_count(canvas, table);
         if (gp_canvas_row_port_span(row, rows, contacts) != contacts)
             throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     }
-    port_in(h.house, "board_controls", table, row, 0,
+    port_in(canvas, "board_controls", table, row, 0,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControlOrder)), 256));
     const auto controls = packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControl)), 32);
     char error[256]{};
     for (std::size_t k = 0; k < targets.size(); ++k) {
         const auto& target = targets[k];
-        if (nodus_headless_connect_across(h.house, table, board_port(row, 1 + int(k)), target.graph, target.table,
+        if (nodus_headless_connect_across(canvas, table, board_port(row, 1 + int(k)), target.graph, target.table,
                                           board_port(target.row, 0), ("controls_" + target.name).c_str(), &controls,
                                           error, sizeof(error)) < 0)
             throw std::runtime_error(target.name + ": cannot wire its controls: " + error);
+        if (!nodus_headless_set_port_empty(target.graph, target.table, board_port(target.row, 0), nodus::kPortEmptySkip))
+            throw std::runtime_error(target.name + ": its controls must be optional between hand gestures");
     }
     for (std::size_t k=0;k<native_targets.size();++k) {
         const int size=desk.native_outputs[k];
-        const auto output="@Control desk.control_desk:"+std::to_string(desk.boards+3+int(k));
+        const auto output=endpoint+std::to_string(desk.boards+3+int(k));
         if (native_targets[k].starts_with("rocker ")) { h.paddles[native_targets[k].substr(7)]=output; continue; }
         auto wire=size<0 ? "bytes 8 slots 8 type abstract-tensor dtype 16" : "bytes "+std::to_string(size)+" slots 8";
         // A rear or front rocker keeps its position between hand actions.
@@ -1855,31 +1874,32 @@ void lay_control_desk(HouseBuild& h) {
         h.cable(output+" > "+native_targets[k],wire);
     }
     if (!walker.empty()) {
-        if (!desk.faces.empty()) {
-            h.cable(from_walker+" > @Control desk.control_desk:aimed controls",ray_contract);
+        if (aimed) {
+            h.cable(from_walker+" > "+endpoint+"aimed controls",ray_contract+" empty skip");
             if(actor_uses) {
-                h.cable(actor_from+" > @Control desk.control_desk:actor controls",actor_contract);
-                h.cable("@Control desk.control_desk:actor pickup ray > "+(inventory.empty()?actor_return:actor_inventory),actor_contract);
+                h.cable(actor_from+" > "+endpoint+"actor controls",actor_contract);
+                h.cable(endpoint+"actor pickup ray > "+(inventory.empty()?actor_return:actor_inventory),actor_contract);
             }
             h.split(walker,"walk_collide",{"control aim"},sizeof(studio::machines::InventoryPickupRay),false,true);
-            h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract);
+            h.cable("@"+walker+".walk_collide:control aim > "+endpoint+"control aim",ray_contract+" empty skip");
             if(h.has("map_native_head_peer"))
-                h.cable("@Control desk.control_desk:display pointer > @Native head pointer.tcp_byte_stream:send",
+                h.cable(endpoint+"display pointer > @Native head pointer.tcp_byte_stream:send",
                         "bytes "+std::to_string(sizeof(NodusShellPointer))+" slots 2 empty skip");
-            else port_out(h.house,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
+            else port_out(canvas,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
                           packets(sizeof(NodusShellPointer),2));
             // A control on a stand that the photo desk moves is pressed where the stand now is.
             if (!photo_desk.empty() && std::ranges::any_of(desk.faces,[](const auto& face) { return face.pose>0; }))
-                h.cable("@"+photo_desk+".photo_desk:stands > @Control desk.control_desk:moved parts",
+                h.cable("@"+photo_desk+".photo_desk:stands > "+endpoint+"moved parts",
                         "bytes "+std::to_string(sizeof(WalkEdit))+" slots 64 empty skip");
             if (!inventory.empty())
-                h.cable("@Control desk.control_desk:pickup ray > "+to_inventory,ray_contract);
-            else h.cable("@Control desk.control_desk:pickup ray > "+to_walker,ray_contract);
+                h.cable(endpoint+"pickup ray > "+to_inventory,ray_contract);
+            else h.cable(endpoint+"pickup ray > "+to_walker,ray_contract);
         } else if (!inventory.empty()) {
             h.cable(from_walker+" > "+to_inventory,ray_contract);
             if(actor_uses)h.cable(actor_from+" > "+actor_inventory,actor_contract);
         }
     }
+    wire_native_head_hand(h, desk.local_hand ? control_board : std::string{});
 }
 
 // The creature view's machine (map_creature_view): its board looks through the eyes of the living things the map names (map_living),
