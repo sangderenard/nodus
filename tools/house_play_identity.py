@@ -55,10 +55,18 @@ class Portal:
                 headers.get_all("Origin", []) in (["https://" + expected], ["https://" + self.authority]) and
                 headers.get_all("Sec-Fetch-Site", ["same-origin"]) == ["same-origin"])
 
-    def verify(self, headers, reserved, graph):
-        held = cookie(headers, reserved)
-        if not held or not graph:
-            return None
+    def account_admin(self, headers):
+        held = cookie(headers, True)
+        if not held:
+            return False
+        profile = self.profile(held, True)
+        if not profile or profile.get("role") != "admin":
+            return False
+        account = profile.get("account")
+        return (isinstance(account, dict) and type(account.get("id")) is int
+                and account["id"] > 0 and not account.get("temporary"))
+
+    def profile(self, held, reserved):
         # A fixed HTTPS destination, no redirects, no forwarded bearer, no
         # other browser cookies. Never wait for this while holding a port lock.
         conn = http.client.HTTPSConnection(self.authority, timeout=4, context=self.context)
@@ -69,6 +77,20 @@ class Portal:
             if response.status != 200:
                 return None
             profile = json.loads(response.read(65536))
+            return profile if isinstance(profile, dict) else None
+        except (http.client.HTTPException, OSError, ValueError, AttributeError):
+            return None
+        finally:
+            conn.close()
+
+    def verify(self, headers, reserved, graph):
+        held = cookie(headers, reserved)
+        if not held or not graph:
+            return None
+        profile = self.profile(held, reserved)
+        if profile is None:
+            return None
+        try:
             if reserved:
                 account = profile.get("account") or {}
                 subject = account.get("id")
@@ -81,8 +103,6 @@ class Portal:
                     return None
         except (http.client.HTTPException, OSError, ValueError, AttributeError):
             return None
-        finally:
-            conn.close()
         pool = "account" if reserved else "guest"
         try:
             instance = self.player_scope(graph) if self.player_scope else graph

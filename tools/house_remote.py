@@ -1176,6 +1176,15 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
             return (not portal and isinstance(body.get("credential"),str)
                     and secrets.compare_digest(owner[0],body["credential"]))
 
+        def graph_account_admin(self):
+            if portal is None:
+                return False
+            if self.command == "POST" and not portal.same_origin(self.headers):
+                return False
+            if self.command == "GET" and self.headers.get("Sec-Fetch-Site") == "cross-site":
+                return False
+            return portal.account_admin(self.headers)
+
         def text_command(self):
             if text_terminal is None:
                 return self.json(404, {"error": "This instance has no text terminal"})

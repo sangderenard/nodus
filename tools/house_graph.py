@@ -406,10 +406,17 @@ def may_edit(handler, inspector):
     return inspector.edit_anywhere or at_home(handler.headers)
 
 
+def may_edit_settings(handler, inspector):
+    # A web administrator can change policy, without inheriting local file,
+    # kit, or row-build access from the machine-wide editor shortcut.
+    return may_edit(handler, inspector) or bool(
+        getattr(handler, "graph_account_admin", lambda: False)())
+
+
 def change(handler, inspector):
     """POST /api/graph/contract."""
-    if not may_edit(handler, inspector):
-        return handler.json(403, {"error": "Contracts are changed from the house's own machine"})
+    if not may_edit_settings(handler, inspector):
+        return handler.json(403, {"error": "Graph settings require a Meowdoku administrator or local access"})
     if (handler.headers.get("Content-Type") or "").split(";")[0] != "application/json":
         return handler.json(415, {"error": "Use application/json"})
     try:
@@ -442,7 +449,8 @@ def serve(handler, inspector):
             every = int(asked.get("every", [str(USUAL)])[0])
             if not EVERY[0] <= every <= EVERY[1]:
                 return handler.json(400, {"error": "Ask for readings 1 to 300 seconds apart"})
-            body, version = inspector.latest(every, linked=may_edit(handler, inspector))
+            settings_admin = may_edit_settings(handler, inspector)
+            body, version = inspector.latest(every, linked=settings_admin)
             down = inspector.down()
             away = {} if down is None else {"X-Graph-Down": str(int(down))}   # what is shown is the last there was
             if body is not None and asked.get("have") == [version]:
@@ -454,7 +462,7 @@ def serve(handler, inspector):
             if body is None:
                 return handler.json(202, {"state": version, "down": down})
             kind, headers = "application/json", {"Content-Encoding": "gzip", "X-Graph-Version": version,
-                                                 "X-Graph-Edit": "1" if may_edit(handler, inspector) else "0",
+                                                 "X-Graph-Edit": "1" if settings_admin else "0",
                                                  "X-Graph-Shell": inspector.shell_name, **away}
     except (OSError, ValueError):
         return handler.json(503, {"error": "No graph report is being written"})
