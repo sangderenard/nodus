@@ -20,7 +20,7 @@ from text_adventure_cli import receive
 HELLO = struct.pack("<II8Q", 0x31434E4E, 5, 1, 1, 2, 0, 0, 0, 0, 0)
 REQUEST = struct.Struct("<Q256s16384s16384s")
 REPLY = struct.Struct("<Q16384s")
-MENU = "\n\nChoices\n"
+MENUS = ("\n\nChoices\n", "\n\nRoom exits\n", "\n\nInventory items\n")
 # Hermes narrate allows 90 seconds for startup and 600 for inference by default.
 LAUNCH_TIMEOUT_SECONDS = 720
 
@@ -65,10 +65,10 @@ def prompt_for(nonce, command, prose, scene):
 
 
 def narrate_turn(launch, command, draft, scene, report=lambda _: None):
-    prose, menu_separator, menu = draft.partition(MENU)
-    menu_suffix = menu_separator + menu
-    nonce = secrets.token_hex(16)
-    answer = launch(prompt_for(nonce, command, prose, scene))
+    menu_at = min((position for heading in MENUS if (position := draft.find(heading)) >= 0), default=len(draft))
+    prose, menu_suffix = draft[:menu_at], draft[menu_at:]
+    nonce = secrets.token_hex(4)
+    answer = launch(prompt_for(nonce, command, prose, "" if scene == draft else scene))
     if answer is None:
         return ""
     text, reason = validate_narration(answer, nonce, len(prose.split("\n\n")), 16383 - len(menu_suffix.encode()))
@@ -78,7 +78,7 @@ def narrate_turn(launch, command, draft, scene, report=lambda _: None):
     return text + menu_suffix
 
 
-def serve_peer(peer, narrate):
+def serve_peer(peer, narrate, narrate_waiting=None):
     if receive(peer, len(HELLO)) != HELLO:
         raise OSError("Invalid eth0 greeting")
     while True:
@@ -87,7 +87,10 @@ def serve_peer(peer, narrate):
             raise OSError("Invalid eth0 request size")
         ticket, command, draft, scene = REQUEST.unpack(receive(peer, size))
         fields = (value.split(b"\0", 1)[0].decode() for value in (command, draft, scene))
-        text = narrate(*fields)
+        # The optional wait flag is outside the NUL-terminated command.
+        complete = command[-2:] == b"\0\x01"
+        render = narrate_waiting if complete and narrate_waiting else narrate
+        text = render(*fields)
         reply = REPLY.pack(ticket, text.encode())
         peer.sendall(struct.pack("<Q", len(reply)) + reply)
 
@@ -103,10 +106,11 @@ def main():
     def report(message):
         print(message, file=sys.stderr, flush=True)
 
-    def launch(prompt):
+    def launch(prompt, *, wait=False):
         try:
-            result = subprocess.run(launcher, input=prompt, stdout=subprocess.PIPE,
-                                    text=True, encoding="utf-8", timeout=LAUNCH_TIMEOUT_SECONDS,
+            result = subprocess.run(launcher + (["--timeout-seconds", "0"] if wait else []),
+                                    input=prompt, stdout=subprocess.PIPE,
+                                    text=True, encoding="utf-8", timeout=None if wait else LAUNCH_TIMEOUT_SECONDS,
                                     env=dict(os.environ, PYTHONUTF8="1"))
         except OSError:
             report("Could not start Hermes.")
@@ -120,8 +124,8 @@ def main():
             return None
         return result.stdout
 
-    def narrate(command, draft, scene):
-        text = narrate_turn(launch, command, draft, scene, report)
+    def narrate(command, draft, scene, *, wait=False):
+        text = narrate_turn(lambda prompt: launch(prompt, wait=wait), command, draft, scene, report)
         report("Hermes narration accepted." if text else "The turn used the native draft.")
         return text
 
@@ -132,7 +136,7 @@ def main():
             peer, _ = listener.accept()
             with peer:
                 try:
-                    serve_peer(peer, narrate)
+                    serve_peer(peer, narrate, lambda *args: narrate(*args, wait=True))
                 except (OSError, UnicodeError) as error:
                     report(f"Narrator eth0 session ended: {type(error).__name__}.")
 

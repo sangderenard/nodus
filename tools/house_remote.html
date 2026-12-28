@@ -95,7 +95,7 @@
   <div><dt>Careful look</dt><dd id="text-careful"></dd></div>
   <div><dt>Memory half-life</dt><dd id="text-memory"></dd></div>
 </dl>
-<form id="text-form"><label>Command <input id="text-line" autocomplete="off" maxlength="255"></label> <button type="submit">Send</button> <button type="button" id="text-vocabulary" hidden>Vocabulary</button></form>
+<form id="text-form"><label>Command <input id="text-line" autocomplete="off" maxlength="255"></label> <button type="submit">Send</button> <label><input type="checkbox" id="text-gemma"> Wait for Gemma</label> <button type="button" id="text-vocabulary" hidden>Vocabulary</button></form>
 <div id="text-said" role="log"></div>
 <button type="button" id="leave-text" hidden>Leave seat</button>
 </details>
@@ -1265,12 +1265,12 @@
     turn.append(entry);
     textSaid.scrollTop=textSaid.scrollHeight;
   }
-  async function sendText(command) {
+  async function sendText(command, waitForGemma = false) {
     if(!command||textSubmit.disabled)return;
     textSubmit.disabled=textVocabulary.disabled=true;
     const turn=beginTextTurn(command);
     try{
-      const response=await request("/api/play/text",{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({command,...(portalPlay?{session:liveSession}:{})})});
+      const response=await request("/api/play/text",{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({command,...(portalPlay?{session:liveSession}:{}),...(waitForGemma?{wait_for_gemma:true}:{})})});
       const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
       let rest="",finished=false;
       try{
@@ -1302,7 +1302,7 @@
     const command=textLine.value.trim();
     if(!command)return;
     textLine.value="";
-    void sendText(command);
+    void sendText(command, document.querySelector("#text-gemma").checked);
   });
   textVocabulary.addEventListener("click",()=>void sendText("vocabulary"));
   async function respawn() {

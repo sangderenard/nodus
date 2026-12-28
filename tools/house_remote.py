@@ -1196,15 +1196,16 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     raise ValueError
                 length = int(lengths[0])
                 body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict) or not isinstance(body.get("command"), str):
+                if (not isinstance(body, dict) or not isinstance(body.get("command"), str)
+                        or type(body.get("wait_for_gemma", False)) is not bool):
                     raise ValueError
             except (ValueError, UnicodeError):
                 return self.json(400, {"error": "Expected a text command"})
             started = False
             try:
-                arguments = {}
+                arguments = {"wait_for_gemma": True} if body.get("wait_for_gemma") else {}
                 if getattr(text_terminal, "seated", False):
-                    if portal is None or not portal.same_origin(self.headers) or set(body) != {"command", "session"}:
+                    if portal is None or not portal.same_origin(self.headers) or set(body) - {"command", "session", "wait_for_gemma"} or "session" not in body:
                         return self.json(403, {"error": "An admitted text seat is required"})
                     if not isinstance(body["session"], str) or not re.fullmatch("[1-9][0-9]{0,18}", body["session"]):
                         return self.json(400, {"error": "Invalid player session"})

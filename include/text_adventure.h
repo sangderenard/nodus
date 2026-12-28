@@ -137,6 +137,7 @@ inline std::string service_result(std::int64_t result, const std::string& label)
 struct TextAdventureOrder {
     std::uint64_t ticket{};
     std::array<char, text_adventure_command_bytes> command{};
+    bool wait_for_gemma() const { return command.back() == 1 && command[command.size() - 2] == 0; }
 };
 
 inline constexpr std::size_t text_adventure_state_bytes = 16384;

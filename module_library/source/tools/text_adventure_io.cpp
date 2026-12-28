@@ -165,7 +165,7 @@ public:
                 if (!narration.paragraph.front()) narration = *waiting_;
                 narration.ticket = waiting_->ticket;
                 pending_ = narration;
-            } else if (!narrator_connected_ || std::chrono::steady_clock::now() >= deadline_) {
+            } else if (!narrator_connected_ || (!waiting_gemma_ && std::chrono::steady_clock::now() >= deadline_)) {
                 pending_ = *waiting_;
             } else {
                 return;
@@ -474,6 +474,7 @@ public:
                                 answer(order.ticket, "PATHER did not accept the destination.");
                             } else {
                                 moving_ = order.ticket;
+                                moving_gemma_ = order.wait_for_gemma();
                                 if (take) take_item_ = std::size_t(item);
                                 pickup_on_arrival_ = take;
                                 approach_label_ = destination;
@@ -558,6 +559,7 @@ public:
                 moving_.reset();
                 pickup_on_arrival_ = false;
                 std::memcpy(order.command.data(), "where", sizeof("where"));
+                order.command.back() = moving_gemma_ ? 1 : 0;
             } else if (!keyed && (!ports.consume(ports.host, 0, &order, sizeof(order), &size) ||
                        size != sizeof(order) || !order.ticket || (order.ticket & text_adventure_progress))) {
                 return;
@@ -574,6 +576,7 @@ public:
                     if (keyed ? ports.publish(ports.host, 12, &journey, sizeof(journey))
                               : ports.publish(ports.host, 4, &request, sizeof(request))) {
                         moving_ = order.ticket;
+                        moving_gemma_ = order.wait_for_gemma();
                         approach_label_.clear();
                         deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(150);
                         reply.ticket |= text_adventure_progress;
@@ -589,20 +592,30 @@ public:
                     reply.paragraph.back() = 0;
                 }
                 const auto* scene = static_cast<const char*>(adventure.data("narrator_scene"));
-                if (*scene && narrator_connected_) {
+                const bool gemma = order.wait_for_gemma();
+                if (gemma && !narrator_connected_) {
+                    constexpr std::string_view unavailable = "\n\nGemma is unavailable. The native state is shown above.";
+                    const auto length = std::char_traits<char>::length(reply.paragraph.data());
+                    unavailable.copy(reply.paragraph.data() + length, reply.paragraph.size() - length - 1);
+                }
+                if (narrator_connected_ && (*scene || (gemma && reply.paragraph.front()))) {
                     TextAdventureNarration request;
                     request.ticket = ++request_id_;
                     request.command = order.command;
                     request.draft = reply.paragraph;
-                    std::memcpy(request.scene.data(), scene, request.scene.size());
+                    // The player-visible draft already incorporates the current seat's notice rolls.
+                    // A web turn never sends the wider room state to the model.
+                    if (gemma) request.scene = reply.paragraph;
+                    else std::memcpy(request.scene.data(), scene, request.scene.size());
                     if (ports.publish(ports.host, 2, &request, sizeof(request))) {
                         waiting_ = reply;
+                        waiting_gemma_ = gemma;
                         // Give the relay time to report its 720-second launcher deadline.
                         deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(730);
                         TextAdventureReply progress;
                         progress.ticket = order.ticket | text_adventure_progress;
-                        constexpr char message[] = "Waiting for narration.";
-                        std::memcpy(progress.paragraph.data(), message, sizeof(message));
+                        const auto message = gemma ? std::string_view("Waiting for Gemma.") : std::string_view("Waiting for narration.");
+                        message.copy(progress.paragraph.data(), progress.paragraph.size() - 1);
                         if (!send_reply(progress)) pending_ = progress;
                         return;
                     }
@@ -789,7 +802,9 @@ private:
     bool requested_belongings_{};
     std::optional<TextAdventureReply> pending_;
     std::optional<TextAdventureReply> waiting_;
+    bool waiting_gemma_{};
     std::optional<std::uint64_t> moving_;
+    bool moving_gemma_{};
     std::chrono::steady_clock::time_point deadline_{};
     std::uint64_t request_id_{};
     bool narrator_connected_{};

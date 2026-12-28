@@ -116,6 +116,19 @@ int stream_board(NodusHeadlessGraph* canvas, const char* name, int x, const char
     return board;
 }
 
+void wire_narration(NodusHeadlessGraph* canvas, int table, int row, const char* tcp, int port) {
+    if (!port) return;
+    int eth_row{};
+    const int eth = stream_board(canvas, "Text adventure/eth0", 640, tcp, port,
+                                 sizeof(TextAdventureNarration), sizeof(TextAdventureReply), true, eth_row);
+    wire(canvas, {table, contact(row, 2), eth, contact(eth_row, 0)}, sizeof(TextAdventureNarration));
+    wire(canvas, {eth, contact(eth_row, 1), table, contact(row, 3)}, sizeof(TextAdventureReply));
+    wire(canvas, {eth, contact(eth_row, 2), table, contact(row, 8)}, sizeof(std::int32_t));
+    for (const int pin : {3, 8})
+        if (!nodus_headless_set_port_empty(canvas, table, contact(row, pin), nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot configure the narrator eth0 input");
+}
+
 void lay_text_head(const char* output, const char* port_name, const char* view_library, const char* tcp) {
     const auto port = localhost_port(port_name);
     if (std::filesystem::exists(output) || std::filesystem::exists(std::string(output) + ".modules"))
@@ -305,7 +318,7 @@ void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int na
                   const std::string& narrator_port, const PlayerFitting& players, const char* tcp);
 
 void lay_service_cabinet(NodusHeadlessGraph* graph, NodusHeadlessGraph* map, int port,
-                         const char* adventure_io, const char* tcp, const PlayerFitting* players = nullptr) {
+                         const char* adventure_io, const char* tcp, const PlayerFitting* players, int narration_port) {
     if (!players) throw std::runtime_error("True Blank requires the placed service assembly");
     auto* cabinet = players->map.canvas;
     const auto object = [&](NodusHeadlessGraph* canvas, const char* label, int x, const std::string& layout) {
@@ -327,6 +340,7 @@ void lay_service_cabinet(NodusHeadlessGraph* graph, NodusHeadlessGraph* map, int
                  players ? sizeof(PlayerTextReply) : sizeof(TextAdventureReply),
                  players ? sizeof(PlayerTextOrder) : sizeof(TextAdventureOrder), false, stream_row);
     const int narrator_row = bind(cabinet, narrator, adventure_io);
+    wire_narration(cabinet, narrator, narrator_row, tcp, narration_port);
     const std::string head_port = "@Ordering terminal." + std::to_string(stream_row) + ":";
     const std::string narrator_port = "@Narrator." + std::to_string(narrator_row) + ":";
     const auto contract = [](std::size_t bytes) {
@@ -350,7 +364,7 @@ void lay_service_cabinet(NodusHeadlessGraph* graph, NodusHeadlessGraph* map, int
 PlayerFitting fit_players(NodusHeadlessGraph* root, const char* scene);
 
 int lay_true_blank(const char* output, const char* port_name, const char* adventure_io, const char* tcp, const char* canvas_row,
-                   char** player_args) {
+                   char** player_args, int narration_port) {
     const int port = localhost_port(port_name);
     if (std::filesystem::exists(output) || std::filesystem::exists(std::string(output) + ".modules"))
         throw std::runtime_error("Output canvas or sidecar already exists");
@@ -373,7 +387,7 @@ int lay_true_blank(const char* output, const char* port_name, const char* advent
             throw std::runtime_error("The terminal, controller, map state and Safe require distinct loopback ports");
         players.codec = player_args[5];
         players.split = player_args[6];
-        lay_service_cabinet(graph.get(), graph.get(), port, adventure_io, tcp, &players);
+        lay_service_cabinet(graph.get(), graph.get(), port, adventure_io, tcp, &players, narration_port);
     } else {
         throw std::runtime_error("Missing instanced player map");
     }
@@ -927,7 +941,7 @@ void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int na
 }
 
 int lay_seated_house(const char* input, const char* output, const char* scene, const char* port_name,
-                     const char* safe_port_name, const char* narrator_library, const char* stream_library) {
+                     const char* safe_port_name, const char* narrator_library, const char* stream_library, int narration_port) {
     const auto text_port=localhost_port(port_name);
     const auto safe_port=localhost_port(safe_port_name);
     if(text_port==safe_port)throw std::runtime_error("The terminal and Safe require distinct ports");
@@ -1082,6 +1096,9 @@ int lay_seated_house(const char* input, const char* output, const char* scene, c
     for(const auto pin:{7,9,11,13,14,16,17,18,21,23,24,25,27})
         if(!nodus_headless_set_port_empty(map.canvas,table,contact(narrator,pin),nodus::kPortEmptySkip))
             throw std::runtime_error("Cannot schedule a House narrator contact");
+    if (narration_port == text_port || narration_port == safe_port)
+        throw std::runtime_error("Narrator eth0 needs a separate port");
+    wire_narration(map.canvas, table, narrator, stream_library, narration_port);
     const auto port="@House narrator."+std::to_string(narrator)+":";
     const auto terminal="@House text terminal."+std::to_string(stream)+":";
     const auto packet=[](std::size_t size) {return "bytes "+std::to_string(size)+" slots 4 empty skip";};
@@ -1126,9 +1143,14 @@ int lay_seated_house(const char* input, const char* output, const char* scene, c
 } // namespace
 
 int main(int argc, char** argv) try {
+    int narration_port = 0;
+    if (argc >= 4 && std::string_view(argv[argc - 2]) == "--narrator-port") {
+        narration_port = localhost_port(argv[argc - 1]);
+        argc -= 2;
+    }
     if(argc>1 && std::string_view(argv[1])=="--seated-house") {
         if(argc!=9)throw std::runtime_error("usage: --seated-house <map.canvas> <output.canvas> <scene> <text port> <Safe port> <narrator row> <stream row>");
-        return lay_seated_house(argv[2],argv[3],argv[4],argv[5],argv[6],argv[7],argv[8]);
+        return lay_seated_house(argv[2],argv[3],argv[4],argv[5],argv[6],argv[7],argv[8],narration_port);
     }
     if (argc > 1 && std::string_view(argv[1]) == "--text-head") {
         if (argc != 6) {
@@ -1143,7 +1165,7 @@ int main(int argc, char** argv) try {
             std::fprintf(stderr, "usage: nodus_text_adventure_lay --true-blank <output.canvas> <port> <text_adventure_io library> <tcp_byte_stream library> <canvas_row library> --players <map.canvas> <scene> <control port> <state port> <Safe port> <frame_tensor_packet library> <port_split library>\n");
             return 2;
         }
-        return lay_true_blank(argv[2], argv[3], argv[4], argv[5], argv[6], argc == 15 ? argv + 8 : nullptr);
+        return lay_true_blank(argv[2], argv[3], argv[4], argv[5], argv[6], argc == 15 ? argv + 8 : nullptr, narration_port);
     }
     const char* details_file{};
     if (argc >= 3 && std::string_view(argv[argc - 2]) == "--object-details") {

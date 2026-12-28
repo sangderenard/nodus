@@ -1,6 +1,7 @@
 """REST gateway transport for the native TextAdventureOrder and TextAdventureReply."""
 
 from contextlib import contextmanager, nullcontext
+from select import select
 import secrets
 import socket
 import struct
@@ -29,8 +30,11 @@ def receive(sock, size):
     return received
 
 
-def replies(sock, ticket, seat=b""):
+def replies(sock, ticket, seat=b"", *, wait_for_gemma=False):
     while True:
+        if wait_for_gemma and not select([sock], [], [], 10)[0]:
+            yield {}
+            continue
         size, = LENGTH.unpack(receive(sock, LENGTH.size))
         if size-len(seat) not in REPLY_SIZES:
             raise OSError("Invalid native adventure reply size")
@@ -57,13 +61,15 @@ class TextTerminal:
         self.turn = Lock()
 
     @contextmanager
-    def command(self, line, *, player=None, authorize=None, turn=None, guest=False):
+    def command(self, line, *, player=None, authorize=None, turn=None, guest=False, wait_for_gemma=False):
         if self.seated != (player is not None):
             raise ValueError("The terminal and the player seat must match")
         seat = SEAT.pack(*player) if player is not None else b""
         command = line.encode("utf-8")
         if not line.strip() or len(command) >= 256 or b"\0" in command:
             raise ValueError("Enter a command of at most 255 UTF-8 bytes")
+        if wait_for_gemma and len(command) == 255:
+            raise ValueError("Enter a command of at most 254 UTF-8 bytes when waiting for Gemma")
         if not self.turn.acquire(blocking=False):
             raise TerminalBusy("The native adventure already has a command in progress")
         try:
@@ -72,9 +78,12 @@ class TextTerminal:
                 sock.settimeout(740)
                 ticket = secrets.randbits(63) or 1
                 sock.sendall(HANDSHAKE.pack(0x31434E4E, 5, 1, self.port, 2, 0, 0, 0, 0, 0))
+                if wait_for_gemma:
+                    # The last byte was padding; keep the order size and NUL-terminated command.
+                    command = command.ljust(255, b"\0") + b"\x01"
                 packet = seat + ORDER.pack(ticket, command)
                 with self.safe.pending(packet, authorize, turn, guest=guest) if self.safe else nullcontext():
                     sock.sendall(LENGTH.pack(len(packet)) + packet)
-                    yield replies(sock, ticket, seat)
+                    yield replies(sock, ticket, seat, wait_for_gemma=wait_for_gemma)
         finally:
             self.turn.release()
