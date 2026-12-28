@@ -17,6 +17,7 @@
 // fields) is the data of its table or the settings of its row, laid here once.
 #include "house_build.h"
 #include "player_permissions.h"
+#include "port_empty.h"
 
 #include "house/board_controls.h"
 #include "nodus_shell_contract.h"
@@ -1905,6 +1906,8 @@ void lay_control_desk(HouseBuild& h) {
                                           board_port(target.row, 0), ("controls_" + target.name).c_str(), &controls,
                                           error, sizeof(error)) < 0)
             throw std::runtime_error(target.name + ": cannot wire its controls: " + error);
+        if (!nodus_headless_set_port_empty(target.graph, target.table, board_port(target.row, 0), nodus::kPortEmptySkip))
+            throw std::runtime_error(target.name + ": its controls must be optional between hand gestures");
     }
     for (std::size_t k=0;k<native_targets.size();++k) {
         const int size=desk.native_outputs[k];
@@ -1915,13 +1918,13 @@ void lay_control_desk(HouseBuild& h) {
     }
     if (!walker.empty()) {
         if (!desk.faces.empty()) {
-            h.cable(from_walker+" > @Control desk.control_desk:aimed controls",ray_contract);
+            h.cable(from_walker+" > @Control desk.control_desk:aimed controls",ray_contract+" empty skip");
             if(actor_uses) {
                 h.cable(actor_from+" > @Control desk.control_desk:actor controls",actor_contract);
                 h.cable("@Control desk.control_desk:actor pickup ray > "+(inventory.empty()?actor_return:actor_inventory),actor_contract);
             }
             h.split(walker,"walk_collide",{"control aim"},sizeof(studio::machines::InventoryPickupRay),false,true);
-            h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract);
+            h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract+" empty skip");
             if(h.has("map_native_head_peer"))
                 h.cable("@Control desk.control_desk:display pointer > @Native head pointer.tcp_byte_stream:send",
                         "bytes "+std::to_string(sizeof(NodusShellPointer))+" slots 2 empty skip");
