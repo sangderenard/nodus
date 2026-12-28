@@ -466,8 +466,10 @@ def decode_result(raw):
 
 class DataPort:
     """Client of the existing native framed TCP row on the house data dish."""
-    def __init__(self, declaration):
-        self.port = declaration["port"]
+    def __init__(self, declaration, port_shift=0):
+        self.port = declaration["port"] + port_shift
+        if not 1 <= self.port <= 65535:
+            raise ValueError("The native data port is outside the TCP port range")
         self.size = declaration["bytes"]
         self.outgoing = declaration["outgoing"]
         self.capacity = declaration["slots"]
@@ -555,7 +557,8 @@ class GraphTransport:
     The native house host owns the graph and its system ports. This process
     has no graph handle, device loop, scheduler, or simulation.
     """
-    def __init__(self, canvas, ports, map_path=None):
+    def __init__(self, canvas, ports, map_path=None, *, port_shift=0):
+        self.port_shift = port_shift
         self.lock = threading.Lock()
         # Live sockets wait on this for new camera and geometry state.
         self.changed = threading.Condition(self.lock)
@@ -610,7 +613,7 @@ class GraphTransport:
         except (OSError, ValueError, KeyError):
             # The native house builder may still be writing its port manifest.
             return
-        ports={entry["name"]:DataPort(entry) for entry in declarations}
+        ports={entry["name"]:DataPort(entry,self.port_shift) for entry in declarations}
         missing={"remote_decision","remote_result","journey_decisions","room_decision_query","room_decision_answer"}-ports.keys()
         if "player_control_event" in ports:
             mode=ports["player_control_event"]
@@ -966,7 +969,7 @@ def admitted_player(transport, session, headers):
 
 
 def handler_for(transport, recordings, public_game=False, inspector=None, map_path=None,
-                text_terminal=None, portal=None, graph_port=None, gateways=None):
+                text_terminal=None, portal=None, graph_port=None, gateways=None, player_page=None):
     # Only the configured, installed player build is public. Never resolve a
     # path supplied by the browser or expose a row cache or the source tree.
     player_assets = {}
@@ -1219,14 +1222,15 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                         def authorize(identity, number):
                             with transport.lock:
                                 current = admitted_player(transport, number, self.headers)
-                            # This capability goes only to the rack-mounted Safe.
-                            # Re-read the machine's role when the original order arrives.
+                            # The rack-mounted Safe selects its ledger from the admitted role.
+                            # Re-read that role when the original order arrives.
                             return (number == session and current is not None
-                                    and current.get("guest") is False and seat.get("guest") is False
+                                    and current["guest"] == seat["guest"]
                                     and current["identity"] == identity == seat["identity"]
                                     and current["graph"] == seat["graph"] == current_graph()[0])
 
-                        arguments.update(authorize=authorize, turn=keys[0] if keys else None)
+                        arguments.update(authorize=authorize, turn=keys[0] if keys else None,
+                                         guest=seat["guest"])
                 elif "session" in body:
                     return self.json(409, {"error": "This terminal cannot address a player"})
                 with text_terminal.command(body["command"], **arguments) as events:
@@ -1731,7 +1735,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
             if self.path.split("?", 1)[0] == "/api/photos" or self.path.startswith("/api/photos/"):
                 return photos.serve(self)
             if self.path == "/":
-                body = Path(__file__).with_name("house_remote.html").read_bytes()
+                body = (player_page or Path(__file__).with_name("house_remote.html")).read_bytes()
                 if public_game:
                     body = body.replace(b'<body data-public-game="false">', b'<body data-public-game="true">', 1)
                 self.send_response(200)
@@ -2090,6 +2094,7 @@ def main():
     parser.add_argument("--port-shift", type=int, default=0, metavar="N", help="The house is a copy whose fixed ports are moved by N (the host's --port-shift)")
     parser.add_argument("--graph-port", type=int, help="Native graph listener for this player machine on loopback")
     parser.add_argument("--gateway-directory", type=Path, help="Local JSON map of instance names to player gateway ports")
+    parser.add_argument("--player-page", type=Path, help="Installed HTML for the selected player client")
     parser.add_argument("--graph-edit", action="store_true", help="Let anyone who can open the page change path contracts, not only this machine")
     parser.add_argument("--text-port", type=int, help="Offer play through this instance's native text terminal on loopback")
     parser.add_argument("--seated-text", action="store_true", help="Native text terminal uses PlayerJourneySeat orders and replies")
@@ -2108,7 +2113,8 @@ def main():
         from house_safe_service import PlayerSafe
         safe = PlayerSafe(args.safe_ledger, args.safe_cabinet)
     house_graph.POLICY_PORT += args.port_shift      # its graph and its rows are the copy's, never the first house's
-    transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json", args.map)
+    transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json",
+                               args.map, port_shift=args.port_shift)
     server = ThreadingHTTPServer((args.bind, args.port),
                                  handler_for(transport, args.canvas.resolve().parent / "vcr", args.public_game,
                                              house_graph.GraphInspector(args.graph, edit_anywhere=args.graph_edit, public_peers=args.public_peer) if args.graph else None,
@@ -2116,7 +2122,7 @@ def main():
                                              Portal(args.account_origin, player_scope=safe.player_scope if safe else None)
                                              if args.account_origin else None, graph_port=args.graph_port,
                                              gateways=GatewayDirectory(args.gateway_directory, args.port)
-                                             if args.gateway_directory else None))
+                                             if args.gateway_directory else None, player_page=args.player_page))
     transport.start()
     print(f"Remote decision interface: http://{args.bind}:{args.port}/", flush=True)
     try:

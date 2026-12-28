@@ -2692,7 +2692,7 @@ add_test(NAME text_adventure_menu_test COMMAND text_adventure_menu_test)
 add_executable(nodus_text_adventure_lay tools/text_adventure_lay.cpp src/frame_tensor_packet_tool.cpp
   module_library/source/tools/house/walk_world.cpp)
 target_include_directories(nodus_text_adventure_lay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
-target_link_libraries(nodus_text_adventure_lay PRIVATE nodus_headless nodus_tensor_core)
+target_link_libraries(nodus_text_adventure_lay PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(nodus_text_adventure_lay PRIVATE cxx_std_20)
 target_compile_definitions(nodus_text_adventure_lay PRIVATE NOMINMAX)
 

@@ -277,6 +277,11 @@ Scene read_scene(const HouseBuild& h) {
             int slot{},pose{};
             if(!(row>>slot>>pose) || slot<0 || pose<=0)throw std::runtime_error("Invalid avatar body pose");
             avatar_poses.push_back(pose);
+        } else if (key == "map_avatar_guest_pose") {
+            int slot{},variant{},pose{};
+            if(!(row>>slot>>variant>>pose) || slot<0 || variant<0 || pose<=0)
+                throw std::runtime_error("Invalid guest body pose");
+            avatar_poses.push_back(pose);
         } else if (key == "minimum") vec(row, state.minimum);
         else if (key == "maximum") vec(row, state.maximum);
         else if (key == "camera") {
@@ -652,8 +657,9 @@ void lay_walker(HouseBuild& h) {
         nav.locate_stair_treads(settings.world.surfaces);
         nav.live_pose_backup=h.has("map_view_rack");
         nav.player_journeys=settings.player_journeys;
-        if(nav.player_journeys && nav.object_archive.empty()) {
-            for(const auto& box:settings.world.colliders)if(!box.surface)nav.object_occluders.push_back(box);
+        if(nav.player_journeys) {
+            if(nav.object_archive.empty())
+                for(const auto& box:settings.world.colliders)if(!box.surface)nav.object_occluders.push_back(box);
             std::vector<navigation::ObjectFace> grips;
             std::set<std::size_t> present;
             for(auto& line:h.lines_of("inventory_portable")) {
@@ -686,6 +692,10 @@ void lay_walker(HouseBuild& h) {
                 line>>grip.radius;
                 if(!line || grip.pose<=0 || std::size_t(grip.pose)>=settings.world.poses.size())
                     throw std::runtime_error("Invalid inventory face "+grip.identity);
+                if(h.regions.empty()) {
+                    const auto room=places.find(h.room_of(grip.identity));
+                    if(room!=places.end())grip.room=room->second;
+                }
                 grip.owner=grip.identity.substr(0,grip.identity.rfind('.'));
             }
             navigation::paths::install_player_sides(nav,h.regions,h.placement_bounds,std::move(grips));

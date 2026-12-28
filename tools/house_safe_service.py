@@ -104,13 +104,13 @@ class PlayerSafe:
         self.thread.join()
 
     @contextmanager
-    def pending(self, packet, authorize, turn):
+    def pending(self, packet, authorize, turn, *, guest=False):
         # Loopback alone proves nothing about a player's identity. Only an exact
         # live terminal order returned by the narrator can reach the ledger.
         with self.lock:
             if self.active is not None or authorize is None or len(packet) != SEAT.size + ORDER.size:
                 raise ValueError("The Safe requires one admitted terminal turn")
-            self.active = (packet, authorize, turn)
+            self.active = (packet, authorize, turn, guest)
         try:
             yield
         finally:
@@ -121,7 +121,7 @@ class PlayerSafe:
         with self.lock:
             if not self.active or not secrets.compare_digest(self.active[0], packet):
                 raise PermissionError("No matching live Safe turn")
-            _, authorize, turn = self.active
+            _, authorize, turn, guest = self.active
             identity, session = SEAT.unpack_from(packet)
             ticket, command = ORDER.unpack_from(packet, SEAT.size)
             player = identity.partition(b"\0")[0].decode()
@@ -130,8 +130,12 @@ class PlayerSafe:
                 text = "This seat is no longer admitted."
             else:
                 try:
-                    text, focus = self.interface.serve(command.partition(b"\0")[0].decode(),
-                        path=self.ledger, player=player, session=session, turn=turn, authorize=authorize)
+                    line = command.partition(b"\0")[0].decode()
+                    if guest:
+                        text = self.bank.guest_command(line, path=self.ledger, player=player, turn=turn)
+                    else:
+                        text, focus = self.interface.serve(line, path=self.ledger, player=player,
+                                                           session=session, turn=turn, authorize=authorize)
                 except (OSError, UnicodeError, KeyError, TypeError):
                     text = "The Safe could not confirm the order. Check your balance before retrying."
                 except ValueError as error:

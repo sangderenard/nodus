@@ -699,6 +699,28 @@ void local_map_occupant() {
     const auto web_body=projection.take<WalkEdit>(3);
     assert(web_body.index==11 && web_body.values[12]==1. && web_body.values[14]==2. && web_body.values[0]==1.);
     assert(projection.outputs[3].empty());
+    state.i64["occupant_flags"][1]=map_console::guest;
+    pins.send(map_console::pins+5,web);
+    pins.run(*map,&object);
+    auto woodland=std::unique_ptr<ITool>(make_avatar_projector());
+    MemoryOutputArchive roster;
+    assert((AvatarProjectorSettings{{10,11,12},{20,21,22,23,24,25}}.serialize(roster)));
+    MemoryInputArchive woodland_settings(roster.bytes);
+    assert(woodland->deserialize(woodland_settings));
+    Ports variants;
+    variants.available[3]=true;
+    variants.send(2,pins.take<std::uint64_t>(network_pin));
+    variants.run(*woodland);
+    std::vector<int> displayed;
+    while(!variants.outputs[3].empty()) {
+        const auto body=variants.take<WalkEdit>(3);
+        if(body.values[0]==1.)displayed.push_back(body.index);
+    }
+    assert(displayed.size()==2 && displayed[0]==10 && (displayed[1]==21 || displayed[1]==24));
+    projection.send(2,pins.take<std::uint64_t>(avatar_pin));
+    projection.run(*projector);
+    assert(projection.outputs[3].empty()); // projection keeps the last visible body
+    state.i64["occupant_flags"][1]=0;
     MapOrder second{MapOrder::occupant,0,0};second.feet={3.,0.,4.};
     std::ranges::copy(std::string_view("web-second"),second.identity.begin());
     pins.send(map_console::pins+5,second);pins.run(*map,&object);

@@ -554,14 +554,17 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
   instanceLayout(bar,legend);
   if(location.pathname==='/marble-studio/graph'){
     const join=document.createElement('button'), reserved=document.createElement('button'),
-          worlds=document.createElement('select'), player=document.createElement('section'),
+          worlds=document.createElement('select'), mode=document.createElement('select'), player=document.createElement('section'),
           close=document.createElement('button'), frame=document.createElement('iframe');
     join.type=reserved.type=close.type='button';join.textContent='Join';close.textContent='Close player';
-    join.hidden=reserved.hidden=worlds.hidden=player.hidden=true;frame.title='Marble Studio player';
+    join.hidden=reserved.hidden=worlds.hidden=mode.hidden=player.hidden=true;frame.title='Marble Studio player';
     worlds.setAttribute('aria-label','Playable network');
+    mode.setAttribute('aria-label','Play mode');
+    mode.add(new Option('Shaders','shaders'));
+    mode.add(new Option('Text adventure','text'));
     frame.style.cssText='width:100%;height:75vh;border:0';
     player.append(close,frame);bar.after(player);
-    for(const element of [worlds,join,reserved])bar.insertBefore(element,legend);
+    for(const element of [worlds,mode,join,reserved])bar.insertBefore(element,legend);
     let offers=[];
     const eligible=(offer,kind)=>offer[kind+'_slots']>0||offer[kind+'_rejoin']===true;
     function matchFeed(offer,reading){
@@ -588,7 +591,9 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
       // The route comes from the registered gateway offer, never from the feed's label.
       const path=typeof current.gateway==='string'&&/^[a-z0-9][a-z0-9-]*$/.test(current.gateway)?
         `/marble-studio/instances/${current.gateway}/`:'/marble-studio/';
-      frame.src=path+(kind==='reserved'?'#reserve=':'#join=')+encodeURIComponent(current.graph);
+      const joinLink=new URLSearchParams({[kind==='reserved'?'reserve':'join']:current.graph});
+      if(current.text&&(!current.shaders||mode.value==='text'))joinLink.set('mode','text');
+      frame.src=path+'#'+joinLink;
       player.hidden=false;
     }
     join.onclick=()=>openPlayer('public');
@@ -600,6 +605,7 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
       if(available.some(offer=>offer.graph===previous))worlds.value=previous;
       worlds.hidden=available.length<2;
       const current=available.find(offer=>offer.graph===worlds.value);
+      mode.hidden=!(current?.text&&current?.shaders);
       join.hidden=!current||!eligible(current,'public');
       reserved.hidden=!current||!eligible(current,'reserved');
       if(!join.hidden)join.textContent=current.public_rejoin===true?'Rejoin '+current.label:

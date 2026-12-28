@@ -144,6 +144,7 @@
   let cameraPose = null;
   let panoramaRefreshTimer=null, panoramaRevision=0;
   let avatarIdentity, avatarCredential, portalPlay=false;
+  let canPlayText=false;
   const seatRequest=new URLSearchParams(location.hash.slice(1));
   const reservedGraph=seatRequest.get("reserve");
   const selectedGraph=reservedGraph||seatRequest.get("join");
@@ -561,7 +562,8 @@
       liveStatus.textContent="Waiting for the player machine to confirm your seat…";
       livePose=await waitForLiveSeat(admission.session);
       void connectPlayerLink(admission.session);
-      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveHead=null;liveSession=null;clearLiveInput();liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=work.open.hidden=carried.open.hidden=belt.hidden=true;closeWork();clearBelongings();liveFinder=false;liveMode=false;liveButton.disabled=false;};
+      textPlay.hidden=!canPlayText;
+      liveStop=()=>{clearInterval(liveTimer);clearTimeout(liveStateTimer);closeLiveSocket();liveRenderer?.close();liveRenderer=null;livePose=null;liveHead=null;liveSession=null;clearLiveInput();if(portalPlay)textPlay.hidden=true;liveReturn.hidden=liveTouch.hidden=liveHint.hidden=cameraButton.hidden=lensPanel.hidden=work.open.hidden=carried.open.hidden=belt.hidden=true;closeWork();clearBelongings();liveFinder=false;liveMode=false;liveButton.disabled=false;};
       sessionStorage.setItem("marbleLiveActive","1");closePanorama();canvas.hidden=video.hidden=true;liveView.hidden=false;liveReturn.hidden=false;liveTouch.hidden=false;exits.hidden=respawnButton.hidden=interactionControls.hidden=true;
       liveHint.hidden=work.open.hidden=carried.open.hidden=belt.hidden=false;cameraButton.hidden=!liveLenses;showFinder();liveTimer=setInterval(liveControl,1000/60);
       showLive();
@@ -1402,8 +1404,11 @@
   (async()=>{
     const offer=await request("/api/play",{background:true}).then(response=>response.json());
     portalPlay=!!offer.portal;
+    canPlayText=offer.text===true;
     browserNodus=portalPlay&&offer.browser_nodus===true;
-    const textOnly=offer.text&&!offer.shaders&&portalPlay;
+    const requestedText=seatRequest.get("mode")==="text";
+    if(requestedText&&!canPlayText)throw Error("This world has no text terminal.");
+    const textOnly=canPlayText&&(!offer.shaders||requestedText)&&portalPlay;
     if(textOnly){
       canvas.hidden=video.hidden=exits.hidden=true;
       document.querySelector("#panorama-stage").hidden=true;
@@ -1453,7 +1458,7 @@
         await request("/api/live/leave",{method:"POST",headers:{"Content-Type":"application/json"},
           body:JSON.stringify({identity:avatarIdentity,session:liveSession,ticket:0})});
         liveSession=null;textPlay.hidden=true;status.textContent="Leave requested. Rejoin from the graph.";
-      }catch(error){void connectPlayerLink(liveSession);say(error.message);}
+      }catch(error){void connectPlayerLink(liveSession);status.textContent=error.message;}
       finally{leave.disabled=false;}
     };
     leave.hidden=textPlay.hidden=false;textPlay.open=true;textLine.focus();

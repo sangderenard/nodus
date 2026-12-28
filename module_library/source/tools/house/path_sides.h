@@ -45,7 +45,7 @@ inline std::vector<Vec> standing_at(const Card& card,int room,const ObjectFace& 
             return (own==0 || box.pose!=own) && box.ray_hit(identity,from,ray,reach);
         });
     };
-    return card.standing_places(room,face,WalkActor::eye_height,hidden,leaves);
+    return card.standing_places(room,face,WalkActor::eye_height,hidden,leaves,{},true);
 }
 
 // A physical placement names its collision envelope. Inventory also owns
@@ -60,6 +60,9 @@ inline void install_player_sides(Card& card,const machines::MapRegions& regions,
         const auto place=std::ranges::find(card.rooms,name,&Room::name);
         return place==card.rooms.end() ? -1 : int(place-card.rooms.begin());
     };
+    const auto existing_faces=card.object_faces.size();
+    std::set<std::string> legacy_faces;
+    for(const auto& face:card.object_faces)legacy_faces.insert(face.identity);
     std::set<std::string> names;
     const auto add=[&](ObjectFace face) {
         if(face.identity.empty() || face.identity.size()>=128 || !names.insert(face.identity).second ||
@@ -81,19 +84,22 @@ inline void install_player_sides(Card& card,const machines::MapRegions& regions,
             const char* side=axis==2 ? (sign>0?".front":".rear") : (sign>0?".right":".left");
             normal[1]=0.;
             const double radius=std::min(box->radius[1],box->radius[2-axis]);
-            add({owner+side,owner,room,box->pose,center,unit(normal),radius});
+            const std::string identity=owner+side;
+            if(!legacy_faces.contains(identity))
+                add({identity,owner,room,box->pose,center,unit(normal),radius});
         });
     }
     const auto surfaces=card.object_faces.size();
+    const auto leaves=card.posed_leaves(std::vector<double>(card.door_opening_count,1.),-1);
     for(auto& grip:grips) {
-        grip.room=room_of_shape({grip.center,grip.center});
+        if(!regions.empty())grip.room=room_of_shape({grip.center,grip.center});
         if(grip.room<0)continue;
         grip.normal[1]=0.;
         if(dot(grip.normal,grip.normal)==0.) {
             // An omnidirectional pickup has no authored approach normal.
             // Approach its closest supporting surface in the same region.
             double nearest=std::numeric_limits<double>::infinity();
-            for(std::size_t i=0;i<surfaces;++i) {
+            for(std::size_t i=existing_faces;i<surfaces;++i) {
                 const auto& face=card.object_faces[i];
                 if(face.room!=grip.room)continue;
                 const auto host=std::ranges::find(placements,face.owner,&machines::MapRegions::value_type::first);
@@ -104,15 +110,30 @@ inline void install_player_sides(Card& card,const machines::MapRegions& regions,
                 const double distance=std::abs(dot(delta,face.normal));
                 if(distance<nearest){nearest=distance;grip.normal=face.normal;}
             }
-            if(!std::isfinite(nearest))continue;
+            if(!std::isfinite(nearest)) {
+                // Older room exports have walk surfaces and colliders without
+                // named placement bounds. Test the same stand and sight rule
+                // for each side of an authored omnidirectional grip.
+                for(const Vec& normal : {Vec{1.,0.,0.},Vec{-1.,0.,0.},Vec{0.,0.,1.},Vec{0.,0.,-1.}}) {
+                    grip.normal=normal;
+                    if(!standing_at(card,grip.room,grip,card.object_occluders,leaves).empty())break;
+                    grip.normal={};
+                }
+                if(dot(grip.normal,grip.normal)==0.)continue;
+            }
         }
         grip.normal=unit(grip.normal);
         add(std::move(grip));
     }
-    const auto leaves=card.posed_leaves(std::vector<double>(card.door_opening_count,1.),-1);
-    for(int room=0;room<int(card.rooms.size());++room)for(const auto& face:faces_of(card,room)) {
-        if(face.owner.empty())continue; // anonymous walking samples have no public identity
-        if(!standing_at(card,room,face,card.object_occluders,leaves).empty())card.named_objects.push_back(face);
+    std::set<std::string> targets;
+    for(const auto& face:card.named_objects)targets.insert(face.identity);
+    for(std::size_t i=existing_faces;i<card.object_faces.size();++i) {
+        const auto& face=card.object_faces[i];
+        if(!targets.contains(face.identity) &&
+           !standing_at(card,face.room,face,card.object_occluders,leaves).empty()) {
+            card.named_objects.push_back(face);
+            targets.insert(face.identity);
+        }
     }
 }
 } // namespace studio::navigation::paths

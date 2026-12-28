@@ -12,10 +12,13 @@ namespace studio::machines {
 // With these settings, pins 2 and 3 carry MapState and indexed WalkEdit poses.
 struct AvatarProjectorSettings {
     std::vector<std::int32_t> poses;
+    // The authoritative guest roster, stored in variant-major slot order.
+    std::vector<std::int32_t> guest_poses;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("HAVP"), poses.empty()?1:2) &&
-            (poses.empty() || w(poses).ok);
+        const auto version = poses.empty() ? 1 : guest_poses.empty() ? 2 : 3;
+        return house::open_settings(w, house::magic("HAVP"), version) &&
+            (version == 1 || w(poses).ok) && (version < 3 || w(guest_poses).ok);
     }
 };
 ITool* make_avatar_projector();   // Walk / Collide places it on the Resident's body pose

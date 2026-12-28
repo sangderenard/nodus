@@ -170,7 +170,8 @@ struct Card {
     // where something is in the way (a chair), on a floor below it, the body clear and the face in view. `hidden` says whether something stands between: from, unit ray, reach, the face's own pose.
     using Hidden=std::function<bool(const Vec&,const Vec&,double,int)>;
     std::vector<Vec> standing_places(int room,const ObjectFace& face,double eye_height,const Hidden& hidden,
-                                     std::span<const Collider> dynamic={},const std::set<int>& replaced={}) const {
+                                     std::span<const Collider> dynamic={},const std::set<int>& replaced={},
+                                     bool player_target=false) const {
         std::vector<Vec> targets;
         Vec horizontal{face.normal[0],0.,face.normal[2]};
         const double normal_length=std::hypot(horizontal[0],horizontal[2]);
@@ -199,10 +200,8 @@ struct Card {
                 const Vec final_eye=candidate+Vec{0.,eye_height,0.};
                 const auto look=face.center-final_eye;
                 const double reach=std::sqrt(dot(look,look));
-                // On a non-video player map the positively posed grips are
-                // Inventory targets. A visible but unreachable stand cannot
-                // be a fallback for a blocked approach to a grip.
-                if(player_journeys && object_archive.empty() && face.pose>0 &&
+                // A player must be able to reach an authored inventory grip.
+                if(player_journeys && (player_target || object_archive.empty()) && face.pose>0 &&
                    reach>machines::InventoryPickupRay::max_reach)continue;
                 if(blocked || reach<=.02 || hidden(final_eye,look*(1./reach),std::max(.02,reach-.02),face.pose))continue;
                 targets.push_back(candidate);
@@ -331,7 +330,7 @@ struct Card {
         // named destination records store only identity, room and geometry.
         // Restore a grip's own pose from the matching authored record. A
         // text map needs no panorama archive or camera to own these faces.
-        if(version==10 && object_archive.empty() && (!object_faces.empty() || !object_occluders.empty())) {
+        if(version==10 && (!object_faces.empty() || !object_occluders.empty())) {
             if(!player_journeys)return false;
             std::map<std::string_view,const ObjectFace*> faces;
             for(const auto& face:object_faces)
@@ -340,7 +339,11 @@ struct Card {
                 const auto it=faces.find(object.identity);
                 if(it==faces.end())continue;
                 const auto& face=*it->second;
-                if(face.room!=object.room || face.center!=object.center || face.normal!=object.normal)return false;
+                if(face.room!=object.room || face.center!=object.center || face.normal!=object.normal) {
+                    // A separately authored photo target may share a face's name.
+                    if(!object_archive.empty())continue;
+                    return false;
+                }
                 object=face;
             }
         }
@@ -938,7 +941,7 @@ public:
         if(face.room!=q.room)return result;
         const auto obstruction=[&](const Vec& from,const Vec& ray,double reach,int own) {
             for(const auto& box:card.object_occluders) {
-                if(card.player_journeys && card.object_archive.empty() && own>0 && box.pose==own)continue;
+                if(card.player_journeys && own>0 && box.pose==own)continue;
                 const auto pose=pose_at?pose_at(box.pose):std::optional<Mat>{identity};
                 if(!pose)return true;
                 const bool hidden=std::ranges::all_of(box.axes,[&](const Vec& axis){
@@ -948,15 +951,15 @@ public:
             }
             return false;
         };
-        return approach_face(result,face,{actor.x,actor.y,actor.z},search,obstruction,std::move(dynamic),std::move(replaced_poses),actor.height);
+        return approach_face(result,face,{actor.x,actor.y,actor.z},search,obstruction,std::move(dynamic),std::move(replaced_poses),actor.height,card.player_journeys);
     }
     // Where to stand to face it: before it, on this room's floor, with nothing in the way of standing or of seeing it.
     template<class Obstruction>
     JourneyHeader approach_face(JourneyHeader result,const ObjectFace& face,const Vec& departure,RoomSearch& search,
                                 const Obstruction& live_obstruction,std::vector<Collider> dynamic,std::set<int> replaced_poses,
-                                double height) const {
+                                double height,bool player_target=false) const {
         const auto* selected=&face;
-        auto targets=card.standing_places(result.room,face,height,live_obstruction,dynamic,replaced_poses);
+        auto targets=card.standing_places(result.room,face,height,live_obstruction,dynamic,replaced_poses,player_target);
         if(targets.empty())return result;
         result.action=JourneyAction::approach_object;
         result.destination_room=result.room;

@@ -391,7 +391,10 @@ void lay_house_map(HouseBuild& h) {
         auto map=h.lines_of("map_machine");
         if(map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
             throw std::runtime_error("Invalid map machine for map state packets");
-        h.cable("@"+circuit+"/"+chip+".house_map:network state > @Map state packet.frame_tensor_packet:tensor in",
+        const auto place = circuit+"/"+chip;
+        if (map_settings.player_journeys)
+            h.split(place,"house_map",{"network state"},8,true,true);
+        h.cable("@"+place+".house_map:network state > @Map state packet.frame_tensor_packet:tensor in",
                 "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
     }
     if (h.has("map_walk_board") && h.has("map_joystick_reader")) {
@@ -604,6 +607,7 @@ void lay_objects(HouseBuild& h) {
         settings.bytes = layout.bytes;
         for (const auto& f : layout.fields) settings.fields.push_back({f.name, f.count, f.itemsize, f.offset, true});
         h.row(objects, cls.table, "object_class", saved(settings));
+        if (library) directory_settings.instance_classes.push_back(settings);
         names.push_back({cls.index, 0, cls.maker + "/sky"});
     }
 
@@ -1124,7 +1128,7 @@ void lay_inventory(HouseBuild& h) {
     // before); each asks for it when it comes, and the head's says what to take in the hand.
     auto dishes = h.lines_of("map_data_dish");
     const bool page = !dishes.empty() && h.has("map_occupancy"), head = h.has("map_native_head_peer");
-    if (page && head) h.split(board, "inventory", {"belongings"}, 8, true, true);
+    if (page && (head || h.has("map_player_journeys"))) h.split(board, "inventory", {"belongings"}, 8, true, true);
     const auto belongings = [&](const std::string& packet, const std::string& orders) {
         h.cable("@" + board + ".inventory:belongings > @" + packet + ".frame_tensor_packet:tensor in",
                 "bytes 8 slots 1 keep 1 type abstract-tensor dtype 16 empty skip");
@@ -1185,9 +1189,12 @@ void lay_inventory(HouseBuild& h) {
         h.power_board(server, poses_table, always_on(), {});
         const int poses_row = h.row(server, poses_table, "inventory_poses", saved(poses));
         wire(server, {table, board_port(row, 5), poses_table, board_port(poses_row, 0)}, tensors(2, 2), "the inventory's parts");
-        if (!raster.empty())
-            h.cable("@Inventory poses.inventory_poses:1 > @" + raster + ".phong_raster:36", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
-        else
+        if (!raster.empty()) {
+            const auto place = h.identity(server, poses_table);
+            if (h.has("map_player_journeys")) h.split(place, "inventory_poses", {"poses"}, 8, true, true);
+            h.cable("@" + place + ".inventory_poses:poses > @" + raster + ".phong_raster:36",
+                    "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        } else
             port_out(server,"inventory_pose_changes",poses_table,poses_row,1,tensors(2,2));
         for (auto& line : h.lines_of("map_view_rack")) {
             std::string camera;

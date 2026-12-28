@@ -103,7 +103,7 @@ class TextMenus {
             return command.find_first_not_of("0123456789.", 7) != std::string::npos;
         return command == "menu safe" || verb == "safe" || verb == "balance" || verb == "stock" ||
             verb == "accounts" || verb == "quote" || verb == "order" || verb == "buy" ||
-            verb == "market" || verb == "btc";
+            verb == "market" || verb == "btc" || verb == "deposit" || verb == "withdraw";
     }
     const std::vector<Node>& choices(const std::vector<std::size_t>& path) const {
         auto* nodes = &roots_;
@@ -206,7 +206,7 @@ public:
     }
     Turn navigate(const PlayerTextSlot& actor, const PlayerTextOrder& input, std::string command, bool safe_connected) {
         const auto slot = actor.index;
-        const bool safe_available = safe_connected && actor.allows(ControlPermission::rack);
+        const bool safe_available = safe_connected;
         const auto& seat = input.seat;
         if (!seat.session || !seat.identity.front() || seat.identity.back() || slot >= 4096 ||
             command.size() >= text_adventure_command_bytes) return {Kind::display, "Invalid player menu request."};
@@ -218,6 +218,10 @@ public:
         }
         const auto safe = [&]() -> Turn {
             if (actor.allows(ControlPermission::rack)) return {Kind::safe};
+            if (actor.guest && (command == "safe" || command == "menu safe" ||
+                command == "balance" || command == "accounts" || command == "safe balance" ||
+                command.starts_with("deposit ") || command.starts_with("withdraw ")))
+                return {Kind::safe};
             state = Cursor{seat};
             return {Kind::display, std::string(rack_refusal)};
         };

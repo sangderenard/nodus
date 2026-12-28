@@ -3191,6 +3191,25 @@ void lay_resident(HouseBuild& h) {
                     throw std::runtime_error("Invalid authored avatar pose");
                 projector.poses[slot]=pose;
             }
+            for(auto& body:h.lines_of("map_avatar_guest_pose")) {
+                std::size_t slot{},variant{};
+                std::int32_t pose{};
+                if(!(body>>slot>>variant>>pose) || slot>=capacity || !projector.poses[slot] || variant>=256 || pose<=0)
+                    throw std::runtime_error("Invalid authored guest body pose");
+                if(projector.guest_poses.size()<(variant+1)*capacity)
+                    projector.guest_poses.resize((variant+1)*capacity);
+                auto& guest=projector.guest_poses[variant*capacity+slot];
+                if(guest)throw std::runtime_error("Duplicate authored guest body pose");
+                guest=pose;
+            }
+            for(std::size_t i=0;i<projector.guest_poses.size();++i)
+                if(bool(projector.guest_poses[i])!=bool(projector.poses[i%capacity]))
+                    throw std::runtime_error("Incomplete authored guest roster");
+            auto ids=projector.poses;
+            ids.insert(ids.end(),projector.guest_poses.begin(),projector.guest_poses.end());
+            std::ranges::sort(ids);
+            if(std::adjacent_find(ids.begin(),ids.end(),[](int a,int b){return a>0 && a==b;})!=ids.end())
+                throw std::runtime_error("Avatar bodies must have independent poses");
         }
         spec.work.push_back(row_of("avatar_projector",projector));
         int first = 0;

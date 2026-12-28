@@ -29,14 +29,21 @@ public:
         house::Reader r{in};
         std::uint32_t tag{},version{};
         AvatarProjectorSettings next;
-        if (!r(tag)(version).ok || tag!=house::magic("HAVP") || (version!=1 && version!=2))return false;
-        if(version==2 && (!r(next.poses).ok || next.poses.empty() || next.poses.size()>4096 ||
+        if (!r(tag)(version).ok || tag!=house::magic("HAVP") || version<1 || version>3)return false;
+        if(version>=2 && (!r(next.poses).ok || next.poses.empty() || next.poses.size()>4096 ||
             std::ranges::any_of(next.poses,[](int pose){return pose<0;})))return false;
+        if(version>=3 && (!r(next.guest_poses).ok || next.guest_poses.empty() ||
+            next.guest_poses.size()%next.poses.size() || next.guest_poses.size()/next.poses.size()>256))return false;
         auto ids=next.poses;
+        for(std::size_t i=0;i<next.guest_poses.size();++i) {
+            const auto guest=next.guest_poses[i];
+            if (guest<0 || bool(guest)!=bool(next.poses[i%next.poses.size()])) return false;
+            ids.push_back(guest);
+        }
         std::ranges::sort(ids);
         if(std::adjacent_find(ids.begin(),ids.end(),[](int a,int b){return a>0 && a==b;})!=ids.end())return false;
         settings_=std::move(next);
-        sent_.assign(settings_.poses.size(),{});
+        sent_.assign(settings_.poses.size()+settings_.guest_poses.size(),{});
         for(auto& matrix:sent_)matrix.fill(std::numeric_limits<double>::quiet_NaN());
         map_pending_.clear();map_cursor_=0;
         return true;
@@ -101,20 +108,54 @@ private:
         const auto stride=s::slot_values+std::size_t(identity_bytes);
         if(desc.total_bytes!=(s::header+settings_.poses.size()*stride)*sizeof(double))return;
         // The register owns occupant identities and slots. Each visible body
-        // follows that slot's accepted feet. Empty or banned slots are hidden.
-        for(std::size_t slot=0;slot<settings_.poses.size();++slot) {
+        // follows that slot's accepted feet. A guest is still a visible occupant.
+        constexpr auto flags = map_console::frozen | map_console::muted | map_console::banned |
+                               map_console::unconscious | map_console::guest;
+        constexpr auto hidden = map_console::banned | map_console::unconscious;
+        const auto slots=settings_.poses.size(), variants=settings_.guest_poses.size()/slots;
+        std::vector<double> identity(static_cast<std::size_t>(identity_bytes));
+        const auto publish_pose=[&](std::size_t index, int pose, bool show, const auto& entry) {
+            if (!pose) return;
+            WalkEdit edit{WalkEdit::pose,pose,0,{0.,0.,0.,0., 0.,0.,0.,0., 0.,0.,0.,0., 0.,0.,0.,1.}};
+            if(show) {
+                edit.values[0]=edit.values[5]=edit.values[10]=1.;
+                std::copy_n(entry.begin()+2,3,edit.values.begin()+12);
+            }
+            if(edit.values!=sent_[index])map_pending_.emplace_back(index,edit);
+        };
+        for(std::size_t slot=0;slot<slots;++slot) {
             if(!settings_.poses[slot])continue;
             std::array<double,s::slot_values> entry{};
             if(nodus_tensor_read(tensor,(s::header+slot*stride)*sizeof(double),entry.data(),sizeof(entry))!=sizeof(entry))return;
             const bool visible=slot<std::size_t(count) && std::ranges::all_of(entry,[](double x){return std::isfinite(x);}) &&
-                entry[0]>=0. && entry[0]<=7. && entry[0]==std::floor(entry[0]) &&
-                !(std::int64_t(entry[0]) & map_console::banned) && entry[1]>=0.;
-            WalkEdit edit{WalkEdit::pose,settings_.poses[slot],0,{0.,0.,0.,0., 0.,0.,0.,0., 0.,0.,0.,0., 0.,0.,0.,1.}};
-            if(visible) {
-                edit.values[0]=edit.values[5]=edit.values[10]=1.;
-                std::copy_n(entry.begin()+2,3,edit.values.begin()+12);
+                entry[0]>=0. && entry[0]<=flags && entry[0]==std::floor(entry[0]) &&
+                !(std::int64_t(entry[0]) & hidden) && entry[1]>=0.;
+            const bool guest=visible && (std::int64_t(entry[0]) & map_console::guest) && variants;
+            auto chosen=variants;
+            if(guest) {
+                const auto offset=(s::header+slot*stride+s::slot_values)*sizeof(double);
+                if(nodus_tensor_read(tensor,offset,identity.data(),identity.size()*sizeof(double))!=
+                    std::int64_t(identity.size()*sizeof(double)))return;
+                // The portal already minted the guest identity. Derive the
+                // body from that identity on this native projector, independent
+                // of observer, slot, reconnect and roster order.
+                std::uint64_t hash=14695981039346656037ull;
+                bool valid=identity.front()>0.;
+                for(double byte:identity) {
+                    if(!std::isfinite(byte) || byte<0. || byte>255. || byte!=std::floor(byte)) {
+                        valid=false;
+                        break;
+                    }
+                    if(!byte)break;
+                    hash=(hash^std::uint64_t(byte))*1099511628211ull;
+                }
+                if(valid)chosen=hash%variants;
             }
-            if(edit.values!=sent_[slot])map_pending_.emplace_back(slot,edit);
+            publish_pose(slot,settings_.poses[slot],visible&&!guest,entry);
+            for(std::size_t variant=0;variant<variants;++variant) {
+                const auto index=variant*slots+slot;
+                publish_pose(slots+index,settings_.guest_poses[index],variant==chosen,entry);
+            }
         }
     }
 

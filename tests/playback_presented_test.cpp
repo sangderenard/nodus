@@ -146,6 +146,25 @@ int main() {
     assert(move_event.kind==MapPlaybackEvent::present&&ordered_use.kind==MapPlaybackEvent::use&&ordered_use.frame.eye==Vec({1.,1.65,1.}));
     assert(ordered_fire.kind==MapPlaybackEvent::trigger&&ordered_fire.frame.identity==ordered.identity&&
            ordered_fire.frame.eye==Vec({1.,1.65,1.})&&p.outputs[3].empty()); // inventory owns the actual shot
+    config.browser_observation=true;
+    config.keyed_live_mode=true;
+    MemoryOutputArchive keyed_settings;
+    assert(config.serialize(keyed_settings));
+    row.reset(make_playback_presented());
+    MemoryInputArchive keyed_input(keyed_settings.bytes);
+    assert(row->deserialize(keyed_input));
+    PlaybackPresented joining{};
+    std::copy_n("web-player",10,joining.identity.begin());
+    for (const std::uint64_t kind : {MapLiveMode::legacy,MapLiveMode::public_guest,MapLiveMode::authenticated}) {
+        auto packet=playback_mode_event(PlaybackEvent::live_enter,joining,42);
+        std::memcpy(packet.calibre.data()+sizeof(std::uint64_t),&kind,sizeof(kind));
+        p.send(4,packet);
+        p.run(*row);
+        const auto forwarded=p.take<MapPlaybackEvent>(5);
+        const auto mode=map_mode(forwarded);
+        assert(forwarded.kind==MapPlaybackEvent::live_enter && mode.identity==joining.identity &&
+               mode.session==42 && mode.seat_kind==kind);
+    }
     std::filesystem::remove(take/"camera.frames");
     std::filesystem::remove(take/"panorama.pose");
     std::filesystem::remove(take); std::filesystem::remove(root);

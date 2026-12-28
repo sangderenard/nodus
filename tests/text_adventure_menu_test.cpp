@@ -272,6 +272,14 @@ static void exercise(bool fused, bool fitted=false, bool library=false) {
         }
         assert(packet.reply.paragraph.back()==0);
     };
+    const auto guest_safe = [&](const std::string& line) {
+        const auto sent=submit(a,line);
+        const auto actual=ports.take<PlayerTextOrder>(15);
+        assert(!std::memcmp(&actual,&sent,sizeof(sent)));
+        PlayerTextReply reply{a,{ticket}};
+        std::strcpy(reply.reply.paragraph.data(),"Fun Bucks");
+        ports.send(16,reply); run(); read(a,"Fun Bucks");
+    };
     if (library) {
         namespace script = narrator_script;
         Library objects;
@@ -407,8 +415,8 @@ static void exercise(bool fused, bool fitted=false, bool library=false) {
         submit(a,"Safe"); read(a,"ACME Safe");
         submit(b,"menu"); read(b,"menu safe");
         submit(a,"menu 2.3.1"); read(a,"ACME Safe");
-        submit(a,"menu safe"); read(a,rack_refusal);
-        submit(a,"balance"); read(a,rack_refusal);
+        guest_safe("menu safe");
+        guest_safe("balance");
         assert(ports.outputs[12].empty() && ports.outputs[15].empty() && ports.outputs[19].empty());
         submit(a,fused ? "menu 2.1" : "walk to the cabinet");
         const auto progress=ports.take<PlayerTextReply>(10);
@@ -451,7 +459,9 @@ static void exercise(bool fused, bool fitted=false, bool library=false) {
     submit(a,"look closely cabinet"); read(a,"does not match a command");
     submit(a,"take Room editor and go north"); read(a,"does not match a command");
     assert(ports.outputs[12].empty() && ports.outputs[15].empty() && ports.outputs[19].empty() && ports.outputs[22].empty());
-    for (auto cmd : {"safe", "MeNu SaFe", "balance", "stock", "buy 1 pine", "choose growth",
+    for (auto cmd : {"safe", "MeNu SaFe", "balance", "accounts", "deposit 3", "withdraw 2"})
+        guest_safe(cmd);
+    for (auto cmd : {"stock", "buy 1 pine", "choose growth",
                      "market", "btc buy 0.001", "menu 2.2", "take Placement tool", "take 3"}) {
         submit(a, cmd); read(a, rack_refusal);
         assert(ports.outputs[15].empty() && ports.outputs[22].empty() && ports.outputs[12].empty());

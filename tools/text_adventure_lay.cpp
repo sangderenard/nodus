@@ -1,4 +1,6 @@
 #include "native_console.h"
+#include "exec_row_registry.h"
+#include "tool_registry.h"
 #include <house/walk_collide.h>
 #include <house/pather.h>
 #include <house/inventory.h>
@@ -276,6 +278,28 @@ struct PlayerFitting {
     int controls{}, state{}, safe{};
     const char *codec{}, *split{};
 };
+
+void wire_player_travel(NodusHeadlessGraph* graph, const std::string& text,
+                        const std::string& map, const std::string& walker) {
+    using studio::machines::MapPlayerJourney;
+    using studio::navigation::PlayerJourneyResult;
+    cable(graph, text + "player destination", map + "player_destination",
+          "bytes " + std::to_string(sizeof(MapPlayerJourney)) + " slots 8 empty skip");
+    cable(graph, walker + "player_journey_result", text + "player journey result",
+          "bytes " + std::to_string(sizeof(PlayerJourneyResult)) + " slots 8 empty skip");
+}
+
+void wire_player_safe(NodusHeadlessGraph* graph, NodusHeadlessGraph* machine,
+                      const std::string& text, const char* tcp, int safe_port) {
+    const char* name = "Safe connection";
+    int row{};
+    stream_board(machine, name, 1200, tcp, safe_port, sizeof(PlayerTextOrder), sizeof(PlayerTextReply), true, row);
+    const auto safe = std::string("@") + name + "." + std::to_string(row) + ":";
+    const auto record = [](std::size_t size) { return "bytes " + std::to_string(size) + " slots 4 empty skip"; };
+    cable(graph, text + "Safe order", safe + "send", record(sizeof(PlayerTextOrder)));
+    cable(graph, safe + "receive", text + "Safe reply", record(sizeof(PlayerTextReply)));
+    cable(graph, safe + "connected", text + "Safe connected", record(sizeof(std::int32_t)));
+}
 
 void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int narrator,
                   const std::string& narrator_port, const PlayerFitting& players, const char* tcp);
@@ -880,20 +904,14 @@ void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int na
         !nodus_headless_set_module_free_clock(players.walk.canvas, players.walk.table, 1))
         throw std::runtime_error("Cannot clock the player walker once per frame");
     allow_idle_ticks(inventory);
-    int control_row{}, state_row{}, safe_row{};
+    int control_row{}, state_row{};
     stream_board(cabinet, "Player control", 1820, tcp, players.controls, 0, sizeof(MapPlaybackEvent), false, control_row, 32);
     stream_board(cabinet, "Player map state", 2100, tcp, players.state, -1, 0, false, state_row, 4);
-    const char* safe_link = "Safe connection";
-    stream_board(cabinet, safe_link, 1200, tcp, players.safe, sizeof(PlayerTextOrder), sizeof(PlayerTextReply), true, safe_row);
-    const auto safe = std::string("@") + safe_link + "." + std::to_string(safe_row) + ":";
-    cable(graph, text + "Safe order", safe + "send", record(sizeof(PlayerTextOrder), 4));
-    cable(graph, safe + "receive", text + "Safe reply", record(sizeof(PlayerTextReply), 4));
-    cable(graph, safe + "connected", text + "Safe connected", record(sizeof(std::int32_t), 4));
+    wire_player_safe(graph, cabinet, text, tcp, players.safe);
     cable(graph, "@Player control." + std::to_string(control_row) + ":receive", text + "player controls", record(sizeof(MapPlaybackEvent), 32));
     cable(graph, text + "player influence", map + "player_control_event", record(sizeof(MapPlaybackEvent), 32));
     cable(graph, map + "player_movement", text + "player movement", record(sizeof(MapActorMovement), 16));
-    cable(graph, text + "player destination", map + "player_destination", record(sizeof(MapPlayerJourney), 8));
-    cable(graph, walk + "player_journey_result", text + "player journey result", record(sizeof(studio::navigation::PlayerJourneyResult), 8));
+    wire_player_travel(graph, text, map, walk);
     cable(graph, text + "request belongings", parent_port(inventory.canvas) + "inventory_order", record(sizeof(InventoryOrder), 64));
     cable(graph, "@" + players.inventory + "." + std::to_string(inventory.row) + ":belongings",
           text + "belongings", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
@@ -908,9 +926,210 @@ void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int na
         "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
 }
 
+int lay_seated_house(const char* input, const char* output, const char* scene, const char* port_name,
+                     const char* safe_port_name, const char* narrator_library, const char* stream_library) {
+    const auto text_port=localhost_port(port_name);
+    const auto safe_port=localhost_port(safe_port_name);
+    if(text_port==safe_port)throw std::runtime_error("The terminal and Safe require distinct ports");
+    if(std::filesystem::exists(output) || std::filesystem::exists(std::string(output)+".modules"))
+        throw std::runtime_error("Output canvas or sidecar already exists");
+    std::ifstream authored(scene);
+    if(!authored)throw std::runtime_error("Cannot read the House scene");
+    std::string controller, walker, inventory, safe, library;
+    struct Item { std::string identity, label; std::int32_t pose{}; };
+    std::vector<Item> parts;
+    std::map<std::size_t, std::int32_t> registered_items;
+    std::set<std::size_t> portable;
+    std::uint32_t instances{};
+    bool journeys=false, seats=false, dish=false;
+    for(std::string line;std::getline(authored,line);) {
+        std::istringstream row(line);
+        std::string kind;
+        row>>kind;
+        if(kind=="map_machine") {
+            std::string holder, board, chip;
+            if(!(row>>std::quoted(holder)>>std::quoted(board)>>std::quoted(chip)))
+                throw std::runtime_error("Invalid House map machine");
+            controller=holder+"/"+chip;
+        } else if(kind=="map_walk_board") row>>std::quoted(walker);
+        else if(kind=="map_inventory_board") row>>std::quoted(inventory);
+        else if(kind=="map_player_journeys") journeys=true;
+        else if(kind=="map_player_seat_board") seats=true;
+        else if(kind=="map_data_dish") dish=true;
+        else if(kind=="map_seated_safe") row>>std::quoted(safe);
+        else if(kind=="map_object_store") row>>std::quoted(library);
+        else if(kind=="map_text_instances") row>>instances;
+        else if(kind=="map_text_item_instance") {
+            std::size_t item{};
+            std::int32_t ordinal{};
+            if(!(row>>item>>ordinal) || ordinal<0 || !registered_items.emplace(item,ordinal).second)
+                throw std::runtime_error("Invalid House inventory membership");
+        } else if(kind=="inventory_portable") {
+            std::size_t item{};
+            if(!(row>>item))throw std::runtime_error("Invalid House portable item");
+            portable.insert(item);
+        }
+        else if(kind=="inventory_part") {
+            auto& item = parts.emplace_back();
+            if(!(row>>std::quoted(item.identity)>>std::quoted(item.label)>>item.pose) ||
+               item.identity.empty() || item.label.empty() || item.label.size()>=text_adventure_label_bytes)
+                throw std::runtime_error("Cannot read a fitted House inventory label");
+        }
+    }
+    if(!journeys || !seats || !dish || controller.empty() || walker.empty() || inventory.empty() || parts.empty())
+        throw std::runtime_error("The House needs fitted seats, journeys, map, walker, shader link and inventory");
+    if(library.empty() || !instances || registered_items.empty())
+        throw std::runtime_error("The House needs the fitted Object Library and its inventory membership");
+    if(safe.empty() || !std::filesystem::is_regular_file(std::filesystem::path(scene).parent_path()/"safe-cabinet.machine.json"))
+        throw std::runtime_error("The House needs the fitted Safe and its cabinet record");
+    const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)>
+        graph(nodus_headless_create(), nodus_headless_destroy);
+    std::string declared_report;
+    const auto declared_rows=std::filesystem::absolute(input).parent_path()/"exec-rows.txt";
+    if(nodus::exec::register_declared_rows(declared_rows.string(),tool_registry_global(),declared_report)<1)
+        throw std::runtime_error("Cannot load the House's declared rows: "+declared_report);
+    if(!graph || !nodus_headless_load_file(graph.get(),input))
+        throw std::runtime_error("Cannot load the seated House");
+    NodusHeadlessGraph* carried_canvas{};
+    const bool native_head = nodus_headless_find_place(graph.get(), "@Native head carried packet", &carried_canvas) >= 0;
+    const auto map=find_board(graph.get(),controller,"house_map");
+    const auto walk=find_board(graph.get(),walker,"walk_collide");
+    const auto path=find_board(graph.get(),walker.substr(0,walker.rfind('.'))+".pather","pather");
+    const auto inventory_board=find_board(graph.get(),inventory,"inventory");
+    const auto inventory_poses=find_board(graph.get(),"Inventory poses","inventory_poses");
+    NodusHeadlessGraph* library_parent{};
+    const auto library_place=nodus_headless_find_place(graph.get(),("@"+library).c_str(),&library_parent);
+    auto* library_canvas=library_place<0 ? nullptr : nodus_headless_row_canvas(library_parent,library_place,0);
+    if(!library_canvas)throw std::runtime_error("The House Object Library is not installed");
+    const auto metadata=std::filesystem::path(scene).parent_path()/"faceplates.json";
+    std::ifstream interfaces_file(metadata,std::ios::binary);
+    if(!interfaces_file || std::filesystem::file_size(metadata)>=32*1024*1024)
+        throw std::runtime_error("Missing or oversized House machine interfaces");
+    const std::string interfaces{std::istreambuf_iterator<char>(interfaces_file),{}};
+    nodus::console::Json faceplates;
+    if(!nodus::console::Parser(interfaces).parse(faceplates) || !faceplates.get("schema") ||
+       faceplates.get("schema")->s!="machine-sim.faceplate-cache.v1" || !faceplates.get("actions") || !faceplates.get("panels"))
+        throw std::runtime_error("Invalid House machine interfaces");
+    const auto card=read_pather(path);
+    if(!card.player_journeys || !read_walker(graph.get(),walker.c_str()).player_journeys ||
+        card.rooms.empty() || card.rooms.size()>text_adventure_room_capacity)
+        throw std::runtime_error("The fitted House PATHER cannot serve seated room journeys");
+    std::uint64_t capacity{}, items{}, actors{};
+    if(!nodus_headless_module_object_field(map.canvas,map.table,"occupant_room",&capacity,nullptr) ||
+       !nodus_headless_module_object_field(inventory_board.canvas,inventory_board.table,"held_by",&items,nullptr) ||
+       !nodus_headless_module_object_field(inventory_board.canvas,inventory_board.table,"selected",&actors,nullptr) ||
+       items!=parts.size() || actors!=capacity || capacity<2 || capacity>4096)
+        throw std::runtime_error("House seats and fitted inventory pages disagree");
+    const auto table=add_table(map.canvas,"House narrator",920);
+    const auto layout=nodus::serialize_table_class(player_text_adventure_binding(capacity,items,false,interfaces.size()).table_class());
+    if(!nodus_headless_set_module_class(map.canvas,table,layout.c_str()))
+        throw std::runtime_error("Cannot bind the House narrator table");
+    const auto field=[&](const char* name) {
+        auto* value=nodus_headless_module_object_field(map.canvas,table,name,nullptr,nullptr);
+        if(!value)throw std::runtime_error(std::string("Missing House narrator field ")+name);
+        return value;
+    };
+    *static_cast<std::uint32_t*>(field("room_count"))=std::uint32_t(card.rooms.size());
+    *static_cast<std::uint32_t*>(field("instance_count"))=instances;
+    std::memcpy(field("machine_interfaces"),interfaces.data(),interfaces.size());
+    auto* room_fields=static_cast<char*>(field("rooms"));
+    for(std::size_t i=0;i<card.rooms.size();++i) {
+        TextAdventureRoom room;
+        const auto label=display_place(card.rooms[i].name);
+        if(label.empty() || label.size()>=room.label.size())throw std::runtime_error("Invalid House room name");
+        label.copy(room.label.data(),label.size());
+        std::set<int> neighbors;
+        for(const auto& door:card.doors) {
+            if(door.a==int(i))neighbors.insert(door.b);
+            if(door.b==int(i))neighbors.insert(door.a);
+        }
+        if(neighbors.size()>room.adjacent.size())throw std::runtime_error("Too many paths from "+label);
+        room.adjacent_count=std::uint32_t(neighbors.size());
+        std::copy(neighbors.begin(),neighbors.end(),room.adjacent.begin());
+        std::memcpy(room_fields+i*sizeof(room),&room,sizeof(room));
+    }
+    auto* names=static_cast<char*>(field("item_labels"));
+    auto* targets=static_cast<std::int32_t*>(field("item_targets"));
+    auto* membership=static_cast<std::int32_t*>(field("item_instance"));
+    auto* poses=static_cast<std::int32_t*>(field("item_pose"));
+    auto* permissions=static_cast<std::uint8_t*>(field("item_access"));
+    for(std::size_t i=0;i<parts.size();++i) {
+        const auto& part=parts[i];
+        part.label.copy(names+i*text_adventure_label_bytes,part.label.size());
+        poses[i]=part.pose;
+        targets[i]=membership[i]=-1;
+        permissions[i]=std::uint8_t(ControlPermission::unclassified);
+    }
+    for(const auto& [item,ordinal]:registered_items) {
+        if(item>=parts.size() || std::uint32_t(ordinal)>=instances)
+            throw std::runtime_error("House inventory ordinal is outside the Object Library");
+        membership[item]=ordinal;
+        const auto& part=parts[item];
+        if(!portable.contains(item))continue;
+        const auto face=std::find_if(card.named_objects.begin(),card.named_objects.end(),
+                                    [&](const auto& target){ return target.identity==part.identity && target.room>=0; });
+        if(face!=card.named_objects.end()) {
+            targets[item]=std::int32_t(face-card.named_objects.begin());
+            permissions[item]=std::uint8_t(ControlPermission::object);
+        }
+    }
+    const int narrator=bind(map.canvas,table,narrator_library);
+    int stream{};
+    stream_board(map.canvas,"House text terminal",1540,stream_library,text_port,
+                 sizeof(PlayerTextReply),sizeof(PlayerTextOrder),false,stream);
+    if(!nodus_headless_set_module_empty_input(map.canvas,table,1))
+        throw std::runtime_error("Cannot schedule the House narrator");
+    for(const auto pin:{7,9,11,13,14,16,17,18,21,23,24,25,27})
+        if(!nodus_headless_set_port_empty(map.canvas,table,contact(narrator,pin),nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot schedule a House narrator contact");
+    const auto port="@House narrator."+std::to_string(narrator)+":";
+    const auto terminal="@House text terminal."+std::to_string(stream)+":";
+    const auto packet=[](std::size_t size) {return "bytes "+std::to_string(size)+" slots 4 empty skip";};
+    cable(graph.get(),terminal+"receive",port+"player text order",packet(sizeof(PlayerTextOrder)));
+    cable(graph.get(),port+"player text reply",terminal+"send",packet(sizeof(PlayerTextReply)));
+    wire_player_safe(graph.get(), map.canvas, port, stream_library, safe_port);
+    const auto split_port=[&](std::string place, int output) {
+        if(place.starts_with('@'))place.erase(0,1);
+        const auto split=find_board(graph.get(),place,"port_split");
+        return "@"+place+"."+std::to_string(split.row)+":"+std::to_string(output);
+    };
+    cable(graph.get(),split_port(controller+"/split house_map network state",2),port+"player network state",
+          "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
+    const auto parent_port=[](const Board& child) {
+        int module{}, row{};
+        char place[1024]{};
+        auto* parent=nodus_headless_canvas_parent(child.canvas,&module,&row);
+        if(!parent || nodus_headless_place_of(parent,module,place,sizeof(place))<0)
+            throw std::runtime_error("Cannot resolve a fitted House port");
+        return std::string(place)+"."+std::to_string(row)+":";
+    };
+    wire_player_travel(graph.get(),port,parent_port(map),parent_port(walk));
+    cable(graph.get(),port+"player influence","@"+controller+"."+std::to_string(map.row)+":ordered playback",
+          packet(sizeof(studio::machines::MapPlaybackEvent)));
+    const auto object_library=parent_port(Board{library_canvas});
+    cable(graph.get(),port+"instance query",object_library+"instance_query",packet(8));
+    cable(graph.get(),object_library+"instance_reply",port+"instance reply","bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
+    char pose_place[1024]{};
+    if(nodus_headless_place_of(inventory_poses.canvas,inventory_poses.table,pose_place,sizeof(pose_place))<0)
+        throw std::runtime_error("Cannot resolve House inventory poses");
+    cable(graph.get(),split_port(std::string(pose_place)+"/split inventory_poses poses",2),port+"inventory poses",
+          "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+    cable(graph.get(),port+"request belongings",parent_port(inventory_board)+"inventory_order",
+          packet(sizeof(studio::machines::InventoryOrder)));
+    const auto belongings=split_port(inventory+"/split inventory belongings",native_head?3:2);
+    cable(graph.get(),belongings,port+"belongings","bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+    if(!nodus_headless_save_file(graph.get(),output))throw std::runtime_error("Cannot save the seated House");
+    std::printf("Seated House terminal on 127.0.0.1:%d, %zu PATHER rooms\n",text_port,card.rooms.size());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) try {
+    if(argc>1 && std::string_view(argv[1])=="--seated-house") {
+        if(argc!=9)throw std::runtime_error("usage: --seated-house <map.canvas> <output.canvas> <scene> <text port> <Safe port> <narrator row> <stream row>");
+        return lay_seated_house(argv[2],argv[3],argv[4],argv[5],argv[6],argv[7],argv[8]);
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--text-head") {
         if (argc != 6) {
             std::fprintf(stderr, "usage: nodus_text_adventure_lay --text-head <output.canvas> <port> <go_to_view library> <tcp_byte_stream library>\n");

@@ -402,8 +402,10 @@ std::string discover(GenericObject& self, std::string_view intent) {
     std::string first_item, first_place;
     bool items_shown = false, objects_shown = false;
     auto ordinal = list.rooms;
+    const auto* item_targets=static_cast<const std::int32_t*>(self.data("item_targets"));
     for (std::size_t i = 0; i < list.item_count; ++i) {
         ++ordinal;
+        if (item_targets && item_targets[i]<0 && (!list.access || !list.access[i])) continue;
         const auto label = std::string(list.label(i, false));
         if (label.empty()) continue;
         if (first_item.empty() && list.access && list.access[i] == 2) first_item = label;

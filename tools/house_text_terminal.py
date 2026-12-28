@@ -57,7 +57,7 @@ class TextTerminal:
         self.turn = Lock()
 
     @contextmanager
-    def command(self, line, *, player=None, authorize=None, turn=None):
+    def command(self, line, *, player=None, authorize=None, turn=None, guest=False):
         if self.seated != (player is not None):
             raise ValueError("The terminal and the player seat must match")
         seat = SEAT.pack(*player) if player is not None else b""
@@ -73,7 +73,7 @@ class TextTerminal:
                 ticket = secrets.randbits(63) or 1
                 sock.sendall(HANDSHAKE.pack(0x31434E4E, 5, 1, self.port, 2, 0, 0, 0, 0, 0))
                 packet = seat + ORDER.pack(ticket, command)
-                with self.safe.pending(packet, authorize, turn) if self.safe else nullcontext():
+                with self.safe.pending(packet, authorize, turn, guest=guest) if self.safe else nullcontext():
                     sock.sendall(LENGTH.pack(len(packet)) + packet)
                     yield replies(sock, ticket, seat)
         finally:

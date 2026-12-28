@@ -108,7 +108,7 @@ public:
                 if (!visits || visits % text_adventure_room_capacity || visits / text_adventure_room_capacity > 4096) return;
                 capacity_ = visits / text_adventure_room_capacity;
                 std::uint64_t bytes{};
-                if (!field("item_labels", &bytes) || !bytes || bytes % text_adventure_label_bytes) return;
+                if (!field("item_labels", &bytes) || bytes % text_adventure_label_bytes) return;
                 items_ = bytes / text_adventure_label_bytes;
                 if (!field("machine_interfaces",&interface_bytes_)) interface_bytes_ = 0;
                 player_binding_.emplace(player_text_adventure_binding(capacity_, items_, field("object_targets") != nullptr,interface_bytes_));
@@ -398,7 +398,7 @@ public:
                             for (auto item : *owned) { line += (line == "You carry" ? " " : ", "); line += label(item); }
                             if (owned->empty()) line += " nothing";
                             line += ".";
-                            if (owned->empty()) {
+                            if (owned->empty() && interface_bytes_) {
                                 line += " Fitted items:";
                                 for (std::size_t i = 0; i < items_; ++i) line += " " + label(i) + ".";
                             }
@@ -733,8 +733,12 @@ private:
                 registered[entry.ordinal]=true;
             }
             const auto* items = static_cast<const std::int32_t*>(adventure.data("item_instance"));
-            for (std::size_t i=0;i<items_;++i)
+            const auto* targets = static_cast<const std::int32_t*>(adventure.data("item_targets"));
+            const auto* permissions = static_cast<const std::uint8_t*>(adventure.data("item_access"));
+            for (std::size_t i=0;i<items_;++i) {
+                if (items[i]==-1 && targets[i]==-1 && permissions[i]==std::uint8_t(ControlPermission::unclassified)) continue;
                 if (items[i]<0 || std::uint32_t(items[i])>=count || !registered[items[i]]) return false;
+            }
             return true;
         }
         return {};
