@@ -111,7 +111,7 @@ public:
         house::Reader r{in};
         int boards{};
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || version > 5) ||
+        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || version > 6) ||
             boards < 1 || boards > 256) return false;
         std::vector<ControlFace> faces;
         std::vector<int> native_outputs;
@@ -125,6 +125,11 @@ public:
                 if (version>=3) r(face.native_output)(face.native_packet);
                 if (version>=4) r(face.actor_offset);
                 if (version>=5) r(face.pose);
+                if (version>=6) {
+                    std::uint8_t allowed{};
+                    if(!r(allowed).ok||allowed>1)return false;
+                    face.guest_allowed=allowed!=0;
+                }
             }
             if (version>=3) r(native_outputs);
             if (version>=4) r(local_actor);
@@ -206,7 +211,7 @@ public:
                   ports.publish(ports.host,aim_pin()+3,&actor_unmatched_.front(),sizeof(ActorUseRay)))actor_unmatched_.pop_front();
             for(ActorUseRay request{};actor_unmatched_.empty() &&
                 ports.consume(ports.host,aim_pin()+2,&request,sizeof(request),&used);) {
-                if(used!=sizeof(request)||dispatch(request.ray,request.actor))continue;
+                if(used!=sizeof(request)||!request.actor.valid()||dispatch(request.ray,request.actor.slot,request.actor.guest))continue;
                 if(!ports.can_publish(ports.host,aim_pin()+3,1)||
                    !ports.publish(ports.host,aim_pin()+3,&request,sizeof(request)))actor_unmatched_.push_back(request);
             }
@@ -237,9 +242,10 @@ public:
     }
 
 private:
-    bool dispatch(const InventoryPickupRay& ray,std::uint64_t actor) {
+    bool dispatch(const InventoryPickupRay& ray,std::uint64_t actor,bool guest=false) {
         const auto* face=aimed(ray);
         if(!face)return false;
+        if(guest&&!face->guest_allowed)return true;
         if (face->native_output>=0) {
             auto packet=face->native_packet;
             if(face->actor_offset>=0)std::memcpy(packet.data()+face->actor_offset,&actor,sizeof(actor));

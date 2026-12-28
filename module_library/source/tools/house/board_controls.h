@@ -41,6 +41,7 @@ struct ControlFace {
     std::vector<std::uint8_t> native_packet;
     int actor_offset{-1}; // byte offset of the native actor slot in a raw control record
     int pose{};           // the moving part it is on (0: one that stays); its place above is the part's as built
+    bool guest_allowed{};
 };
 // A typed control wire carries the machine's own existing port record.
 // The value -1 denotes a tensor of F64 values on the wire.
@@ -52,7 +53,8 @@ struct ControlDeskSettings {
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
         if (faces.empty()) return house::open_settings(w, house::magic("HCDK"), 1) && w(boards).ok;
-        const auto version=std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.pose>0;})?5u:
+        const auto version=std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.guest_allowed;})?6u:
+                           std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.pose>0;})?5u:
                            std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.actor_offset>=0;})?4u:
                            native_outputs.empty()?2u:3u;
         if (!house::open_settings(w, house::magic("HCDK"), version) || !w(boards)(std::uint64_t(faces.size())).ok)
@@ -62,6 +64,7 @@ struct ControlDeskSettings {
             if (version>=3) w(face.native_output)(face.native_packet);
             if (version>=4) w(face.actor_offset);
             if (version>=5) w(face.pose);
+            if (version>=6) w(std::uint8_t(face.guest_allowed));
         }
         if (version>=3) w(native_outputs);
         if (version>=4) w(local_actor);
