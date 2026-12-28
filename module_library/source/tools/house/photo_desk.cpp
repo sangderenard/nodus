@@ -24,8 +24,9 @@ using studio_set::Pose;
 
 constexpr int kScreenWidth = 960, kScreenHeight = 600;
 constexpr double kMargin = .06;          // of the face, around it in the picture
-constexpr double kDensest = 4000.;       // pixels a metre, at most: a rack unit comes out about 2100 wide
-constexpr double kLongest = 4096.;       // and no side longer than this
+constexpr double kFaceDensity = 8000.;  // pixels a metre for a control-face photograph
+constexpr double kFaceLongest = 8192.; // assembled from sensor tiles
+constexpr double kLongest = 4096.;     // ordinary handheld exposure
 constexpr Pose kAsBuilt{1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.};
 
 std::string lower(std::string text) {
@@ -335,7 +336,7 @@ private:
         PhotoOrder order;
         order.ticket = ++ticket_;
         const double wide = face.width * (1. + 2. * kMargin), tall = face.height * (1. + 2. * kMargin);
-        const double density = std::min(kDensest, kLongest / std::max(wide, tall));
+        const double density = std::min(kFaceDensity, kFaceLongest / std::max(wide, tall));
         if (shoot) {
             order.width = std::max(16, int(std::lround(wide * density)));
             order.height = std::max(16, int(std::lround(tall * density)));

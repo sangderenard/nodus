@@ -64,8 +64,8 @@ struct PixelCanvas {
         }
     }
     // Another picture (8-bit RGBA, top row first) drawn into the box (x, y, w, h), resampled bilinearly (the old renderer's
-    // SDL_RenderTexture into a target rectangle). Its alpha is not blended: the picture's pixels replace the canvas's.
-    void picture(const std::uint8_t* source, int sw, int sh, float x, float y, float w, float h) {
+    // SDL_RenderTexture into a target rectangle). Readouts can preserve the photographed surface through their aperture.
+    void picture(const std::uint8_t* source, int sw, int sh, float x, float y, float w, float h, bool blend = false) {
         if (!source || sw < 1 || sh < 1 || w <= 0.f || h <= 0.f) return;
         const int x0 = std::max(0,int(std::floor(x))), y0 = std::max(0,int(std::floor(y)));
         const int x1 = std::min(width,int(std::ceil(x+w))), y1 = std::min(height,int(std::ceil(y+h)));
@@ -79,8 +79,17 @@ struct PixelCanvas {
                     return float(source[(std::size_t(yy)*std::size_t(sw)+std::size_t(xx))*4+std::size_t(c)]);
                 };
                 auto* out = &rgba[(std::size_t(j)*std::size_t(width)+std::size_t(i))*4];
-                for (int c = 0; c < 4; ++c)
-                    out[c] = std::uint8_t(std::lround((at(ax,ay,c)*(1-tx)+at(bx,ay,c)*tx)*(1-ty)+(at(ax,by,c)*(1-tx)+at(bx,by,c)*tx)*ty));
+                const auto sample = [&](int c) {
+                    return (at(ax,ay,c)*(1-tx)+at(bx,ay,c)*tx)*(1-ty)+(at(ax,by,c)*(1-tx)+at(bx,by,c)*tx)*ty;
+                };
+                if (blend) {
+                    const float coverage = sample(3) / 255.f;
+                    for (int c = 0; c < 3; ++c)
+                        out[c] = std::uint8_t(std::lround(std::lerp(float(out[c]), sample(c), coverage)));
+                } else {
+                    for (int c = 0; c < 4; ++c)
+                        out[c] = std::uint8_t(std::lround(sample(c)));
+                }
             }
     }
     // The picture as a pixel frame (0 when it cannot be made). The caller owns the handle.

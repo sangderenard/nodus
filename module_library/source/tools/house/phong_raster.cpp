@@ -4686,9 +4686,13 @@ std::vector<std::uint8_t> capture_photo(Raster& raster,const PhotoOrder& order) 
     if (const auto& s=order.studio; s!=std::array<double,6>{}) view.lamp_room={V3{s[0],s[1],s[2]},V3{s[3],s[4],s[5]}};
     view.width=order.width;
     view.height=order.height;
-    view.target=&raster.prepare(raster.still_target(),order.width,order.height,GL_RGBA32F);
-    const auto captured=raster.studio()->capture_hdr(std::span<const DrawRequest>(&view,1));
-    return exposed_bytes(captured.front(),order.width,order.height,order.ev,3);
+    const int tile_size=order.player_view ? 0 : 2048;
+    const auto crop=order.window.value_or(PhotoWindow{0,0,order.width,order.height});
+    const int target_width=tile_size ? std::min(crop.width,tile_size) : crop.width;
+    const int target_height=tile_size ? std::min(crop.height,tile_size) : crop.height;
+    view.target=&raster.prepare(raster.still_target(),target_width,target_height,GL_RGBA32F);
+    const auto captured=raster.studio()->capture_hdr(std::span<const DrawRequest>(&view,1),tile_size,order.window);
+    return exposed_bytes(captured.front(),crop.width,crop.height,order.ev,3);
 }
 
 // The base shader's sphere: six direct views, already displayed at the exposure the live base view has, so the faces are

@@ -79,6 +79,12 @@ struct ActorUseRay {
     InventoryPickupRay ray{};
     std::uint64_t actor{};
 };
+// A control selected in the rack photograph. The Automator resolves the
+// fitted part identity and checks reach using the player's live aim feed.
+struct PhotoControlUse {
+    std::array<char, 192> identity{};
+    std::int32_t steps{};
+};
 // Every actor's hand, as a machine that works by the tool held has heard of it.
 class ActorHands {
 public:

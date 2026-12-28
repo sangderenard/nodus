@@ -29,6 +29,7 @@
 #include "house/plants.h"
 #include "house/phosphor_screen.h"
 #include "house/bench_cable_stock.h"
+#include "house/board_controls.h"
 #include "house/walk_world.h"
 #include "house/camera_rack.h"
 #include "house/field_init.h"

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "row_settings.h"
+#include "face_photo.h"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +17,7 @@ struct ITool;
 namespace studio::machines {
 
 struct BoardControl {
-    enum Op : std::int32_t { set, add, cycle, pulse, fill };
+    enum Op : std::int32_t { set, add, cycle, pulse, fill, detent_add, detent_scale, detent_cycle, detent_sign };
     std::array<char,32> field{};   // the board's field
     std::int32_t index{}, op{};    // the element (fill: every element)
     double value{}, lo{}, hi{};    // add clamps to [lo, hi]; cycle steps by value modulo hi
@@ -28,10 +29,34 @@ struct BoardControlOrder {
     BoardControl control;
 };
 
+struct BoardPhotoState {
+    enum Kind : std::int32_t { add, scale, selector, sign, digit, kilo };
+    PhotoVisualState visual;
+    std::array<char,32> field{};
+    Kind kind{};
+    int keys{};
+    double step{};
+};
+
+struct BoardPhotoSettings {
+    std::vector<BoardPhotoState> states;
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        return house::open_settings(w,house::magic("HBCT"),states.empty()?1:2) &&
+               (states.empty() || w(states).ok);
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        std::uint32_t tag{}, version{};
+        states.clear();
+        return r(tag)(version).ok && tag==house::magic("HBCT") &&
+            (version==1 || (version==2 && r(states).ok));
+    }
+};
+
 // The row "board_controls", made with no arguments; no settings. Pin 0: controls in (BoardControl).
 ITool* make_board_controls();
-// The row "control_desk", made with no arguments; its setting is the number of boards (default 1), in the row's own
-// format (magic 'HCDK', version 1) for whoever lays the row.
+enum class ControlSteps : std::uint8_t { none, integer, real };
 struct ControlFace {
     int board{};
     std::string field;
@@ -41,6 +66,9 @@ struct ControlFace {
     std::vector<std::uint8_t> native_packet;
     int actor_offset{-1}; // byte offset of the native actor slot in a raw control record
     int pose{};           // the moving part it is on (0: one that stays); its place above is the part's as built
+    ControlSteps steps{};
+    std::uint16_t steps_offset{};
+    std::string identity;
 };
 // A typed control wire carries the machine's own existing port record.
 // The value -1 denotes a tensor of F64 values on the wire.
@@ -49,10 +77,13 @@ struct ControlDeskSettings {
     std::vector<ControlFace> faces;
     std::vector<int> native_outputs;
     std::uint64_t local_actor{};
+    bool local_hand{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (faces.empty()) return house::open_settings(w, house::magic("HCDK"), 1) && w(boards).ok;
-        const auto version=std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.pose>0;})?5u:
+        if (faces.empty() && !local_hand) return house::open_settings(w, house::magic("HCDK"), 1) && w(boards).ok;
+        const auto version=std::any_of(faces.begin(),faces.end(),[](const auto& f){return !f.identity.empty();})?7u:
+                           (local_hand || std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.steps!=ControlSteps::none;}))?6u:
+                           std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.pose>0;})?5u:
                            std::any_of(faces.begin(),faces.end(),[](const auto& f){return f.actor_offset>=0;})?4u:
                            native_outputs.empty()?2u:3u;
         if (!house::open_settings(w, house::magic("HCDK"), version) || !w(boards)(std::uint64_t(faces.size())).ok)
@@ -62,9 +93,12 @@ struct ControlDeskSettings {
             if (version>=3) w(face.native_output)(face.native_packet);
             if (version>=4) w(face.actor_offset);
             if (version>=5) w(face.pose);
+            if (version>=6) w(std::uint8_t(face.steps))(face.steps_offset);
+            if (version>=7) w(face.identity);
         }
         if (version>=3) w(native_outputs);
         if (version>=4) w(local_actor);
+        if (version>=6) w(std::uint8_t(local_hand));
         return w.ok;
     }
 };
@@ -72,6 +106,7 @@ struct ControlDeskSettings {
 // A desk with placed face controls also accepts the walker's aimed use ray and passes a ray that hits no control
 // to the inventory, so a press triggers either a control or a pickup. "moved parts" takes the walker's own pose
 // orders (WalkEdit::pose), so a control on a part that is moved is pressed where it now is.
+// A local hand takes device samples ahead of Game I/O. A held dial consumes motion until the user releases it.
 ITool* make_control_desk();
 
 // A board's work gate: the chip runs only on a turn after a work request has arrived (any int32 on pin 0); each
