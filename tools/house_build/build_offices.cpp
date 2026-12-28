@@ -1360,12 +1360,13 @@ static_assert(distinct_ports({head_input_port,head_display_info_port,head_displa
               "two of the head's streams share a port");
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 constexpr std::uint16_t head_carried_port=18819;
-constexpr std::uint16_t head_work_readout_port=18821;
+constexpr std::uint16_t head_work_readout_port=18824;
 constexpr std::uint16_t head_photo_control_port=18822;
 constexpr std::uint16_t head_photo_pose_port=18823;
 constexpr std::uint16_t head_camera_menu_port=18820;
 constexpr std::uint16_t head_go_to_port=18821;
-static_assert(distinct_ports({head_go_to_port,head_carried_port,head_camera_menu_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
+static_assert(distinct_ports({head_go_to_port,head_work_readout_port,head_photo_control_port,head_photo_pose_port,
+                              head_carried_port,head_camera_menu_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
               "two of the native head device streams share a port");
 
@@ -1373,7 +1374,7 @@ std::uint16_t device_port(HouseBuild& h, std::uint16_t port) {
     auto lines = h.lines_of("map_native_head_peer");
     if (lines.empty() || !more(lines.front())) return port;
     const int first = number<int>(lines.front(), "native device base port");
-    if (first < 1024 || first > 65535 - (head_go_to_port - head_input_port) || more(lines.front()))
+    if (first < 1024 || first > 65535 - (head_work_readout_port - head_input_port) || more(lines.front()))
         throw std::runtime_error("Invalid native device base port");
     return static_cast<std::uint16_t>(first + (port - head_input_port));
 }
