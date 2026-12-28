@@ -32,7 +32,15 @@
   button:not(:disabled):hover { background: #245054 }
   button:disabled { opacity: .4; cursor: default }
   #text-line { width:min(640px,70vw) }
-  #text-said { white-space:pre-wrap; margin:10px 0; max-height:50vh; overflow-y:auto }
+  #text-stats { display:flex; flex-wrap:wrap; gap:8px 24px; margin:8px 0 12px; padding:8px 12px; background:#172429; border:1px solid #365252; border-radius:4px }
+  #text-stats div { display:flex; gap:8px; align-items:baseline }
+  #text-stats dt { color:#b5c7c8 }
+  #text-stats dd { margin:0; font-variant-numeric:tabular-nums }
+  #text-said { margin:10px 0; max-height:50vh; overflow-y:auto }
+  .text-turn { margin:0 0 12px; padding:0 12px 8px; border-inline-start:2px solid #456866 }
+  .text-turn h3 { margin:0 0 6px; padding:6px 0; font:inherit; font-weight:650; overflow-wrap:anywhere; color:#d0e6e2 }
+  .text-turn h3 span { font-size:.82em; color:#92b9b4; margin-inline-end:8px }
+  .text-turn p { margin:0 0 6px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere }
   #text-said button { padding:4px 10px; margin:2px 4px 2px 0 }
   button:focus-visible { outline: 2px solid #e6ba73; outline-offset: 2px }
   input { font: inherit; padding: 8px; width: min(280px,60vw); background: #131e23; color: inherit; border: 1px solid #405154 }
@@ -82,6 +90,11 @@
 <div id="browser-link-status" role="status" hidden></div>
 <div id="exits" aria-label="Available destinations"></div>
 <details id="text-play" hidden><summary>Text adventure</summary>
+<dl id="text-stats" aria-label="Player stats" hidden>
+  <div><dt>Notice</dt><dd id="text-notice"></dd></div>
+  <div><dt>Careful look</dt><dd id="text-careful"></dd></div>
+  <div><dt>Memory half-life</dt><dd id="text-memory"></dd></div>
+</dl>
 <form id="text-form"><label>Command <input id="text-line" autocomplete="off" maxlength="255"></label> <button type="submit">Send</button> <button type="button" id="text-vocabulary" hidden>Vocabulary</button></form>
 <div id="text-said" role="log"></div>
 <button type="button" id="leave-text" hidden>Leave seat</button>
@@ -194,6 +207,11 @@
   }
   function openLiveSocket() {
     const url=new URL("api/live/ws",location.href);url.protocol=url.protocol==="https:"?"wss:":"ws:";
+    const instance=/^\/marble-studio\/instances\/([a-z0-9-]+)\/$/.exec(location.pathname);
+    if(instance){
+      url.pathname="/marble-studio/api/live/ws";
+      url.searchParams.set("instance",instance[1]);
+    }
     return new Promise(resolve=>{
       const socket=new WebSocket(url);socket.binaryType="arraybuffer";socket.onmessage=receiveLive;
       socket.onopen=()=>resolve(socket);
@@ -1214,16 +1232,41 @@
   // The selected instance owns commands and tells this head what happened.
   const textPlay=document.querySelector("#text-play"),textForm=document.querySelector("#text-form");
   const textLine=document.querySelector("#text-line"),textSaid=document.querySelector("#text-said"),textSubmit=textForm.querySelector("button[type=submit]"),textVocabulary=document.querySelector("#text-vocabulary");
-  function say(text) {
-    const entry=document.createElement("div");
-    entry.textContent=text;
-    textSaid.append(entry);
+  const textStats=document.querySelector("#text-stats");
+  const noticeStat=document.querySelector("#text-notice"),carefulStat=document.querySelector("#text-careful"),memoryStat=document.querySelector("#text-memory");
+  let textTurnNumber=0;
+  function showTextStats(stats) {
+    if(!stats||!Number.isInteger(stats.notice)||stats.notice<0||stats.notice>100||
+       !Number.isInteger(stats.careful)||stats.careful<0||stats.careful>100||
+       !Number.isInteger(stats.memory_half_life_turns)||stats.memory_half_life_turns<1)return;
+    noticeStat.textContent=`${stats.notice}%`;
+    carefulStat.textContent=`${stats.careful}%`;
+    const turns=stats.memory_half_life_turns;
+    memoryStat.textContent=`${turns} ${turns===1?"turn":"turns"}`;
+    textStats.hidden=false;
+  }
+  function beginTextTurn(command) {
+    const turn=document.createElement("article"),heading=document.createElement("h3"),number=document.createElement("span");
+    turn.className="text-turn";
+    number.textContent=`Turn ${++textTurnNumber}`;
+    heading.append(number,document.createTextNode(command));
+    turn.append(heading);
+    textSaid.append(turn);
     while(textSaid.children.length>40)textSaid.firstChild.remove();
+    textSaid.scrollTop=textSaid.scrollHeight;
+    return turn;
+  }
+  function say(turn,text) {
+    if(typeof text!=="string"||!text)return;
+    const entry=document.createElement("p");
+    entry.textContent=text;
+    turn.append(entry);
     textSaid.scrollTop=textSaid.scrollHeight;
   }
   async function sendText(command) {
     if(!command||textSubmit.disabled)return;
-    textSubmit.disabled=textVocabulary.disabled=true;say(`> ${command}`);
+    textSubmit.disabled=textVocabulary.disabled=true;
+    const turn=beginTextTurn(command);
     try{
       const response=await request("/api/play/text",{method:"POST",headers:{"Content-Type":"application/json","Idempotency-Key":crypto.randomUUID()},body:JSON.stringify({command,...(portalPlay?{session:liveSession}:{})})});
       const reader=response.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -1238,7 +1281,8 @@
           for(const record of records){
             const reply=JSON.parse(record);
             if(reply.error)throw Error(reply.error);
-            say(reply.text);
+            showTextStats(reply.player_stats);
+            say(turn,reply.text);
             // The gateway can be serving a narrator saved before this command existed.
             if(typeof reply.text==="string" && (reply.text.includes("Type vocabulary to list the words and phrases I understand.") ||
                reply.text.startsWith("Vocabulary."))) textVocabulary.hidden=false;
@@ -1247,7 +1291,7 @@
         }
       }finally{reader.releaseLock();}
       if(!finished)throw Error("The native adventure did not finish this turn");
-    }catch(error){say(error.message);}
+    }catch(error){say(turn,error.message);}
     finally{textSubmit.disabled=textVocabulary.disabled=false;textLine.focus();}
   }
   textForm.addEventListener("submit",event=>{

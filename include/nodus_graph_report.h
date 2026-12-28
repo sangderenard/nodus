@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <type_traits>
 #include <utility>
 
 namespace nodus::diagnostics {
@@ -104,18 +105,31 @@ public:
 
     // A linked instance's snapshot (graph_peer.h), shown beside this graph's from the next page on. Its counters are taken
     // from the first one that came, over that instance's own clock: two hosts' ticks are not comparable. One that starts
-    // its counting again, or whose graph changed, is measured from there. At most `most_peers`; one gone quiet leaves.
+    // its counting again, or whose graph changed, is measured from there. Quiet peers release their snapshot space.
     bool offer_peer(const std::string& name, Snapshot snapshot, house_load::GraphPeerLink link,
                     std::optional<Connection> play = {}) {
         // A late answer in a queue must not restore a seat the portal has disarmed.
         if (play && (*play == Connection{} || !link.via.empty())) return false;
         const auto at = peers_.find(name);
-        if (at == peers_.end() && peers_.size() >= most_peers) return false;
         // One this instance sees for itself, or already hears of from another, is not taken from here too.
         if (at != peers_.end() && !link.via.empty() && at->second.link.via != link.via && Clock::now() - at->second.came <= quiet) return true;
+        const bool baseline = at == peers_.end() || !at->second.first || at->second.play != play ||
+            !follows(*at->second.first, snapshot) || (at->second.last && !follows(*at->second.last, snapshot));
+        const auto size = snapshot_bytes(snapshot);
+        const auto retained = size + (baseline ? size : at->second.baseline_bytes);
+        if (at == peers_.end() || at->second.retained_bytes != retained) {
+            auto used = retained;
+            const auto now = Clock::now();
+            for (const auto& [other, held] : peers_)
+                if (other != name && now - held.came <= quiet) used += held.retained_bytes;
+            if (used > peer_snapshot_budget) return false;
+        }
         auto& peer = peers_[name];
-        if (!peer.first || peer.play != play || !follows(*peer.first, snapshot) || (peer.last && !follows(*peer.last, snapshot)))
+        if (baseline) {
             peer.first = std::make_shared<const Snapshot>(snapshot), peer.link_first = link;
+            peer.baseline_bytes = size;
+        }
+        peer.retained_bytes = retained;
         peer.play = play;
         peer.last = std::make_shared<const Snapshot>(std::move(snapshot));
         peer.link = link;
@@ -168,8 +182,29 @@ private:
         house_load::GraphPeerLink link_first, link;
         Clock::time_point came{};
         std::optional<Connection> play;
+        size_t baseline_bytes{}, retained_bytes{};
     };
-    static constexpr size_t most_peers = 32;
+    // Cap retained work by graph size, so a browser with a few tables does
+    // not consume the same report capacity as a large world.
+    static constexpr size_t peer_snapshot_budget = 64u * 1024u * 1024u;
+    static size_t snapshot_bytes(const Snapshot& snapshot) {
+        const auto bytes = [](const auto& records) {
+            return records.size() * sizeof(typename std::decay_t<decltype(records)>::value_type);
+        };
+        auto total = sizeof(Snapshot) + sizeof(Peer) + bytes(snapshot.canvases) + bytes(snapshot.tables) +
+            bytes(snapshot.rows) + bytes(snapshot.edges) + bytes(snapshot.wires) + bytes(snapshot.edge_readings) +
+            bytes(snapshot.wire_readings) + bytes(snapshot.canvas_meter_ns) + bytes(snapshot.links) +
+            bytes(snapshot.kits) + bytes(snapshot.copies) + bytes(snapshot.units);
+        for (const auto& table : snapshot.tables) total += table.name.size();
+        for (const auto& row : snapshot.rows) total += row.name.size();
+        for (const auto& kit : snapshot.kits)
+            total += bytes(kit.tables) + bytes(kit.ends) + kit.name.size() + kit.peer.size() + kit.said.size();
+        for (const auto& copy : snapshot.copies) total += copy.name.size() + copy.said.size();
+        for (const auto& unit : snapshot.units)
+            total += bytes(unit.members) + bytes(unit.holders) + bytes(unit.ports);
+        total += snapshot.fusing.now.size() + bytes(snapshot.fusing.members);
+        return total;
+    }
     static constexpr Clock::duration quiet = std::chrono::seconds(30);
     std::map<std::string, Peer> peers_;   // the graph's own thread only; a sample carries shared copies to the writer
     struct Sample { Snapshot snapshot; double seconds{}; uint64_t ticks{}; std::string window; std::map<std::string, Peer> peers; };

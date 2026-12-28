@@ -553,35 +553,103 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
   nameSwitches(bar,legend);
   instanceLayout(bar,legend);
   if(location.pathname==='/marble-studio/graph'){
-    const join=document.createElement('button'), player=document.createElement('section'),
+    const join=document.createElement('button'), reserved=document.createElement('button'),
+          worlds=document.createElement('select'), player=document.createElement('section'),
           close=document.createElement('button'), frame=document.createElement('iframe');
-    join.type=close.type='button';join.textContent='Join';close.textContent='Close player';
-    join.hidden=player.hidden=true;frame.title='Marble Studio player';
+    join.type=reserved.type=close.type='button';join.textContent='Join';close.textContent='Close player';
+    join.hidden=reserved.hidden=worlds.hidden=player.hidden=true;frame.title='Marble Studio player';
+    worlds.setAttribute('aria-label','Playable network');
     frame.style.cssText='width:100%;height:75vh;border:0';
-    player.append(close,frame);bar.after(player);bar.insertBefore(join,legend);
-    let offer=null;
-    function selectedOffer(){
-      if(!(offer?.text||offer?.shaders)||!(offer.public_slots>0||offer.public_rejoin===true))return null;
-      const feed=Array.from(feeds.values()).find(({reading:r})=>r && (r.id===offer.graph ||
-        (r.name && r.there!==undefined && r.connections?.some(link=>
-          link.table===r.there && offer.connections?.includes(link.connection)))));
-      return feed?{...offer,label:feed.reading.label||feed.title}:null;
+    player.append(close,frame);bar.after(player);
+    for(const element of [worlds,join,reserved])bar.insertBefore(element,legend);
+    let offers=[];
+    const eligible=(offer,kind)=>offer[kind+'_slots']>0||offer[kind+'_rejoin']===true;
+    function matchFeed(offer,reading){
+      const id=reading?.id, window='/'+reading?.label;
+      const instance=typeof id==='string'?(id.endsWith(window)?id.slice(0,-window.length):id)+'/live page':null;
+      return reading && (id===offer.graph || instance===offer.graph ||
+        (reading.name && reading.there!==undefined && reading.connections?.some(link=>
+          link.table===reading.there && offer.connections?.includes(link.connection))));
     }
-    join.onclick=()=>{
-      const current=selectedOffer();
-      if(!current)return;
-      frame.src='/marble-studio/#join='+encodeURIComponent(current.graph);player.hidden=false;
-    };
+    function playable(){
+      const focused=[selA.value,selB.value].find(key=>key!=='live'&&feeds.has(key));
+      const candidates=focused?[feeds.get(focused)]:Array.from(feeds,([key,feed])=>key==='live'?null:feed).filter(Boolean);
+      if(!candidates.length&&feeds.has('live'))candidates.push(feeds.get('live'));
+      return offers.flatMap(offer=>{
+        if(typeof offer.graph!=='string'||!(offer.text||offer.shaders)||
+           !(eligible(offer,'public')||eligible(offer,'reserved')))return [];
+        const feed=candidates.find(({reading})=>matchFeed(offer,reading));
+        return feed?[{...offer,label:feed.reading.name||feed.title}]:[];
+      });
+    }
+    function openPlayer(kind){
+      const current=playable().find(offer=>offer.graph===worlds.value);
+      if(!current||!eligible(current,kind))return;
+      // The route comes from the registered gateway offer, never from the feed's label.
+      const path=typeof current.gateway==='string'&&/^[a-z0-9][a-z0-9-]*$/.test(current.gateway)?
+        `/marble-studio/instances/${current.gateway}/`:'/marble-studio/';
+      frame.src=path+(kind==='reserved'?'#reserve=':'#join=')+encodeURIComponent(current.graph);
+      player.hidden=false;
+    }
+    join.onclick=()=>openPlayer('public');
+    reserved.onclick=()=>openPlayer('reserved');
     close.onclick=()=>{frame.removeAttribute('src');player.hidden=true;};
-    const showOffer=()=>{const current=selectedOffer();join.hidden=!current;
-      if(current)join.textContent=current.public_rejoin===true?'Rejoin '+current.label:
-        'Join '+current.label+' ('+current.public_slots+' open)';};
+    const showOffer=()=>{
+      const previous=worlds.value, available=playable();
+      worlds.replaceChildren(...available.map(offer=>new Option(offer.label,offer.graph)));
+      if(available.some(offer=>offer.graph===previous))worlds.value=previous;
+      worlds.hidden=available.length<2;
+      const current=available.find(offer=>offer.graph===worlds.value);
+      join.hidden=!current||!eligible(current,'public');
+      reserved.hidden=!current||!eligible(current,'reserved');
+      if(!join.hidden)join.textContent=current.public_rejoin===true?'Rejoin '+current.label:
+        'Join '+current.label+' ('+current.public_slots+' open)';
+      if(!reserved.hidden)reserved.textContent=(current.reserved_rejoin===true?'Rejoin reserved seat in ':'Join reserved seat in ')+current.label;
+    };
+    worlds.addEventListener('change',showOffer);
     selA.addEventListener('change',showOffer);selB.addEventListener('change',showOffer);
+    const spawn=document.createElement('form'), profiles=document.createElement('select'),
+          start=document.createElement('button'), spawnStatus=document.createElement('output');
+    spawn.hidden=true;
+    profiles.setAttribute('aria-label','Instance to start');
+    start.type='submit';start.textContent='New instance';
+    spawnStatus.setAttribute('role','status');
+    spawn.append(profiles,start,spawnStatus);bar.insertBefore(spawn,legend);
+    const launchApi='/api/nodus/own-graph/play/';
+    async function readProfiles(){
+      try{
+        const response=await fetch(launchApi+'profiles',{cache:'no-store',signal:AbortSignal.timeout(2500)});
+        if(!response.ok)return;
+        const {profiles:available}=await response.json();
+        if(!Array.isArray(available))return;
+        profiles.replaceChildren(...available.filter(x=>typeof x.instance==='string'&&typeof x.label==='string')
+          .map(x=>new Option(x.label,x.instance)));
+        spawn.hidden=!profiles.options.length&&!spawnStatus.textContent;
+      }catch(_){}
+    }
+    spawn.onsubmit=async event=>{
+      event.preventDefault();
+      if(start.disabled||!profiles.value)return;
+      start.disabled=true;
+      try{
+        const reply=await fetch(launchApi+'new',{method:'POST',headers:{'Content-Type':'application/json'},
+          body:JSON.stringify({instance:profiles.value}),signal:AbortSignal.timeout(5000)});
+        const result=await reply.json();
+        if(!reply.ok)throw Error(result.error||'Instance launch was refused');
+        spawnStatus.textContent='Launch requested. The instance will appear when its graph connects.';
+        await readProfiles();
+      }catch(error){spawnStatus.textContent=error.message;}
+      finally{start.disabled=false;}
+    };
+    readProfiles();
     async function readOffer(){
       try{
-        const response=await fetch('/marble-studio/api/play',{cache:'no-store',signal:AbortSignal.timeout(2500)});
-        offer=response.ok?await response.json():null;
-      }catch(_){offer=null;}
+        const options={cache:'no-store',signal:AbortSignal.timeout(2500)};
+        let response=await fetch('/marble-studio/api/play/offers',options);
+        if(response.status===404)response=await fetch('/marble-studio/api/play',options);
+        const result=response.ok?await response.json():null;
+        offers=result?(Array.isArray(result.offers)?result.offers:[result]):[];
+      }catch(_){offers=[];}
       showOffer();setTimeout(readOffer,3000);
     }
     readOffer();

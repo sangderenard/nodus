@@ -30,6 +30,7 @@ import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from house_play_identity import Player, Portal
+from house_play_gateways import GatewayDirectory
 
 import house_graph
 import house_objects
@@ -218,6 +219,17 @@ def gateway_graph_id(inspector):
         except (OSError, EOFError, ValueError, AttributeError):
             pass
     return None
+
+
+def player_graph_id(reading):
+    """The report's capture window can change while the player host stays up."""
+    identity = reading.get("id")
+    if not isinstance(identity, str) or not identity:
+        return None
+    root, separator, window = identity.rpartition("/")
+    if separator and root and window == reading.get("label"):
+        identity = root
+    return identity + "/live page"
 
 
 def actor_capability(identity, credential):
@@ -954,7 +966,7 @@ def admitted_player(transport, session, headers):
 
 
 def handler_for(transport, recordings, public_game=False, inspector=None, map_path=None,
-                text_terminal=None, portal=None, graph_port=None):
+                text_terminal=None, portal=None, graph_port=None, gateways=None):
     # Only the configured, installed player build is public. Never resolve a
     # path supplied by the browser or expose a row cache or the source tree.
     player_assets = {}
@@ -979,8 +991,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
             if response.status != 200:
                 return None, []
             graph = json.loads(response.read(16 * 1024 * 1024))
-            graph_id = graph.get("id")
-            if not isinstance(graph_id, str) or not graph_id:
+            graph_id = player_graph_id(graph)
+            if not graph_id:
                 return None, []
             links = [link["connection"] for link in graph.get("connections", [])
                      if re.fullmatch("[0-9a-f]{16,128}", link.get("connection", ""))
@@ -1276,6 +1288,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     remaining -= len(block)
 
         def do_POST(self):
+            if gateways and gateways.forward(self):
+                return
             if self.path == "/api/play/text":
                 return self.text_command()
             if not self.allowed():
@@ -1625,6 +1639,13 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
             self.json(202, {"ticket": ticket, "result": f"/api/results/{ticket}"})
 
         def do_GET(self):
+            if gateways and gateways.forward(self):
+                return
+            if gateways and self.path == "/api/play/offers":
+                try:
+                    return self.json(200, {"offers": gateways.offers(self)})
+                except (ValueError, OSError):
+                    return self.json(503, {"error": "The player gateway directory is unavailable"})
             if self.path == "/api/play":
                 with transport.lock:
                     ports = getattr(transport, "ports", {})
@@ -2068,6 +2089,7 @@ def main():
     parser.add_argument("--public-peer", action="append", default=[], metavar="NAME", help="Let the public see this linked instance's graph too, read only; all: every one")
     parser.add_argument("--port-shift", type=int, default=0, metavar="N", help="The house is a copy whose fixed ports are moved by N (the host's --port-shift)")
     parser.add_argument("--graph-port", type=int, help="Native graph listener for this player machine on loopback")
+    parser.add_argument("--gateway-directory", type=Path, help="Local JSON map of instance names to player gateway ports")
     parser.add_argument("--graph-edit", action="store_true", help="Let anyone who can open the page change path contracts, not only this machine")
     parser.add_argument("--text-port", type=int, help="Offer play through this instance's native text terminal on loopback")
     parser.add_argument("--seated-text", action="store_true", help="Native text terminal uses PlayerJourneySeat orders and replies")
@@ -2092,7 +2114,9 @@ def main():
                                              house_graph.GraphInspector(args.graph, edit_anywhere=args.graph_edit, public_peers=args.public_peer) if args.graph else None,
                                              args.map, TextTerminal(args.text_port,seated=args.seated_text,safe=safe) if args.text_port is not None else None,
                                              Portal(args.account_origin, player_scope=safe.player_scope if safe else None)
-                                             if args.account_origin else None, graph_port=args.graph_port))
+                                             if args.account_origin else None, graph_port=args.graph_port,
+                                             gateways=GatewayDirectory(args.gateway_directory, args.port)
+                                             if args.gateway_directory else None))
     transport.start()
     print(f"Remote decision interface: http://{args.bind}:{args.port}/", flush=True)
     try:

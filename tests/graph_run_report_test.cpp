@@ -75,6 +75,10 @@ int play_seat_report() {
     CHECK(report.offer_peer(seat, sample(.5), browser, first));
     report.observe_play_seat("True Blank", 32, none); // a normal service peer has no seat lease
     CHECK(published(106, true));
+    for (int i = 0; i < 96; ++i)
+        CHECK(report.offer_peer("instance " + std::to_string(i), sample(.1), world));
+    nodus::graph_peer::Peer selected;
+    CHECK(report.peer(0, selected) == 98);
     std::puts("Play seat publication, renewal, disarm, late reply, reconnect and reuse passed");
     return 0;
 }
