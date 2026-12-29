@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -28,6 +29,18 @@ public:
         // The library the tool was loaded from, empty for a tool compiled into an image. The registry is one per process
         // (nodus_tensor_core), so a canvas save finds a row's library here whichever image's plugin loader loaded it.
         std::string library_path;
+
+        bool interprets_python() const {
+            if ((caps & ToolCaps::PythonInterpreter) != ToolCaps::None) return true;
+            // Legacy interpreter deployment exports the retained .py path and
+            // builds a versioned _cpython library. Authored source alone is insufficient.
+            const std::string_view source(source_path), library(library_path);
+            const auto filename = library.substr(library.find_last_of("/\\") + 1);
+            const auto marker = filename.rfind("_cpython");
+            return source.ends_with(".py") && marker != std::string_view::npos &&
+                   (filename.substr(marker + 8).starts_with("-") ||
+                    filename.substr(marker + 8).starts_with("."));
+        }
     };
 
     bool register_tool(Entry entry);

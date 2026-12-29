@@ -227,7 +227,12 @@ struct GraphDump {
                           t.mode, (unsigned long long)t.runs, t.wall_seconds - looking, looking,
                           t.flags & timing_table_measured ? "true" : "false");
             add(tables[size_t(t.canvas)], "{\"name\":" + json_text(table.name.empty() ? "#" + std::to_string(t.module) : table.name) +
-                "," + numbers + ",\"rows\":[" + rows + "],\"kids\":[" + kids[size_t(t.canvas)][size_t(t.module)] + "]}");
+                "," + numbers + (t.flags & timing_table_supercanvas_member ? ",\"supercanvasMember\":true" : "") +
+                (t.flags & timing_table_paused ? ",\"paused\":true" : "") +
+                (t.flags & timing_table_python ? ",\"python\":true" : "") +
+                (t.flags & timing_table_python_callout ? ",\"pythonCallout\":true" : "") +
+                (t.flags & timing_table_gpu_work ? ",\"gpuWork\":true" : "") +
+                ",\"rows\":[" + rows + "],\"kids\":[" + kids[size_t(t.canvas)][size_t(t.module)] + "]}");
         }
         // With the edge meter on, each edge and wire also carries [contact from, contact to, readings]; a page without
         // them has only the ends.
@@ -237,7 +242,7 @@ struct GraphDump {
         const auto reading = [&](const PathReading& r, int32_t from, int32_t to) {
             char text[640]{};
             std::snprintf(text, sizeof text, ",%d,%d,[%d,%llu,%llu,%llu,%llu,%llu,%llu,%.3f,%llu,%u,%u,%d,%d,%d,%d,%llu,%llu,%llu,%llu,%llu,%u]", from, to,
-                (r.metered ? 1 : 0) | (r.tensor ? 2 : 0) | (r.joined ? 4 : 0) | (r.unread ? 8 : 0), (unsigned long long)r.feeds,
+                (r.metered ? 1 : 0) | (r.tensor ? 2 : 0) | (r.joined ? 4 : 0) | (r.unread ? 8 : 0) | (r.ssbo ? 16 : 0), (unsigned long long)r.feeds,
                 (unsigned long long)r.writes, (unsigned long long)r.reads, (unsigned long long)r.bytes,
                 (unsigned long long)r.refused, (unsigned long long)r.dropped,
                 r.feeds ? double(r.occupancy_sum) / double(r.feeds) : 0., (unsigned long long)r.full_ticks,
@@ -551,7 +556,6 @@ function live(){ const legend=document.getElementById('legend'), hold=document.c
     try{ const kept=localStorage.getItem('graph '+name); if(values.includes(+kept)&&kept!==null) s.value=kept; }catch(e){} s.addEventListener('change',()=>{ try{ localStorage.setItem('graph '+name,s.value); }catch(e){} clearTimeout(timer); look(); }); return s; };
   const long=v=>v<60?v+' s':v/60+' min', every=choice('Update every',[2,5,10,30,60,300],long), over=choice('Average over',[0,10,30,60,300,900],v=>v?'the last '+long(v):'each update');
   nameSwitches(bar,legend);
-  instanceLayout(bar,legend);
   if(location.pathname==='/marble-studio/graph'){
     const join=document.createElement('button'), reserved=document.createElement('button'),
           worlds=document.createElement('select'), mode=document.createElement('select'), player=document.createElement('section'),

@@ -39,6 +39,12 @@
 //   --rest-unwatched TABLE   that table of the top canvas rests while nobody looks at this graph, on its page or over a link,
 //   and the host then steps it at most 20 times a second; it all goes on when somebody looks; repeatable   --watched-by TABLE   packets that table sends (a game window's input) count as somebody
 //   --watched-display PLACE=WxH   a camera's display-info input (@table.row:port), told of a display that size while somebody looks but the window is closed
+//   --supercanvas OUTPUT   host a new root around copies of --canvas; never overwrite the source
+//   --canvas-copies N       the number of independent child canvases (default 1)
+//   --copy-run-mode MODE    its holders' initial mode (sequential, pooled, slip, free; default free)
+//   --supercanvas-routes FILE   fifo "pair" "contract", link member "port" "id" slots,
+//      or trunk "id" slots member "send" "receive" local-address remote-address (one line per lobe).
+//      Both ends of a trunk declare reciprocal addresses. Empty port strings disable that direction.
 //   --serve-graph PORT      serves this graph's page, and those of the instances it looks at, on 127.0.0.1 (nodus_headless_serve_graph)
 //   --offer-tuning ID:HOLD:KEEP:SECONDS:FOLDER   lets the peer of link ID tune this graph (nodus_headless_offer_tuning). HOLD: never,
 //   asked or program; KEEP: keep or report; SECONDS: the longest it stands still; FOLDER: for its state on the way there
@@ -60,6 +66,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
@@ -69,8 +76,10 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
@@ -154,6 +163,9 @@ struct Options {
     bool offscreen = false;
     bool save_state_on_exit=false;
     bool new_canvas = false;
+    std::string supercanvas, supercanvas_routes;
+    int32_t canvas_copies = 1;
+    int32_t copy_run_mode = 3;
 };
 
 namespace detail {
@@ -236,7 +248,7 @@ inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
         "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--offer-tuning", "--tune-first", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift", "--photo-command",
-        "--photo-dim", "--photo-delay-ticks"};
+        "--photo-dim", "--photo-delay-ticks", "--supercanvas", "--canvas-copies", "--copy-run-mode", "--supercanvas-routes"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
     bool any = false;
     if (argc > 0 && argv[0]) o.beside = std::filesystem::absolute(argv[0]).parent_path().string();
@@ -258,6 +270,21 @@ inline bool parse(int argc, char** argv, Options& o) {
         else throw std::invalid_argument(name + " needs a value");
         any = true;
         if (name == "--canvas") { o.canvas = value; o.enabled = true; }
+        else if (name == "--supercanvas") o.supercanvas = value;
+        else if (name == "--supercanvas-routes") o.supercanvas_routes = value;
+        else if (name == "--canvas-copies") {
+            size_t used = 0;
+            o.canvas_copies = std::stoi(value, &used);
+            if (used != value.size() || o.canvas_copies < 1)
+                throw std::invalid_argument("--canvas-copies needs a positive integer");
+        }
+        else if (name == "--copy-run-mode") {
+            if (value == "sequential") o.copy_run_mode = 0;
+            else if (value == "pooled") o.copy_run_mode = 1;
+            else if (value == "slip") o.copy_run_mode = 2;
+            else if (value == "free") o.copy_run_mode = 3;
+            else throw std::invalid_argument("--copy-run-mode needs sequential, pooled, slip or free");
+        }
         else if (name == "--rate") { o.rate = std::stod(value); }
         else if (name == "--ticks") { o.ticks = std::stoll(value); }
         else if (name == "--acquire") o.acquires.push_back(detail::parse_acquire(value));
@@ -390,6 +417,10 @@ inline bool parse(int argc, char** argv, Options& o) {
         if (!acquired.count(c.prefix)) throw std::invalid_argument("--cron prefix '" + c.prefix + "' must also be given to --acquire");
         if (!seen.insert({c.prefix, c.engine}).second) throw std::invalid_argument("--cron PREFIX:ENGINE_ID given twice");
     }
+    if (!o.supercanvas_routes.empty() && o.supercanvas.empty())
+        throw std::invalid_argument("--supercanvas-routes needs --supercanvas");
+    if (!o.supercanvas.empty() && o.new_canvas)
+        throw std::invalid_argument("--supercanvas needs an existing saved program");
     if (o.turing_root.empty()) o.turing_root = o.nodus_root + "/../turing";
     if (o.module_library_root.empty()) o.module_library_root = o.canvas + ".modules";
     return true;
@@ -464,7 +495,16 @@ public:
                 if (!nodus_headless_save_file(g_, o_.canvas.c_str())) throw std::runtime_error("the new canvas could not be written: " + o_.canvas);
             }
             if (o_.tune_port) make_tuner_key();
-            if (!nodus_headless_load_file(g_, o_.canvas.c_str())) throw std::runtime_error("native load failed: " + o_.canvas);
+            if (!o_.supercanvas.empty()) {
+                if (std::filesystem::exists(o_.supercanvas) || std::filesystem::exists(o_.supercanvas + ".modules"))
+                    throw std::runtime_error("The supercanvas output already exists: " + o_.supercanvas);
+                char why[256]{};
+                if (!nodus_headless_load_supercanvas(g_, o_.canvas.c_str(), o_.canvas_copies, o_.copy_run_mode, why, sizeof(why)))
+                    throw std::runtime_error(why);
+                o_.canvas = o_.supercanvas;  // autosave must never write over the program being copied
+            } else if (!nodus_headless_load_file(g_, o_.canvas.c_str())) {
+                throw std::runtime_error("native load failed: " + o_.canvas);
+            }
             for (const auto& l : o_.open_links) {
                 int32_t state = 0;
                 uint64_t counts[16] = {};
@@ -485,6 +525,65 @@ public:
             for (const auto& h : o_.hub_cables)
                 if (!nodus_headless_hub_cable(g_, h.hub.c_str(), h.id.c_str(), h.offered.c_str()))
                     throw std::runtime_error("link " + h.id + " could not be opened over hub " + h.hub);
+            if (!o_.supercanvas_routes.empty()) {
+                std::ifstream routes(o_.supercanvas_routes);
+                if (!routes) throw std::runtime_error("Cannot read the supercanvas routes");
+                struct Lobe {
+                    int32_t member = 0;
+                    std::string send, receive;
+                    uint64_t local = 0, remote = 0;
+                };
+                struct Trunk { int32_t slots = 0; std::vector<Lobe> lobes; };
+                std::map<std::string, Trunk> trunks;
+                int line_number = 0;
+                for (std::string line; std::getline(routes, line);) {
+                    ++line_number;
+                    std::istringstream fields(line);
+                    std::string kind;
+                    if (!(fields >> kind) || kind.starts_with('#')) continue;
+                    const auto fail = [&] { return std::runtime_error("Refused supercanvas route at line " + std::to_string(line_number)); };
+                    if (kind == "fifo") {
+                        std::string pair, contract, extra;
+                        if (!(fields >> std::quoted(pair) >> std::quoted(contract)) || fields >> extra) throw fail();
+                        char why[256]{};
+                        if (nodus_headless_lay_cable(g_, pair.c_str(), contract.c_str(), nullptr, why, sizeof(why)) < 0)
+                            throw std::runtime_error(std::string(fail().what()) + ": " + why);
+                    } else if (kind == "link") {
+                        int32_t copy = 0, slots = 0;
+                        std::string port, link, extra;
+                        if (!(fields >> copy >> std::quoted(port) >> std::quoted(link) >> slots) ||
+                            copy < 1 || copy > o_.canvas_copies || fields >> extra ||
+                            !nodus_headless_supercanvas_link(g_, copy - 1, port.c_str(), link.c_str(), slots))
+                            throw fail();
+                    } else if (kind == "trunk") {
+                        Lobe lobe;
+                        std::string link, local, remote, extra;
+                        int32_t slots = 0;
+                        const auto address = [](const std::string& text, uint64_t& value) {
+                            const auto end = text.data() + text.size();
+                            const auto parsed = std::from_chars(text.data(), end, value);
+                            return parsed.ec == std::errc{} && parsed.ptr == end;
+                        };
+                        if (!(fields >> std::quoted(link) >> slots >> lobe.member >> std::quoted(lobe.send) >> std::quoted(lobe.receive)
+                              >> local >> remote) || fields >> extra || !address(local, lobe.local) || !address(remote, lobe.remote) ||
+                            slots < 1 || slots > 65536 ||
+                            lobe.member < 1 || lobe.member > o_.canvas_copies) throw fail();
+                        --lobe.member;
+                        auto& trunk = trunks[link];
+                        if (trunk.slots && trunk.slots != slots) throw fail();
+                        trunk.slots = slots;
+                        trunk.lobes.push_back(std::move(lobe));
+                    } else throw fail();
+                }
+                if (routes.bad()) throw std::runtime_error("Cannot read the complete supercanvas routes file");
+                for (const auto& [link, trunk] : trunks) {
+                    std::vector<NodusSupercanvasLobe> lobes;
+                    for (const auto& l : trunk.lobes)
+                        lobes.push_back({l.member, l.send.c_str(), l.receive.c_str(), l.local, l.remote});
+                    if (!nodus_headless_supercanvas_trunk(g_, link.c_str(), lobes.data(), int32_t(lobes.size()), trunk.slots))
+                        throw std::runtime_error("Refused supercanvas bulk trunk on " + link);
+                }
+            }
             for (const auto& l : o_.link_options)
                 if (!nodus_headless_set_link_options(l.id.c_str(), l.v[0], l.v[1], l.v[2])) throw std::runtime_error("link " + l.id + " cannot take these options");
             for (const auto& [link, file] : o_.offer_workers) {

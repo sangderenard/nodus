@@ -831,7 +831,7 @@ target_compile_definitions(stack_fan_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRE
 add_executable(canvas_row_test tests/canvas_row_test.cpp)
 target_include_directories(canvas_row_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(canvas_row_test PRIVATE nodus_headless nodus_tensor_core)  # the custody case compiles the row in
+target_link_libraries(canvas_row_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})  # the custody case compiles the row in
 target_compile_features(canvas_row_test PUBLIC cxx_std_20)
 target_compile_definitions(canvas_row_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")  # its rows are built from module_library sources
 if(TARGET canvas_row)

@@ -8,6 +8,7 @@
 #include "opengl_device_identity.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -109,7 +110,7 @@ public:
     // Each settles as {card, request[3], 0, Ok or Invalid}.
     const char* id_cstr() const noexcept override {return "nodus.tensor.state.library";}
     const char* name_cstr() const noexcept override {return "Tensor state library";}
-    ToolCaps caps() const override {return ToolCaps::None;}
+    ToolCaps caps() const override;
     int32_t port_count() const override {return 3;}
     ToolPortSpec port_spec(int32_t index) const override {
         if(index==0||index==1)return {ToolPortKind::Argument,1};
@@ -317,6 +318,7 @@ public:
             std::size_t first{},bytes{},state_bytes{};
         };
         std::unordered_map<std::uint64_t,Resident> buffers_;
+        bool reported_resident_ = false;
     };
     std::optional<TensorStateLibrary::Spec> describe_state(
         std::uint64_t card,std::uint64_t address) const;
@@ -381,6 +383,7 @@ private:
         std::uint64_t card,std::size_t device,
         std::span<const Candidate> candidates) const;
     mutable std::mutex mutex_;
+    std::atomic<unsigned> resident_gl_banks_{0};
     std::vector<std::unique_ptr<void,decltype(&gp_mem_backend_release)>> contexts_;
     std::vector<std::optional<OpenGLDeviceIdentity>> device_identities_;
     std::unique_ptr<TensorStateLibrary> library_;

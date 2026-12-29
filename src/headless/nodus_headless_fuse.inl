@@ -73,7 +73,7 @@ std::filesystem::path own_source(const ToolRegistry::Entry& entry, const std::fi
 
 // What one table brings to a group, or why it cannot be in one. Reads the table alone, not its cables.
 struct FuseTable {
-    struct Row { std::string id, library; std::filesystem::path source; int32_t at = 0; std::vector<uint8_t> set; };
+    struct Row { std::string id, library; std::filesystem::path source; int32_t at = 0; std::vector<uint8_t> set; bool python = false, gpu = false; };
     struct End { int32_t contact; bool output; int32_t empty = nodus::kPortEmptyZero; };
     std::vector<Row> rows;
     struct Step { bool row; int32_t at; };                               // a row of `rows`, or an end of `ends`
@@ -155,7 +155,11 @@ std::string read_fuse_table(const FusePlace& p, const std::filesystem::path& rep
         const auto* entry = tool_registry_global().find(tool_registry_global().resolve(id));
         if (!entry) return ": " + std::string(id) + " is not registered here";
         if (!gp_canvas_module_row_tool(g->ctx, m, r)) return ": " + std::string(id) + " was not here when the table was laid, so the table does nothing";
-        FuseTable::Row row{id, entry->library_path, {}, r, {}};
+        const auto* live = static_cast<const ITool*>(gp_canvas_module_row_tool(g->ctx, m, r));
+        const ToolCaps caps = entry->caps | live->caps();
+        const bool uses_python = entry->interprets_python() || (caps & ToolCaps::PythonInterpreter) != ToolCaps::None ||
+                                 (caps & ToolCaps::PythonCallout) != ToolCaps::None;
+        FuseTable::Row row{id, entry->library_path, {}, r, {}, uses_python, (caps & ToolCaps::GpuWork) != ToolCaps::None};
         if (!entry->library_path.empty())
             if (const auto& cannot = row_cannot(entry->library_path); !cannot.empty()) return ": " + std::string(id) + cannot;
         // Its source, if it is here and is what the running row was built from. Else the row is called as built.
@@ -408,6 +412,8 @@ bool plan_fuse(NodusHeadlessGraph* home, const std::vector<FusePlace>& asked, co
                     if (found.second) plan.group.sources.push_back(r.source);
                     plan.group.rows.push_back(found.first->second); plan.group.built.push_back({});
                 }
+                plan.group.python_callout |= r.python;
+                plan.group.gpu_work |= r.gpu;
                 states.push_back(std::move(r.set));
                 continue;
             }
