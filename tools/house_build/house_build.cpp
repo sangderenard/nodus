@@ -1,6 +1,7 @@
 // nodus_house_build <scene file> <package folder> <module library root> <out canvas>
 // See house_build.h.
 #include "house_build.h"
+#include "house/map_region.h"
 #include "machine_table.h"
 #include "port_split.h"
 #include "../../tests/headless_rows.h"
@@ -138,6 +139,14 @@ void HouseBuild::bind_place(NodusHeadlessGraph* canvas, int module, const std::s
 }
 
 std::string HouseBuild::room_of(const std::string& name) const {
+    const std::string* region = nullptr;
+    std::size_t length = 0;
+    for (const auto& [owner, place] : bounded_placement_rooms)
+        if (owner.size() > length && (name == owner || name.starts_with(owner + "/"))) {
+            region = &place;
+            length = owner.size();
+        }
+    if (region) return *region;
     const auto it=placement_rooms.find(name.substr(0,name.find('/')));
     return it==placement_rooms.end() ? std::string{} : it->second;
 }
@@ -376,13 +385,13 @@ Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std:
 
 Bytes on_mains() { return latch_settings(0, 85., 60., 2); }
 // A power switch row's settings (power_switch.cpp: 'NPSW' v1): the rocker's position, and no volts yet.
-Bytes switch_settings(bool closed) {
+Bytes switch_settings(bool closed, double initial_line) {
     Bytes b;
     const auto put = [&](const auto& v) {
         const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
         b.insert(b.end(), p, p + sizeof(v));
     };
-    put(std::uint32_t(0x5753504Eu)); put(std::uint32_t(1)); put(std::uint32_t(closed)); put(0.);
+    put(std::uint32_t(0x5753504Eu)); put(std::uint32_t(1)); put(std::uint32_t(closed)); put(initial_line);
     return b;
 }
 
@@ -400,6 +409,25 @@ std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
 }
 
 std::string rocker_board(const HouseBuild& h, const std::string& owner) {
+    for (auto& line : h.lines_of("map_blank_power")) {
+        std::string floor, ups;
+        if (line >> std::quoted(floor) >> std::quoted(ups) && owner == ups) return ups + "/Output switch";
+    }
+    for (auto& line : h.lines_of("map_bench_factory_power")) {
+        std::string floor, ups, winder;
+        if (!(line >> std::quoted(floor) >> std::quoted(ups) >> std::quoted(winder))) continue;
+        if (owner == winder || owner == winder + "/chassis") return winder + "/Cable relaxer";
+        if (owner == ups || owner == ups + "/chassis") return ups + "/Utility rocker";
+    }
+    if (owner.ends_with("/chassis")) {
+        const auto instrument = owner.substr(0, owner.size() - std::string_view("/chassis").size());
+        for (auto& line : h.lines_of("map_bench")) {
+            std::string bench;
+            if (line >> std::quoted(bench) && instrument.starts_with(bench + "/") &&
+                nodus_headless_find_place(h.top, ("@" + instrument).c_str(), nullptr) >= 0)
+                return instrument;
+        }
+    }
     // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity, and the
     // Resident, whose supply feeds its receiver's table.
     for (const char* key : {"map_sheet_motion", "map_panel_order", "map_assembler_job", "map_freight_board", "map_hal_panel", "map_resident_rack"})
@@ -790,6 +818,66 @@ void mount_in_saved_map(const char* map, const char* declaration, const char* de
         throw std::runtime_error(std::string("Cannot save map ") + destination);
 }
 
+using studio::machines::MapRegionBounds;
+
+MapRegionBounds read_region_bounds(std::istream& line) {
+    MapRegionBounds bounds;
+    for (double& coordinate : bounds.minimum) line >> coordinate;
+    for (double& coordinate : bounds.maximum) line >> coordinate;
+    if (!line || !bounds.valid() || !(line >> std::ws).eof())
+        throw std::runtime_error("Invalid map bounds");
+    return bounds;
+}
+
+void lay_blank_regions(house_build::HouseBuild& build) {
+    if (!build.has("map_place")) return;
+    build.read_places();
+    auto* map = build.machine(build.house, build.map_identity);
+    studio::machines::MapRegions regions;
+    for (auto& line : build.lines_of("map_place")) {
+        std::string name;
+        line >> std::quoted(name);
+        const auto bounds = read_region_bounds(line);
+        if (bounds.minimum == bounds.maximum) throw std::runtime_error("A map region needs at least one extent");
+        regions.emplace_back(name, bounds);
+    }
+    std::map<std::string, NodusHeadlessGraph*> placed;
+    const auto lay = [&](auto&& self, const std::string& name) -> NodusHeadlessGraph* {
+        if (const auto known = placed.find(name); known != placed.end()) return known->second;
+        const auto& bounds = std::ranges::find(regions, name, &decltype(regions)::value_type::first)->second;
+        studio::machines::MapRegions enclosing;
+        for (const auto& [other, outer] : regions)
+            if (outer.strictly_contains(bounds)) enclosing.emplace_back(other, outer);
+        const auto parent = studio::machines::map_region_parent(enclosing, bounds);
+        auto* canvas = parent.empty() ? map : self(self, parent);
+        const int table = build.table(canvas, name);
+        build.bind_place(canvas, table, name);
+        build.table_class(canvas, table, "nodus.table-class.v1\nclass MapRegion\nfield minimum float64 3\nfield maximum float64 3\n");
+        for (const auto& [field, point] : {std::pair{"minimum", &bounds.minimum}, std::pair{"maximum", &bounds.maximum}}) {
+            std::uint64_t count{};
+            const char* storage{};
+            auto* target = nodus_headless_module_object_field(canvas, table, field, &count, &storage);
+            if (!target || count != point->size() || !storage || std::string_view(storage) != "float64")
+                throw std::runtime_error("Invalid map region table");
+            std::memcpy(target, point->data(), sizeof(*point));
+        }
+        auto* child = nodus_headless_row_canvas(canvas, table, 0);
+        if (!child) throw std::runtime_error("Cannot open map region " + name);
+        placed.emplace(name, child);
+        return child;
+    };
+    for (const auto& region : regions) lay(lay, region.first);
+    for (auto& line : build.lines_of("map_placement_bounds")) {
+        std::string owner;
+        if (!(line >> std::quoted(owner)) || owner.empty() || owner == build.map_identity)
+            throw std::runtime_error("Invalid bounded map placement");
+        const auto bounds = read_region_bounds(line);
+        const auto parent = studio::machines::containing_region(regions, bounds);
+        if (!parent.empty() && !build.bounded_placement_rooms.emplace(owner, parent).second)
+            throw std::runtime_error("Duplicate bounded map placement " + owner);
+    }
+}
+
 void save_blank_map(house_build::HouseBuild& build, const char* destination, const char* map_builder) {
     // A map starts from the existing walker, with just the declarations this mode uses.
     static const std::set<std::string> keys{
@@ -797,22 +885,60 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber", "map_phong_target_fps",
-        "map_compute_cable_kernel", "map_compute_cable_meter",
-        "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
-        "face_control", "door", "hinge", "cabinet_leaf",
-        "map_occupancy", "map_occupant", "map_place", "map_surface", "map_edge", "map_chip",
-        "map_spawn", "map_seed", "map_read", "map_placement_bounds",
-        "map_player_journeys", "map_retain_player_inventory", "map_inventory_board", "map_player_seat_board",
-        "map_player_rack", "map_player_permission",
-        "map_object_class", "map_object", "map_object_store", "map_unit",
-        "inventory_part", "inventory_portable", "inventory_game_item",
-        "inventory_chassis", "inventory_chassis_poses", "inventory_service", "inventory_fixed_service",
+        "map_compute_cable_kernel", "map_compute_cable_meter", "map_cable", "map_joystick_reader", "map_av_dish",
+        "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants",
+        "map_plant_law", "map_plant_segment", "face_control", "door", "hinge",
+        "cabinet_leaf", "map_occupancy", "map_occupant", "map_place", "map_surface",
+        "map_edge", "map_chip", "map_spawn", "map_seed", "map_read",
+        "map_placement_bounds", "map_player_journeys", "map_retain_player_inventory", "map_inventory_board", "map_player_seat_board",
+        "map_player_rack", "map_player_permission", "map_object_class", "map_object", "map_object_store",
+        "map_unit", "inventory_part", "inventory_portable", "inventory_game_item", "inventory_chassis",
+        "inventory_chassis_poses", "inventory_service", "inventory_fixed_service", "map_wired_head", "map_hidden_pose",
+        "map_blank_service_rack", "map_blank_power", "map_developer_item", "map_developer_catalogue", "map_developer_slot",
+        "map_stock_pile", "map_blank_rack_line", "panel_screen", "map_bench", "map_phosphor",
+        "map_bench_scalar", "map_face_photo", "map_rack_photo", "map_photo_base", "map_photo_key",
+        "map_photo_state", "map_bnc_stock", "map_bnc_jack", "map_bnc_mesh", "map_bench_factory_power",
     };
     for (const auto& [key, value] : build.ordered)
         if (!keys.contains(key)) throw std::runtime_error("Unexpected blank map declaration " + key);
     if (build.lines.count("surface") != 1 || build.lines.count("map_machine") != 1 ||
         build.lines.count("map_walk_board") != 1)
         throw std::runtime_error("A blank map needs one support surface and one Walk / Collide board");
+
+    const bool wired = build.has("map_wired_head");
+    if (wired && (build.lines.count("map_wired_head") != 1 || !build.has("map_native_head_peer") ||
+                  !build.has("map_blank_service_rack") || build.has("map_av_dish")))
+        throw std::runtime_error("A Blank wired head needs its fitted service rack and a native peer");
+    if (build.has("map_blank_service_rack")) {
+        std::set<std::string> fitted;
+        for (auto& record : build.lines_of("map_placement_bounds")) {
+            std::string machine;
+            if (record >> std::quoted(machine)) fitted.insert(std::move(machine));
+        }
+        for (const char* key : {"map_compute_board", "map_video_matrix"}) {
+            for (auto& record : build.lines_of(key)) {
+                std::string machine;
+                if (!(record >> std::quoted(machine)) || !fitted.contains(machine))
+                    throw std::runtime_error("Blank render rack has no fitted machine for " + machine);
+            }
+        }
+        if (wired) {
+            auto readers = build.lines_of("map_joystick_reader");
+            std::string reader, io;
+            if (readers.size() != 1 || !(readers.front() >> std::quoted(reader) >> std::quoted(io)) ||
+                !fitted.contains(reader.substr(0,reader.rfind('/'))) ||
+                !fitted.contains(io.substr(0,io.rfind('/'))) || build.lines.count("map_video_matrix") != 1)
+                throw std::runtime_error("A Blank wired head needs fitted Game I/O, Joystick Reader, and Video Mixer");
+        }
+        for (auto& record : build.lines_of("map_compute_fiber")) {
+            std::string writer, reader, output, input, cable;
+            int slots{};
+            if (!(record >> std::quoted(writer) >> std::quoted(reader) >> slots >>
+                  std::quoted(output) >> std::quoted(input) >> std::quoted(cable)) ||
+                cable.empty() || !fitted.contains(cable.substr(0, cable.rfind('/'))))
+                throw std::runtime_error("Blank render rack has no fitted fiber from " + writer + " to " + reader);
+        }
+    }
 
     const std::unique_ptr<NodusHeadlessGraph, decltype(&nodus_headless_destroy)>
         root(nodus_headless_create(), nodus_headless_destroy);
@@ -830,6 +956,8 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         nodus::machine::set_adoption_library((build.library / "products" / "house" / "machine-tables").string());
         house_build::build_map_machine(build);
     }
+    if (!player_state) lay_blank_regions(build);
+    if (playable) house_build::build_blank_server_ring(build);
     if (playable) house_build::build_compute(build);
     house_build::build_walk(build);
     if (player_state) house_build::build_player_state(build);
@@ -838,8 +966,13 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     place_flock(build);
     house_build::build_plants(build);
     if (playable) {
+        house_build::build_benches(build);
         house_build::build_play_boundary(build);
+        house_build::build_blank_graph_board(build);
+        house_build::build_blank_inventory(build);
+        house_build::build_blank_power(build);
         house_build::build_creature_view(build);
+        house_build::wire_blank_power(build);
         house_build::build_cables(build);
         auto peer = std::filesystem::path(destination);
         peer.replace_extension(".head.canvas");

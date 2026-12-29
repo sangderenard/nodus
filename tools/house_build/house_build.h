@@ -75,6 +75,7 @@ struct HouseBuild {
     std::map<std::string, std::string> placement_rooms;
     studio::machines::MapRegions regions, placement_bounds;
     std::vector<std::string> machine_capsules;
+    std::map<std::string, std::string> bounded_placement_rooms;
     void read_places();
     std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
     // Where a library built from a packaged folder lives: under the module library, never in the package. The package
@@ -148,7 +149,7 @@ inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot i
 // supply is good; without it a mode 1 or 2 latch stays off until its switch is pressed.
 Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns, bool was_on = false);
 Bytes on_mains();                      // a latch with a supply: on at 85 V, off below 60 V, after two turns of good supply
-Bytes switch_settings(bool closed);    // a rear rocker's contact on the power board, above the latch (power_switch.cpp)
+Bytes switch_settings(bool closed, double initial_line = 0.);    // a rear rocker's contact on the power board, above the latch (power_switch.cpp)
 // A machine's rear rocker: the face_control records of machine "power" on the placement `owner`, whose action is the
 // position the rocker starts in ("on" or "off"). Nothing when the machine has no rocker; else whether it starts ON.
 std::optional<bool> rear_rocker(const HouseBuild&, const std::string& owner);
@@ -219,10 +220,16 @@ void build_outdoors(HouseBuild&);       // heavens, pond, ground, irrigation, te
 void build_timing(HouseBuild&);         // room, desk and render timing cards, socketed boards' cards
 void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, the curtain cards
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
+void build_blank_server_ring(HouseBuild&);
+void build_blank_graph_board(HouseBuild&);
+void build_blank_power(HouseBuild&);
+void wire_blank_power(HouseBuild&);
+void build_blank_inventory(HouseBuild&);
 void build_device_peer(HouseBuild&,const std::filesystem::path&); // independent local input/display/audio endpoint
 void build_benches(HouseBuild&);        // map_bench, map_phosphor: a bench of instruments, each its own table, and its tube's screen
 void build_plants(HouseBuild&);         // map_plants: object tables of growing plants, cabled to the walker
 void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
+void wire_native_head_hand(HouseBuild&, const std::string& control_board);
 void build_play_boundary(HouseBuild&);  // the map's native player controls and video transport
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
 void build_player_state(HouseBuild&);   // map register and inventory for a map with authored player seats

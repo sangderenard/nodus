@@ -2,12 +2,16 @@
 #include "inventory.h"
 #include "house_map.h"
 #include "projectile_signals.h"
+#include "pose_change.h"
+#include "walk_signals.h"
 
 #include "row_settings.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
+#include "exec_row.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -15,6 +19,9 @@
 #include <span>
 #include <map>
 #include <optional>
+#include <set>
+#include <set>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -73,6 +80,17 @@ bool get(house::Reader& r, InventoryPickupTarget& t) {
 bool get(house::Reader& r, InventoryGameItem& item) {
     return r(item.kind)(item.mode)(item.loaded).ok && valid_game_item(item);
 }
+bool get(house::Reader& r, InventoryPlacement& item) {
+    return r(item.catalogue)(item.half)(item.origin).ok;
+}
+bool get(house::Reader& r, InventoryStockPile& pile) {
+    return r(pile.first_pose)(pile.layers)(pile.used).ok;
+}
+bool get(house::Reader& r, InventoryPlacementBounds& b) {
+    return r(b.min_x)(b.max_x)(b.min_z)(b.max_z).ok &&
+        std::isfinite(b.min_x) && std::isfinite(b.max_x) && std::isfinite(b.min_z) && std::isfinite(b.max_z) &&
+        b.min_x < b.max_x && b.min_z < b.max_z;
+}
 template <class V> bool get(house::Reader& r, std::map<std::size_t,V>& m) {
     U64 n{};
     if (!r(n).ok || n > max_entries) return false;
@@ -99,7 +117,7 @@ public:
         house::Reader r{in};
         InventoryConfig c;
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || version > 8) ||
+        if (!r(magic)(version).ok || magic != house::magic("INVT") || (version < 2 || (version > 8 && version != 10)) ||
             !get(r,c.width) || !get(r,c.actors) ||
             !get(r,c.release) || !get(r,c.rack_mounts) || !get(r,c.harness_plates) ||
             !get(r,c.bench_parent) || !get(r,c.cover_of_fastener) || !get(r,c.panel_cover) ||
@@ -152,6 +170,44 @@ public:
             if (item >= c.revisions.size() || item >= c.output_items.size() ||
                 !finite(target.center) || !finite(target.normal) || !std::isfinite(target.radius) || target.radius <= 0)
                 return false;
+        if (version == 10) {
+            U64 obstacles{};
+            if (!get(r,c.developer) || !get(r,c.placement_floor) || !r(obstacles).ok || obstacles > max_entries)
+                return false;
+            c.placement_obstacles.resize(std::size_t(obstacles));
+            for (auto& obstacle : c.placement_obstacles) if (!get(r,obstacle)) return false;
+            for (const auto& [part,place] : c.developer)
+                if (part >= c.revisions.size() || part >= c.output_items.size() || !c.output_items[part] ||
+                    !c.pickup_targets.contains(part) || c.pickup_targets.at(part).pose <= 0 ||
+                    !finite(place.half) || !finite(place.origin) ||
+                    std::ranges::any_of(place.half, [](double h) { return h <= 0.; })) return false;
+        }
+        if (version == 10) {
+            std::uint8_t shared{};
+            U64 count{};
+            if (!r(shared)(count).ok || shared > 1 || (shared && count == 0) ||
+                count > c.developer.size() || c.pickup_actor >= c.actors) return false;
+            c.shared_catalogue = shared != 0;
+            c.catalogue.resize(std::size_t(count));
+            for (auto& item : c.catalogue)
+                if (!r(item.id)(item.revision)(item.title).ok || item.id.empty() || item.revision.size() != 64 ||
+                    item.title.empty() || item.title.size() > 400) return false;
+            for (const auto& [part,place] : c.developer)
+                if (c.catalogue.empty() ? place.catalogue >= 9 :
+                    place.catalogue >= c.catalogue.size() || c.revisions[part] != c.catalogue[place.catalogue].revision)
+                    return false;
+        }
+        if (version == 10) {
+            if (!get(r,c.stock_piles)) return false;
+            std::set<std::int32_t> occupied;
+            for (const auto& [part,place] : c.developer) occupied.insert(c.pickup_targets.at(part).pose);
+            for (const auto& [part,pile] : c.stock_piles) {
+                if (!c.developer.contains(part) || pile.first_pose <= 0 || pile.first_pose > INT32_MAX-100 ||
+                    !pile.layers || pile.layers > 100 || pile.used > 100) return false;
+                for (int i=0; i<pile.layers; ++i)
+                    if (!occupied.insert(pile.first_pose+i).second) return false;
+            }
+        }
         for (const auto profile : c.pickup_profiles)
             if (profile && (profile > c.output_items.size() || !c.output_items[profile-1])) return false;
         if (c.width > max_entries || c.actors > max_entries || c.actors*c.width > max_entries) return false;
@@ -166,7 +222,7 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 21; }
+    int32_t row_port_count() const override { return c_.developer.empty() ? 21 : 24; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument,0.f,.2f,"inventory_order",sizeof(InventoryOrder)};
@@ -190,6 +246,9 @@ public:
         case 18: return {ToolPortKind::Return,1.f,.99f,"slots",sizeof(HotbarSlots)};
         case 19: return {ToolPortKind::Return,1.f,.995f,"belongings",sizeof(std::uint64_t)};
         case 20: return {ToolPortKind::Argument,0.f,.75f,"inventory_service_order",sizeof(InventoryServiceOrder)};
+        case 21: return {ToolPortKind::Argument,0.f,.98f,"placement aim",sizeof(InventoryPickupRay)};
+        case 22: return {ToolPortKind::Return,1.f,.98f,"placed poses",sizeof(WalkEdit)};
+        case 23: return {ToolPortKind::Return,1.f,.98f,"save map",sizeof(std::uint64_t)};
         default: return {ToolPortKind::Return,1.f,.35f,"lift key",sizeof(std::uint8_t)};
         }
     }
@@ -204,14 +263,31 @@ public:
         }
         for (InventoryEdit edit; ports.consume(ports.host,2,&edit,sizeof(edit),&size);)
             if (size == sizeof(edit)) apply(edit);
+        if (!c_.developer.empty())
+            for (InventoryPickupRay aim{}; ports.consume(ports.host,21,&aim,sizeof(aim),&size);)
+                if (size == sizeof(aim)) placement_aim_ = aim;
+        collect_approval(ports);
         InventoryOrder order{};
-        while (ports.can_publish(ports.host,1,1) && ports.consume(ports.host,0,&order,sizeof(order),&size)) {
+        while (!save_map_ && ports.can_publish(ports.host,1,1) && ports.consume(ports.host,0,&order,sizeof(order),&size)) {
             if (size != sizeof(order)) { context.succeeded = false; return; }
             if (order.action == inventory_tell) { belongings_sent_.clear(); belongings_dirty_ = true; continue; }
             std::int64_t result = 0;
             if (order.actor.valid() && (!order.actor.guest || guest_order(order)) &&
-                (order.action != inventory_use || order.target < 0 || !fixed_cover(std::size_t(order.target))))
-                resolve(result,order.actor.slot,order.action,order.target);
+                (order.action != inventory_use || order.target < 0 || !fixed_cover(std::size_t(order.target)))) {
+                const bool local = !order.actor.guest && order.actor.slot == c_.pickup_actor;
+                if (local && order.action == inventory_catalogue && !c_.catalogue.empty()) {
+                    if (!c_.shared_catalogue) send_catalogue(nullptr, false);
+                    else if (!approval_ && !request_approval(order)) send_catalogue(nullptr, true);
+                    continue;
+                }
+                if (order.action == inventory_spawn && c_.shared_catalogue) {
+                    if (local && order.target >= 0 && std::uint64_t(order.target) < c_.catalogue.size() &&
+                        request_approval(order)) continue;
+                } else if (local && !c_.developer.empty() && order.action == inventory_save) {
+                    save_map_ = 1;
+                    result = 1;
+                } else resolve(result,order.actor.slot,order.action,order.target);
+            }
             const InventoryReceipt receipt{order.ticket,result};
             ports.publish(ports.host,1,&receipt,sizeof(receipt));
             mark_changed();
@@ -282,13 +358,85 @@ public:
             if (now == belongings_sent_) belongings_dirty_ = false;
             else if (publish_tensor(ports,19,now)) { belongings_sent_ = std::move(now); belongings_dirty_ = false; }
         }
+        if (!catalogue_packet_.empty() && ports.can_publish(ports.host,19,1) && publish_tensor(ports,19,catalogue_packet_))
+            catalogue_packet_.clear();
         if (watched_) {
             const auto now = slots_of(watched_);
             if (slots_sent_ != now && ports.can_publish(ports.host,18,1) &&
                 ports.publish(ports.host,18,&now,sizeof(now))) slots_sent_ = now;
         }
+        while (!world_poses_.empty() && ports.can_publish(ports.host,22,1) &&
+               ports.publish(ports.host,22,&world_poses_.begin()->second,sizeof(WalkEdit))) world_poses_.erase(world_poses_.begin());
+        if (save_map_ && !approval_ && ports.can_publish(ports.host,23,1) &&
+            ports.publish(ports.host,23,&save_map_,sizeof(save_map_))) save_map_ = 0;
     }
 private:
+    using Approved = std::set<std::pair<std::string,std::string>>;
+
+    void send_catalogue(const Approved* approved, bool unavailable) {
+        catalogue_packet_ = {inventory_catalogue_packet, unavailable ? 1 : 0};
+        if (unavailable) return;
+        for (std::size_t i=0; i<c_.catalogue.size(); ++i) {
+            const auto& definition = c_.catalogue[i];
+            if (approved && !approved->contains({definition.id,definition.revision})) continue;
+            catalogue_packet_.push_back(std::int64_t(i));
+            catalogue_packet_.push_back(std::int64_t(definition.title.size()));
+            for (unsigned char byte : definition.title) catalogue_packet_.push_back(byte);
+        }
+    }
+
+    bool request_approval(const InventoryOrder& order) {
+        if (approval_) return false;
+        using nodus::exec::process_environment;
+        const auto python = process_environment("NODUS_MACHINE_OBJECT_PYTHON");
+        const auto client = process_environment("NODUS_MACHINE_OBJECT_CLIENT");
+        if (python.empty() || client.empty()) return false;
+        std::error_code error;
+        const auto scratch = std::filesystem::temp_directory_path(error);
+        if (error) return false;
+        const nodus::exec::Program program{python,{"-B",client},scratch.string(),nodus::exec::declared_core_roots(),
+                                          nodus::exec::declared_work_roots()};
+        std::string why;
+        if (!approval_child_.start(program, why, false, 1u << 20)) return false;
+        approval_child_.finish_input();
+        approval_due_ = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+        approval_ = order;
+        approval_aim_ = placement_aim_;
+        return true;
+    }
+
+    void collect_approval(const ToolRowPortAccess& ports) {
+        if (!approval_) return;
+        approval_child_.take(approval_bytes_, (1u << 20) + 1 - approval_bytes_.size());
+        const bool expired = std::chrono::steady_clock::now() >= approval_due_ || approval_bytes_.size() > (1u << 20);
+        if (!expired && (!approval_child_.finished() || !approval_child_.output_drained())) return;
+        const auto order = *approval_;
+        if (order.action == inventory_spawn && !ports.can_publish(ports.host,1,1)) return;
+        const bool ok = !expired && approval_child_.exit_code() == 0;
+        Approved approved;
+        if (ok) {
+            std::istringstream reply(approval_bytes_);
+            for (std::string id, revision; reply >> id >> revision;) approved.emplace(std::move(id),std::move(revision));
+        }
+        approval_child_.stop();
+        approval_.reset();
+        approval_bytes_.clear();
+        if (order.action == inventory_catalogue) {
+            send_catalogue(&approved, !ok);
+            return;
+        }
+        const auto& definition = c_.catalogue[std::size_t(order.target)];
+        std::int64_t result{};
+        if (approved.contains({definition.id,definition.revision})) {
+            std::swap(placement_aim_,approval_aim_);
+            resolve(result,order.actor.slot,order.action,order.target);
+            std::swap(placement_aim_,approval_aim_);
+            if (result) mark_changed();
+        }
+        const InventoryReceipt receipt{order.ticket,result};
+        ports.publish(ports.host,1,&receipt,sizeof(receipt));
+    }
+
     std::vector<std::int64_t> belongings() {
         std::vector<std::int64_t> v{std::int64_t(c_.actors),std::int64_t(c_.width),0};
         const auto selected=field(Field::selected),slots=field(Field::slots),owners=field(Field::held_by);
@@ -304,8 +452,13 @@ private:
     HotbarSlots slots_of(std::int64_t actor) {
         HotbarSlots s{actor,field(Field::selected)[std::size_t(actor-1)],{}};
         const auto slots=field(Field::slots).subspan(std::size_t(actor-1)*c_.width,c_.width);
-        for (std::size_t i=0;i<std::min(s.shown.size(),slots.size());++i)
-            if (slots[i]>0 && std::size_t(slots[i])<=items()) s.shown[i]=std::int64_t(profile_of(std::size_t(slots[i]-1))+1);
+        for (std::size_t i=0;i<std::min(s.shown.size(),slots.size());++i) {
+            if (slots[i]<=0 || std::size_t(slots[i])>items()) continue;
+            const auto held = std::size_t(slots[i]-1);
+            const auto profile = std::int64_t(profile_of(held)+1);
+            const auto stock = stock_quantities_.find(held);
+            s.shown[i] = stock == stock_quantities_.end() ? profile : hotbar_stock(profile, stock->second);
+        }
         return s;
     }
     // The item (from 1) in the actor's selected slot while the actor holds it; 0 with an empty hand.
@@ -386,6 +539,10 @@ private:
     }
 
     void reset() {
+        approval_child_.stop();
+        approval_.reset();
+        approval_bytes_.clear();
+        catalogue_packet_.clear();
         const auto items = c_.revisions.size();
         for (int f = 0; f < int(Field::count); ++f) fields_[f].assign(size_of(c_,Field(f),items),0);
         if (c_.initial.size() == std::size_t(Field::count))
@@ -397,6 +554,10 @@ private:
         actor_unclaimed_.clear();
         key_sent_.reset();
         hands_sent_.clear();
+        placement_aim_.reset();
+        save_map_ = 0;
+        world_poses_.clear();
+        for (const auto& [item,placement] : c_.developer) update_world_pose(item);
         mark_changed();
     }
     void mark_changed() { state_dirty_ = poses_dirty_ = sockets_dirty_ = belongings_dirty_ = true; }
@@ -478,6 +639,16 @@ private:
             if (const auto found = c_.mount_revisions.find(std::size_t(edit.index)); found != c_.mount_revisions.end())
                 found->second = text;
             break;
+        case InventoryEdit::stock_used:
+            if (edit.index >= 0 && edit.value >= 0 && edit.value <= 100 &&
+                c_.stock_piles.contains(std::size_t(edit.index)) && ready(std::size_t(edit.index)))
+                use_stock(std::size_t(edit.index),int(edit.value));
+            break;
+        case InventoryEdit::stock_quantity:
+            if (edit.index < 0 || std::size_t(edit.index) >= items() || edit.value < 0 ||
+                std::uint64_t(edit.value) > UINT32_MAX) return;
+            stock_quantities_[std::size_t(edit.index)] = std::uint32_t(edit.value);
+            break;
         }
         mark_changed();
     }
@@ -488,6 +659,69 @@ private:
     bool ready(std::size_t item) {
         return field(Field::output_released)[item] && !field(Field::held_by)[item] &&
                field(Field::workbench)[0] != std::int64_t(item+1) && !is_installed(item);
+    }
+    void update_world_pose(std::size_t item) {
+        const auto found = c_.developer.find(item);
+        if (found == c_.developer.end()) return;
+        const bool visible=ready(item);
+        const auto world=pose_rigid({0.,1.,0.},0.,{},found->second.origin);
+        const auto publish=[&](int pose,double fraction,double bottom=0.) {
+            WalkEdit edit{WalkEdit::pose,pose};
+            auto matrix=visible && fraction>0.?world:pose_hidden();
+            if (visible && fraction>0.) {
+                matrix[5]=float(fraction);
+                matrix[13]+=float(bottom*(1.-fraction));
+            }
+            std::ranges::copy(matrix,edit.values.begin());
+            world_poses_.insert_or_assign(pose,edit);
+        };
+        const auto pile=c_.stock_piles.find(item);
+        const double remaining=pile==c_.stock_piles.end()?1.:(100.-pile->second.used)/100.;
+        publish(c_.pickup_targets.at(item).pose,remaining);
+        if (pile==c_.stock_piles.end()) return;
+        const auto& stock=pile->second;
+        const auto layer_height=2.*found->second.half[1]/stock.layers;
+        for (int layer=0; layer<stock.layers; ++layer)
+            publish(stock.first_pose+layer,std::clamp(remaining*stock.layers-layer,0.,1.),layer*layer_height);
+    }
+    void use_stock(std::size_t item,int used) {
+        c_.stock_piles.at(item).used=std::uint8_t(used);
+        if (used==100) field(Field::output_released)[item]=0;
+        update_world_pose(item);
+    }
+    bool place_in_world(std::size_t item) {
+        if (!placement_aim_) return false;
+        const auto& aim = *placement_aim_;
+        const double length = std::hypot(aim.direction[0],aim.direction[2]);
+        if (!std::isfinite(length) || length < .01 || !std::isfinite(aim.reach) || aim.reach < .4) return false;
+        auto& part = c_.developer.at(item);
+        const auto& floor = c_.placement_floor;
+        const double aimed_floor = aim.direction[1] < -.05 ?
+            (part.origin[1]-aim.eye[1])/aim.direction[1] : 0.;
+        const double intended = aimed_floor > .3 && aimed_floor < aim.reach ?
+            std::clamp(aimed_floor*length,.72,2.6) : 1.2;
+        // Keep the player outside the installed bounds when laying a full-size assembly.
+        const double apart_x = std::abs(aim.direction[0]) > .0001 ?
+            (part.half[0]+.35) * length / std::abs(aim.direction[0]) : std::numeric_limits<double>::infinity();
+        const double apart_z = std::abs(aim.direction[2]) > .0001 ?
+            (part.half[2]+.35) * length / std::abs(aim.direction[2]) : std::numeric_limits<double>::infinity();
+        const double distance = std::max(intended,std::min(apart_x,apart_z));
+        const double x = aim.eye[0] + aim.direction[0]*distance/length;
+        const double z = aim.eye[2] + aim.direction[2]*distance/length;
+        const InventoryPlacementBounds footprint{x-part.half[0],x+part.half[0],z-part.half[2],z+part.half[2]};
+        if (!std::isfinite(x) || !std::isfinite(z) || footprint.min_x < floor.min_x || footprint.max_x > floor.max_x ||
+            footprint.min_z < floor.min_z || footprint.max_z > floor.max_z) return false;
+        const auto overlaps = [&](const InventoryPlacementBounds& b) {
+            return footprint.min_x < b.max_x && footprint.max_x > b.min_x &&
+                   footprint.min_z < b.max_z && footprint.max_z > b.min_z;
+        };
+        if (std::ranges::any_of(c_.placement_obstacles,overlaps)) return false;
+        for (const auto& [other,p] : c_.developer)
+            if (other != item && ready(other) && overlaps({p.origin[0]-p.half[0],p.origin[0]+p.half[0],
+                                                           p.origin[2]-p.half[2],p.origin[2]+p.half[2]})) return false;
+        part.origin = {x,part.origin[1],z};
+        field(Field::output_released)[item] = 1;
+        return true;
     }
     std::size_t profile_of(std::size_t item) const {
         return c_.pickup_profiles[item] ? c_.pickup_profiles[item]-1 : item;
@@ -581,9 +815,14 @@ private:
             const auto target = c_.pickup_targets.find(profile_of(i));
             if (target == c_.pickup_targets.end()) continue;
             const bool output=i>=c_.output_items.size() || c_.output_items[i];
-            if (!fixed_cover(i) && (output ? !ready(i) : field(Field::held_by)[i] || is_installed(i) ||
+            const bool socket=fixed_cover(i) || c_.override_sockets.contains(i);
+            if (!socket && (output ? !ready(i) : field(Field::held_by)[i] || is_installed(i) ||
                                      field(Field::workbench)[0]==std::int64_t(i+1))) continue;
-            const auto& t = target->second;
+            auto t = target->second;
+            if (const auto pile=c_.stock_piles.find(i); pile!=c_.stock_piles.end())
+                t.center[1]*=(100.-pile->second.used)/100.;
+            if (const auto placed = c_.developer.find(i); placed != c_.developer.end())
+                for (int axis=0; axis<3; ++axis) t.center[axis] += placed->second.origin[axis];
             const bool oriented=dot(t.normal,t.normal)>0.;
             const auto facing=dot(ray.direction,t.normal);
             if (oriented && facing>=-.12) continue;
@@ -610,8 +849,13 @@ private:
         // First resolve the actual hit. Skipping a denied target during the
         // search would let the ray act through it on something behind it.
         if (guest && (fixed_cover(index) || !guest_allows(index,InventoryConfig::pickup))) return true;
+        if (const auto pile=c_.stock_piles.find(index); pile!=c_.stock_piles.end()) {
+            use_stock(index,std::min(100,pile->second.used+(100+pile->second.layers-1)/pile->second.layers));
+            mark_changed();
+            return true;
+        }
         const bool output=index>=c_.output_items.size() || c_.output_items[index];
-        resolve(result,std::int64_t(actor),output?4:inventory_use,std::int64_t(index));
+        resolve(result,std::int64_t(actor),output && !c_.override_sockets.contains(index)?4:inventory_use,std::int64_t(index));
         if (result) mark_changed();
         return true;
     }
@@ -621,6 +865,28 @@ private:
         if (actor < 0 || static_cast<std::size_t>(actor) >= c_.actors || !c_.width || target < 0) return;
         auto& selected = field(Field::selected)[std::size_t(actor)];
         auto slots = field(Field::slots).subspan(std::size_t(actor)*c_.width,c_.width);
+        if (action == inventory_spawn || action == inventory_drop) {
+            if (std::size_t(actor) != c_.pickup_actor) return;
+            if (action == inventory_spawn) {
+                for (const auto& [item,placement] : c_.developer) {
+                    if (placement.catalogue != std::uint64_t(target) || field(Field::output_released)[item]) continue;
+                    if (place_in_world(item)) {
+                        if (auto pile=c_.stock_piles.find(item); pile!=c_.stock_piles.end()) pile->second.used=0;
+                        result = 1;
+                        update_world_pose(item);
+                    }
+                    break;
+                }
+            } else {
+                const auto held = selected_item(std::uint64_t(actor));
+                if (held <= 0 || !c_.developer.contains(std::size_t(held-1)) || !place_in_world(std::size_t(held-1))) return;
+                field(Field::held_by)[held-1] = 0;
+                for (auto& slot : slots) if (slot == held) slot = 0;
+                update_world_pose(std::size_t(held-1));
+                result = 1;
+            }
+            return;
+        }
         if (action == 2) {
             if (static_cast<std::size_t>(target) >= c_.width) return;
             selected = target + 1;
@@ -634,6 +900,7 @@ private:
                     field(Field::workbench)[0]==std::int64_t(item+1)) continue;
                 field(Field::held_by)[item]=0;
                 for (auto& slot:slots) if (slot==std::int64_t(item+1)) slot=0;
+                update_world_pose(item);
                 result=1;
             }
             selected=1;   // as every actor starts: the first tool taken is in the hand
@@ -661,6 +928,7 @@ private:
                 if (const auto free=std::ranges::find(slots,0); free!=slots.end()) *free=target+1;
                 result=1;
             }
+            if (result) update_world_pose(std::size_t(target));
             return;
         }
         if (action == 7) {
@@ -669,6 +937,7 @@ private:
             owners[target]=0;
             for (auto& slot:slots) if (slot==target+1) slot=0;
             if (equipped==target+1) selected=0;
+            update_world_pose(std::size_t(target));
             result=1;
             return;
         }
@@ -721,6 +990,7 @@ private:
             if (!output || !ready(std::size_t(target))) return;
             owners[target] = actor+1;
             *hotbar_slot(true) = target+1;
+            update_world_pose(std::size_t(target));
             result = 1;
             return;
         }
@@ -909,7 +1179,17 @@ private:
     std::vector<std::int64_t> hands_sent_;   // by actor, the item its hand was last said to have; -1 none yet
     std::int64_t watched_{};
     std::optional<HotbarSlots> slots_sent_;
+    std::map<std::size_t,std::uint32_t> stock_quantities_;
     std::vector<std::int64_t> belongings_sent_;
+    std::optional<InventoryPickupRay> placement_aim_;
+    std::vector<std::int64_t> catalogue_packet_;
+    nodus::exec::Child approval_child_;
+    std::optional<InventoryOrder> approval_;
+    std::optional<InventoryPickupRay> approval_aim_;
+    std::chrono::steady_clock::time_point approval_due_{};
+    std::string approval_bytes_;
+    std::map<std::size_t,WalkEdit> world_poses_;
+    std::uint64_t save_map_{};
     bool state_dirty_{true}, poses_dirty_{true}, sockets_dirty_{true}, belongings_dirty_{true};
 };
 } // namespace

@@ -91,7 +91,7 @@ private:
         const auto item = [&](std::int64_t i) -> std::size_t { return i > 0 && std::uint64_t(i) <= s_.names.size() ? std::size_t(i - 1) : s_.names.size(); };
         const auto chosen = slots_.selected > 0 && slots_.selected <= cells ? slots_.shown[std::size_t(slots_.selected - 1)] : 0;
         if (chosen) {
-            const auto i = item(chosen);
+            const auto i = item(hotbar_profile(chosen));
             std::string name = i < s_.names.size() ? s_.names[i] : "Part";
             while (name.size() > 1 && PixelCanvas::text_width(name) * letters > float(c.width) - 8) name.pop_back();
             c.text((float(c.width) - PixelCanvas::text_width(name) * letters) / 2, 5 * s, name, letters, pale);
@@ -100,10 +100,13 @@ private:
             const float x = float(k) * cell, w = cell - gap;
             if (k + 1 == slots_.selected) c.box(x, head - gap, cell + gap, tall + 2 * gap, gold);
             c.box(x + gap, head, w, tall, plain);
-            item_picture(c, s_, slots_.shown[std::size_t(k)], x + gap, head, w, tall, plain);
+            const auto entry = slots_.shown[std::size_t(k)];
+            item_picture(c, s_, hotbar_profile(entry), x + gap, head, w, tall, plain);
             const auto ink = k + 1 == slots_.selected ? gold : pale;
             const float left = std::floor(x + gap + 4 * s), over = std::floor(head + 4 * s);
             c.text(left, over, std::to_string((k + 1) % 10), letters, ink);
+            const auto count = hotbar_stock_label(entry);
+            if (!count.empty()) c.text(x + w - 4 * s - PixelCanvas::text_width(count) * letters, over, count, letters, pale);
             if (k == 7) c.box(left, over + 4 * letters, letters, 2 * letters, ink);   // stb_easy_font leaves this stroke out of its 8
         }
         return c;

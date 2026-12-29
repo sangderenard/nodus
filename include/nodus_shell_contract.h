@@ -61,7 +61,7 @@ struct NodusShellInput {
     NodusShellPad pads[2];
 };
 struct NodusShellInputV2 {
-    NodusShellInput devices;
+    NodusShellInput devices;       // mouse_captured: 0 free, 1 captured, 3 captured with primary held
     std::uint64_t mouse_presses[5]; // SDL mouse buttons 1..5 since the last accepted sample
 };
 
@@ -99,6 +99,8 @@ struct NodusShellTiming {
 }  // extern "C"
 
 namespace nodus::shell {
+
+inline constexpr double captured_with_primary = 3.0;
 
 // Where a contract port is: the canvas declaring it. Null when no canvas of the tree declares it.
 inline NodusHeadlessGraph* find_port(NodusHeadlessGraph* tree, const char* name) {

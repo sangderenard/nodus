@@ -9,7 +9,8 @@
 // a refused request is reported on stderr.
 //
 // Ports: 0 "hooks" (Return: requests, to the hook port), 1 "results" (Argument: the hook port's results).
-// Saved state "RCT1" v1: u32 magic, u32 version, i32 the rack's table. The rack sets it when it is made.
+// Saved state "RCT1": u32 magic, u32 version, i32 the rack's table. V2 adds the u64 return station:
+// requests retain their scope and hook results are addressed back to the station around the closed ring.
 #include "tool_api.h"
 #include "value_types.h"
 #include "canvas_hook.h"
@@ -33,19 +34,26 @@ public:
     void shutdown() override {
         for (uint64_t t : outbox_) nodus_tensor_destroy(t);
         outbox_.clear();
+        if (reply_) nodus_tensor_destroy(reply_);
+        reply_ = 0;
     }
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
 
     bool serialize(OutputArchive& out) const override {
-        const uint32_t head[2] = {kMagic, 1};
-        return out.write(head, sizeof(head)) && out.write(&rack_, sizeof(rack_));
+        const uint32_t head[2] = {kMagic, station_ ? 2u : 1u};
+        return out.write(head, sizeof(head)) && out.write(&rack_, sizeof(rack_)) &&
+               (!station_ || out.write(&station_, sizeof(station_)));
     }
     bool deserialize(InputArchive& in) override {
         uint32_t head[2] = {};
         int32_t rack = -1;
-        if (!in.read(head, sizeof(head)) || head[0] != kMagic || head[1] != 1 || !in.read(&rack, sizeof(rack))) return false;
+        uint64_t station = 0;
+        if (!in.read(head, sizeof(head)) || head[0] != kMagic || (head[1] != 1 && head[1] != 2) ||
+            !in.read(&rack, sizeof(rack)) || (head[1] == 2 && !in.read(&station, sizeof(station))))
+            return false;
         rack_ = rack;
+        station_ = station;
         return true;
     }
 
@@ -60,10 +68,14 @@ public:
         ctx.succeeded = true;
         const ToolRowPortAccess* rp = ctx.row_ports;
         if (!rp || !rp->consume || !rp->publish) return;
-        for (;;) {
+        while (!reply_) {
             uint64_t handle = 0;
             size_t got = 0;
             if (!rp->consume(rp->host, kResultsPort, &handle, sizeof(handle), &got) || got != sizeof(handle)) break;
+            if (station_) {
+                reply_ = handle;
+                break;
+            }
             nodus::canvas_hook::Result r{};
             if (handle && nodus_tensor_read(handle, 0, &r, sizeof(r)) == static_cast<int64_t>(sizeof(r)) &&
                 r.magic == nodus::canvas_hook::kResultMagic && r.status != 1)
@@ -77,8 +89,17 @@ public:
                 raw_stack_pop_abstract_tensor(*frame, top);
                 int32_t module = -1;
                 nodus_tensor_read(top.id, kModuleOffset, &module, sizeof(module));
-                if (module == -1) nodus_tensor_write(top.id, kModuleOffset, &rack_, sizeof(rack_));
+                if (module == -1 && !station_) nodus_tensor_write(top.id, kModuleOffset, &rack_, sizeof(rack_));
                 outbox_.push_back(top.id);
+            }
+            if (reply_ && raw_stack_push_abstract_tensor(*frame, {reply_})) {
+                const auto address = ValueTypeRegistry::global().builtin(VT_ROW_ADDRESS);
+                if (raw_stack_push_known_type(*frame, &station_, address, sizeof(station_))) {
+                    reply_ = 0;
+                } else {
+                    nodus::tensors::AbstractTensorHandle back{};
+                    raw_stack_pop_abstract_tensor(*frame, back);
+                }
             }
         }
         while (!outbox_.empty() && rp->publish(rp->host, kHooksPort, &outbox_.front(), sizeof(uint64_t)))
@@ -96,6 +117,8 @@ private:
     }
 
     int32_t rack_ = -1;
+    uint64_t station_ = 0;
+    uint64_t reply_ = 0;
     std::deque<uint64_t> outbox_;   // requests the hook port has not taken yet
 };
 
