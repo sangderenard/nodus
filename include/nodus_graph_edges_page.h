@@ -141,7 +141,8 @@ function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) ret
 // The binary tree. Inside a canvas, tables and the canvases they hold are paired round by round, the most connected
 // first, so tables that talk sit on near branches. It uses only which cables exist, never their traffic: the same
 // house keeps its shape between runs and settings.
-function bitree(p){
+)JS"
+R"JS(function bitree(p){
   const links=new Map(), link=(a,b)=>{ if(a===b) return; if(!links.has(a)) links.set(a,new Map()); links.get(a).set(b,(links.get(a).get(b)||0)+1); };
   p.canvases.forEach(c=>c.edges.forEach(e=>{ const a=c.tables[e[0]],b=c.tables[e[1]]; if(a&&b){ link(a,b); link(b,a); } }));
   p.wires.forEach(w=>{ const a=p.canvases[w[0]]&&p.canvases[w[0]].tables[w[1]], b=p.canvases[w[2]]&&p.canvases[w[2]].tables[w[3]]; if(a&&b){ link(a,b); link(b,a); } });
@@ -438,7 +439,8 @@ function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+
   if(s.budKey===key) kitsOf(p).forEach(g=>{ const b=s.buds.find(x=>x.g.kit&&x.g.key===g.key); if(b){ b.g.kit=g.kit; b.name=kitName(g.kit,b.called); } });
   if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
 // `peer`: the run this one is compared with, or null. `grad`: coloured by the work gradient instead of by traffic.
-function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
+)JS"
+R"JS(function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
   const say=text=>{ const d=document.createElement('div'); d.textContent=text; d.style.padding='12px'; return d; };
   if(!metered(p)) return say('This run has no edge readings. Turn the edge meter on in the running graph, then reload this page.');
   if(peer) pathsOf(peer);
