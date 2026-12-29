@@ -1742,7 +1742,8 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if(!readers.empty()) {
         word(readers.front(),"Joystick Reader board");
         const auto io=word(readers.front(),"Game I/O board");
-        head_stream(h,canvas,"Native head wheel",device_port(h,head_wheel_port),sizeof(double),false,false);
+        head_stream(h,wired ? input.canvas : canvas,"Native head wheel",device_port(h,head_wheel_port),
+                    sizeof(double),false,false);
         if (!wired)
             h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
     }
@@ -2156,6 +2157,23 @@ void wire_native_head_hand(HouseBuild& h, const std::string& control_board) {
     const auto receiver = wired ? wired_head_input(h) + "/wired input" :
         word(dishes.empty()?masts.front():dishes.front(),"A/V antenna") + "/receiver";
     const bool through_desk = !control_board.empty();
+    auto leads=h.lines_of("map_wired_hand_lead");
+    if (!leads.empty()) {
+        if (!through_desk || leads.size()!=2)
+            throw std::runtime_error("Native hand ribbons require the fitted Automator and two leads");
+        const auto game=owner_of(wired_head_input(h))+"/";
+        const auto automator=owner_of(control_board)+"/";
+        std::set<std::string> directions;
+        for (auto& line : leads) {
+            const auto direction=word(line,"native hand lead");
+            const auto from=word(line,"native hand originating connector");
+            const auto to=word(line,"native hand receiving connector");
+            if (!directions.insert(direction).second ||
+                !((direction=="device" && from.starts_with(game) && to.starts_with(automator)) ||
+                  (direction=="admitted" && from.starts_with(automator) && to.starts_with(game))))
+                throw std::runtime_error("Native hand ribbon does not connect the fitted Game I/O and Automator");
+        }
+    }
     const std::string desk = "@" + control_board + ".control_desk:";
     std::string input="@Native head input.tcp_byte_stream:receive";
     const auto input_wire=cable_text(sizeof(NodusShellInputV2),16);

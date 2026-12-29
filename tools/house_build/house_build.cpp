@@ -862,7 +862,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber", "map_phong_target_fps",
-        "map_cable", "map_joystick_reader", "map_av_dish", "map_wired_head", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
+        "map_cable", "map_joystick_reader", "map_av_dish", "map_wired_head", "map_wired_hand_lead", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf", "map_place", "map_placement_bounds", "map_inventory_board", "inventory_part", "inventory_portable",
         "map_hidden_pose",
         "map_blank_service_rack", "map_blank_power", "map_surface", "map_spawn",
@@ -879,6 +879,8 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         throw std::runtime_error("A blank map needs one support surface and one Walk / Collide board");
 
     const bool wired = build.has("map_wired_head");
+    if (!wired && build.has("map_wired_hand_lead"))
+        throw std::runtime_error("Native hand ribbons require a wired head");
     if (wired && (build.lines.count("map_wired_head") != 1 || !build.has("map_native_head_peer") ||
                   !build.has("map_blank_service_rack") || build.has("map_av_dish")))
         throw std::runtime_error("A Blank wired head needs its fitted service rack and a native peer");
