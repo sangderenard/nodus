@@ -4996,6 +4996,14 @@ struct TimingObservation {
                         t.flags |= timing_table_python_callout;
                     if ((caps & ToolCaps::GpuWork) != ToolCaps::None)
                         t.flags |= timing_table_gpu_work;
+                    if ((caps & ToolCaps::Capsule) != ToolCaps::None)
+                        t.flags |= timing_table_capsule;
+                    if ((caps & ToolCaps::CapsuleDormant) != ToolCaps::None)
+                        t.flags |= timing_table_capsule_dormant;
+                    if ((caps & ToolCaps::CapsuleWaking) != ToolCaps::None)
+                        t.flags |= timing_table_capsule_waking;
+                    if ((caps & ToolCaps::CapsuleFailed) != ToolCaps::None)
+                        t.flags |= timing_table_capsule_failed;
                 }
                 if (canvas_holder(row.name)) {
                     if (auto* nested = static_cast<NodusHeadlessGraph*>(gp_canvas_row_nested_canvas(g->ctx, m, r))) {

@@ -34,6 +34,10 @@ enum TimingTableFlag : uint32_t {
     timing_table_gpu_work = 64,  // a bound shader, GPU worker, or fused unit with declared GPU work
     timing_table_python_callout = 32,   // an installed native row declares Python execution
     timing_table_joinable = 8,   // its rows, source at hand, can be compiled into one row with others (graph_cluster.h)
+    timing_table_capsule = 256,
+    timing_table_capsule_dormant = 512,
+    timing_table_capsule_waking = 1024,
+    timing_table_capsule_failed = 2048,
 };
 
 struct TimingHeader {

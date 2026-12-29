@@ -396,6 +396,15 @@ function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.get
   const slept=now=>calm?1:settle((now-kept.sleep)/2200), centre=(root.own?root.own[0].ball:ORIGIN).c, placed=(t,x)=>{ const d=kept.shape.deep(t), k=slept(overlay.now||performance.now()); return d?inward(x,d===2?1:d===3?k:1-k):x.p; };
   const gpuTables=new Set(p.all.filter(t=>t.gpuWork));
   for(const e of paths) if(e.plugged&&e.ssbo){ gpuTables.add(e.a); gpuTables.add(e.b); }
+  const capsules=capsuleSpheres(p,lay,buds);
+  const capsuleFor=new Map(capsules.map(c=>[c.t,c]));
+  const previousCapsules=kept.capsules||new Map(), capsuleTime=performance.now();
+  const closure=(c,now)=>{ if(calm)return c.to; const fraction=Math.min(1,Math.max(0,(now-c.at)/800));
+    return c.from+(c.to-c.from)*settle(fraction); };
+  kept.capsules=new Map(capsules.map(({t})=>{
+    const old=previousCapsules.get(t.key), to=t.capsule==='dormant'?1:0;
+    return [t.key,old&&old.to===to?old:{at:capsuleTime,from:old?closure(old,capsuleTime):0,to}];
+  }));
   const glassTables=p.all.filter(t=>(t.python||t.pythonCallout||gpuTables.has(t))&&lay.leaf.has(t.key));
   let focus=null; const inFocus=e=>!focus||(focus.path?focus.path===e:focus.table?e.a===focus.table||e.b===focus.table:focus.set.has(e));
   function light(){ paths.forEach((e,i)=>lit.fill((inFocus(e)?1:.06)*(typeof realDim==='function'?realDim(p,e):1),i*per,(i+1)*per)); scene.lit(lit); stale=true; }
@@ -414,6 +423,11 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     const label=(text,x,y,strong,keep)=>{ n2.font=(strong?'600 12px':'11px')+' system-ui,sans-serif'; const tw=n2.measureText(text).width; x=Math.max(3,Math.min(w-tw-3,strong?x-tw/2:x));
       const taken=()=>used.some(u=>Math.abs(u[1]-y)<15&&x<u[0]+u[2]+5&&u[0]<x+tw+5);
       if(keep) for(let up=0;up<32&&taken();up++) y-=17; if(taken()) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
+    for(const {t,center,radius} of capsules){
+      const [x,y,z]=seen(center), r=radius*cam.r*EYE/(EYE-z), closed=closure(kept.capsules.get(t.key),overlay.now||performance.now());
+      paintSphere(o2,x,y,r,STEEL.join(','),.19);
+      paintSphere(o2,x,y,r*.985,'155,105,70',.86*closed);
+    }
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(placed(t,x)); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
     const nuclei=new Map();
     dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const n=lay.leaf.get(t.key);
@@ -431,12 +445,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     };
     cores.map(o=>[o,seen(o.c)]).sort((a,b)=>a[1][2]-b[1][2]).forEach(([o,q])=>{
       const v=coresTo.get(o.key), at=k=>v[k]+(v[k+6]-v[k])*share, r=at(0)*cam.r*EYE/(EYE-q[2]), a=(.1+.55*at(4))*(focus?.5:1);
-      const ink=[1,2,3].map(k=>Math.round(36+219*at(k))).join(','), shell=front=>{
-        const g=o2.createRadialGradient(q[0]-r*.12,q[1]-r*.14,0,q[0],q[1],r);
-        [[0,.2],[.55,.26],[.82,.5],[.95,1],[1,0]].forEach(([d,f])=>{ const opacity=a*f, face=opacity*.55;
-          g.addColorStop(d,'rgba('+ink+','+(front?face:(opacity-face)/(1-face)).toFixed(3)+')'); });
-        o2.fillStyle=g; o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.fill();
-      };
+      const ink=[1,2,3].map(k=>Math.round(36+219*at(k))).join(','), shell=front=>paintSphere(o2,q[0],q[1],r,ink,a,front);
       // Paint the far side of the glass, the nucleus in depth order, then the near side.
       shell(false);
       o2.save(); o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.clip();
@@ -448,7 +457,8 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     for(const ball of nuclei.keys()) if(ball.sliceBand) drawNucleus(ball);
     dots.forEach(([t,q])=>{ const v=dotsTo.get(t.key), n=lay.leaf.get(t.key);
       if(n.core) return;
-      const r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
+      const capsule=kept.capsules.get(t.key), scale=capsule?1-.78*closure(capsule,overlay.now||performance.now()):1;
+      const r=(Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share))*scale;
       n2.fillStyle='rgba('+(grad?grad.of.has(t)?mix(grad.of.get(t).x,RAINBOW):IDLE:mix(v[0]+(v[2]-v[0])*share,COST)).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     if(!focus&&NAMES.roots) cores.forEach(o=>{ if(cam.r>150) { label(o.name,o.seen[0],o.seen[1]+12,true,false); if(o.stack.all) label(o.stack.name,o.seen[0],o.seen[1]+29,true,false); } });
     // Mirrored tables, and each bud's own words.
@@ -588,8 +598,13 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();
   const f=kept.focus, e=f&&f.path&&p.pathBy[f.path], t=f&&f.table&&p.byKey[f.table]; look3(); focus=e?{path:e}:t?{table:t}:null; light(); tell(); editor(); if(!focus&&find.value) search();
   let last=0; (function frame(now){ if(ui.gl.isContextLost()) return; if(!calm&&!kept.over&&!kept.held&&last){ view.yaw+=Math.min(.1,(now-last)/1000)*.05; look3(); } last=now;
-    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now; const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); const phase=calm?0:(now/1000)%(2*Math.PI); scene.draw(w,H,dpr,cam,tween,[...centre,inn],phase);
-    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm});
+    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now;
+    for(const {t} of capsules){ const c=kept.capsules.get(t.key), closed=closure(c,now); if(c.last!==closed){c.last=closed; stale=true;} }
+    const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); const phase=calm?0:(now/1000)%(2*Math.PI); scene.draw(w,H,dpr,cam,tween,[...centre,inn],phase);
+    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1],b=>{
+      const capsule=capsuleFor.get(b.g.unit);
+      return capsule?[...capsule.center,closure(kept.capsules.get(capsule.t.key),now)]:[0,0,0,0];
+    }); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm});
     const glass=[];
     for(const table of glassTables) {
       const [x,y]=seen(placed(table,lay.leaf.get(table.key))), opacity=table.paused ? .44 : 1;
@@ -612,6 +627,6 @@ function gradLegend(p){ const g=gradient(p), even=gradeBy()==='even'; return 'Wo
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+
-    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake. The ring around it is one tick\'s sixtieth of a second: what its tables hold the tick for is stacked along it, the largest first; past once round, in red, it cannot keep 60. Tables on their own clock are not on it. The nucleus inside it is the roots, each canvas\'s one way in and out; a <span style="color:#6096eb">blue</span> one belongs to a canvas that only hands on what it is given.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(STEEL)+'">Steel bands</span>: one unit stands for them; a <span style="color:'+css(STEEL)+'">steel shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+(p.all.some(t=>t.python||t.pythonCallout)?' Blue and yellow spheres: Python rows or callouts.':'')+(p.all.some(t=>t.gpuWork)||e.some(x=>x.ssbo)?' Rainbow spheres: GPU rows and SSBO endpoints. A rainbow band marks SSBO storage.':'')+lookingText(p); }
+    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake. The ring around it is one tick\'s sixtieth of a second: what its tables hold the tick for is stacked along it, the largest first; past once round, in red, it cannot keep 60. Tables on their own clock are not on it. The nucleus inside it is the roots, each canvas\'s one way in and out; a <span style="color:#6096eb">blue</span> one belongs to a canvas that only hands on what it is given.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(STEEL)+'">Steel bands</span>: one unit stands for them; a <span style="color:'+css(STEEL)+'">steel shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+(p.all.some(t=>t.python||t.pythonCallout)?' Blue and yellow spheres: Python rows or callouts.':'')+(p.all.some(t=>t.gpuWork)||e.some(x=>x.ssbo)?' Rainbow spheres: GPU rows and SSBO endpoints. A rainbow band marks SSBO storage.':'')+(p.all.some(t=>t.capsule)?' Thin brown shells mark dormant console tables.':'')+lookingText(p); }
 )JS";
 }  // namespace house_load

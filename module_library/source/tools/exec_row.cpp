@@ -26,8 +26,8 @@
 // wait, so the answers stay in order, and the host log says so once for that span, however often the row is ticked.
 //
 // Settings are the tool's own saved state (exec_row.h), read from ToolInitContext::serialized_path.
-// Windows only, as exec_pipe.h is.
 #include "exec_row.h"
+#include "encapsidation.h"
 
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -72,6 +72,7 @@ public:
     }
 
     void shutdown() override {
+        capsule_.reset();
         waiting_.reset();
         working_.clear();
         queued_.clear();
@@ -82,16 +83,28 @@ public:
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
 
-    int32_t port_count() const override { return settings_.stream ? 1 : 2; }
+    ToolCaps caps() const override { return capsule_caps_.load(std::memory_order_relaxed); }
+    int32_t row_port_count() const override { return settings_.capsule_bytes ? 2 : 0; }
+    ToolRowPort row_port(int32_t i) const override {
+        if (settings_.capsule_bytes && (i == 0 || i == 1))
+            return {i == 0 ? ToolPortKind::Argument : ToolPortKind::Return,
+                    float(i), .5f, i == 0 ? "turn" : "result", settings_.capsule_bytes};
+        return {};
+    }
+    int32_t port_count() const override { return settings_.capsule_bytes ? 0 : settings_.stream ? 1 : 2; }
     ToolPortSpec port_spec(int32_t idx) const override {
         if (idx == 0) return {ToolPortKind::Argument, 1};
         if (idx == 1 && !settings_.stream) return {ToolPortKind::Return, 1};
         return {};
     }
 
-    bool serialize(OutputArchive& out) const override { return nodus::exec::write_settings(out, settings_); }
+    bool serialize(OutputArchive& out) const override {
+        // The host declaration is the authority for which executable may run.
+        return settings_.capsule_bytes ? true : nodus::exec::write_settings(out, settings_);
+    }
 
     bool deserialize(InputArchive& in) override {
+        if (settings_.capsule_bytes) return false;
         nodus::exec::RowSettings read;
         if (!nodus::exec::read_settings(in, read)) return false;
         configure(std::move(read));
@@ -103,10 +116,24 @@ public:
         shutdown();
         settings_ = std::move(settings);
         refused_.clear();
-        keep_one_waiting();
+        capsule_caps_.store(ToolCaps::None, std::memory_order_relaxed);
+        if (settings_.capsule_bytes) {
+            if (nodus::exec::row_program(settings_, capsule_program_, refused_)) {
+                capsule_ = std::make_unique<nodus::exec::Encapsidation>();
+                capsule_caps_.store(ToolCaps::Capsule | ToolCaps::CapsuleDormant, std::memory_order_relaxed);
+            } else {
+                capsule_caps_.store(ToolCaps::Capsule | ToolCaps::CapsuleFailed, std::memory_order_relaxed);
+                report(refused_);
+            }
+        } else keep_one_waiting();
     }
 
     void execute_stack(ToolStackContext& ctx) override {
+        if (settings_.capsule_bytes) {
+            if (capsule_) execute_capsule(ctx);
+            else ctx.succeeded = false;
+            return;
+        }
         if (!ctx.stack.raw) return;
         if (settings_.stream) { execute_stream(ctx); return; }
         RawStackFrame& frame = *ctx.stack.raw;
@@ -140,6 +167,39 @@ public:
     }
 
 private:
+    void execute_capsule(ToolStackContext& ctx) {
+        const auto* ports = ctx.row_ports;
+        if (!ports || !ports->consume || !ports->publish) { ctx.succeeded = false; return; }
+        const size_t size = settings_.capsule_bytes;
+        using Capsule = nodus::exec::Encapsidation;
+        const auto now = Capsule::Clock::now();
+        const Capsule::Timing timing{settings_.capsule_fast_ms, settings_.capsule_slow_ms, settings_.capsule_idle_ms};
+        if (const auto* answer = capsule_->reply(size); answer && ports->publish(ports->host, 1, answer->data(), answer->size()))
+            capsule_->delivered();
+        if (capsule_->wants_input()) {
+            input_.resize(size);
+            size_t used = 0;
+            if (ports->consume(ports->host, 0, input_.data(), size, &used)) {
+                if (used != size) { report("capsule input does not match its fixed frame"); ctx.succeeded = false; return; }
+                capsule_->accept(input_, now, timing);
+            }
+        }
+        capsule_->poll(capsule_program_, size, timing, now);
+        auto caps = ToolCaps::Capsule;
+        switch (capsule_->state()) {
+        case Capsule::State::Dormant: caps = caps | ToolCaps::CapsuleDormant; break;
+        case Capsule::State::Waking: caps = caps | ToolCaps::CapsuleWaking; break;
+        case Capsule::State::Failed:
+            if ((capsule_caps_.load(std::memory_order_relaxed) & ToolCaps::CapsuleFailed) == ToolCaps::None)
+                report(capsule_->error());
+            caps = caps | ToolCaps::CapsuleFailed;
+            ctx.succeeded = false;
+            break;
+        default: break;
+        }
+        capsule_caps_.store(caps, std::memory_order_relaxed);
+    }
+
     struct Work {
         std::unique_ptr<nodus::exec::Child> child;
         std::string out;
@@ -256,6 +316,10 @@ private:
     }
 
     nodus::exec::RowSettings settings_;
+    nodus::exec::Program capsule_program_;
+    std::unique_ptr<nodus::exec::Encapsidation> capsule_;
+    std::atomic<ToolCaps> capsule_caps_{ToolCaps::None};
+    std::string input_;
     std::unique_ptr<nodus::exec::Child> waiting_;
     std::deque<std::string> queued_;     // spans that arrived while most_at_once children were working
     std::deque<Work> working_;           // oldest first

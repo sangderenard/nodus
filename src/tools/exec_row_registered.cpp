@@ -9,8 +9,6 @@
 //
 // A declaration the rules refuse (Git, a working directory inside the core, no declared core) is not registered, and
 // the reason is said once on the error stream; a canvas that names it then reports a row with no registered tool.
-#if defined(_WIN32)
-
 #define NODUS_PLUGIN_COMPOSITE 1
 #define NODUS_PLUGIN_FACTORY_NAME nodus_exec_row_create
 #define NODUS_PLUGIN_DESTROY_NAME nodus_exec_row_destroy
@@ -76,5 +74,3 @@ struct DeclaredExecRows {
 const DeclaredExecRows g_declared_exec_rows;
 
 } // namespace
-
-#endif // _WIN32

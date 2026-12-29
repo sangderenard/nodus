@@ -232,6 +232,10 @@ struct GraphDump {
                 (t.flags & timing_table_python ? ",\"python\":true" : "") +
                 (t.flags & timing_table_python_callout ? ",\"pythonCallout\":true" : "") +
                 (t.flags & timing_table_gpu_work ? ",\"gpuWork\":true" : "") +
+                (t.flags & timing_table_capsule ? ",\"capsule\":" + json_text(
+                    t.flags & timing_table_capsule_failed ? "failed" :
+                    t.flags & timing_table_capsule_waking ? "waking" :
+                    t.flags & timing_table_capsule_dormant ? "dormant" : "running") : "") +
                 ",\"rows\":[" + rows + "],\"kids\":[" + kids[size_t(t.canvas)][size_t(t.module)] + "]}");
         }
         // With the edge meter on, each edge and wire also carries [contact from, contact to, readings]; a page without

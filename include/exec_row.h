@@ -24,6 +24,11 @@
 //   most 2                             children working at once (2 when left out)
 //   mode stream                        keep one child's stdin open across spans; no return tensor
 //   queue_bytes 1048576                maximum pending input bytes in stream mode
+//   capsule 1624 20 180 1800           fixed turn bytes, fast/slow periods and idle timeout (ms)
+//
+// Capsule rows are opt-in. Connect the turn and result pins to lossless raw
+// FIFOs of the width reported by tools/compile_table_console.py. Schedule the
+// row on ordinary ticks so it can deliver completed turns and retire the worker.
 //
 // Blank lines and lines that start with '#' are skipped. Anything else stops the reading with the line named.
 #pragma once
@@ -33,6 +38,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -66,6 +72,7 @@ struct RowSettings {
     uint32_t most_at_once = 2;            // children working at the same time; further spans wait their turn in order
     bool stream = false;                   // one child receives successive spans without stdin EOF
     uint32_t queue_bytes = 1u << 20;      // bounded pending input for a streaming child
+    uint32_t capsule_bytes = 0, capsule_fast_ms = 0, capsule_slow_ms = 0, capsule_idle_ms = 0;
 };
 
 inline bool write_string(OutputArchive& out, const std::string& text) {
@@ -169,6 +176,20 @@ inline bool read_declared_rows(const std::string& path, std::vector<DeclaredRow>
         else if (key == "program") row.settings.program = value;
         else if (key == "argument") row.settings.arguments.push_back(value);
         else if (key == "directory") row.settings.working_dir = value;
+        else if (key == "capsule") {
+            std::istringstream fields(value);
+            uint64_t bytes, fast, slow, idle;
+            std::string extra;
+            if (!(fields >> bytes >> fast >> slow >> idle) || (fields >> extra) ||
+                !bytes || bytes > (64u << 20) || !fast || fast > slow || slow > idle || idle > 3600000) {
+                why = where + "'capsule' needs frame bytes, fast period, slow period and idle timeout (in ms)";
+                return false;
+            }
+            row.settings.capsule_bytes = uint32_t(bytes);
+            row.settings.capsule_fast_ms = uint32_t(fast);
+            row.settings.capsule_slow_ms = uint32_t(slow);
+            row.settings.capsule_idle_ms = uint32_t(idle);
+        }
         else if (key == "mode") {
             if (value != "span" && value != "stream") { why = where + "'mode' is span or stream"; return false; }
             row.settings.stream = value == "stream";
@@ -187,6 +208,12 @@ inline bool read_declared_rows(const std::string& path, std::vector<DeclaredRow>
             if (!end || *end != '\0' || most == 0 || most > 64) { why = where + "'most' is a count from 1 to 64"; return false; }
             row.settings.most_at_once = static_cast<uint32_t>(most);
         } else { why = where + "'" + key + "' is not a declaration"; return false; }
+    }
+    for (const auto& row : read) {
+        if (row.settings.capsule_bytes && row.settings.stream) {
+            why = row.id + ": a capsule owns its console reply stream";
+            return false;
+        }
     }
     rows = std::move(read);
     return true;
