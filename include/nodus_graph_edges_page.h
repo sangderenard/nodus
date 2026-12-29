@@ -250,6 +250,59 @@ const NODE_GLASS_VS=`)JS"
 R"JS(`, NODE_GLASS_FS=`precision highp float; )JS"
 #include "nodus_graph_node_glass_fs.inc"
 R"JS(`;
+)JS"
+#include "nodus_graph_unit_test_shaders.inc"
+R"JS(
+// The original Unit Test material takes the 16 x 8 depth field from its
+// authored Posed Triangle generator. The capsid is a separate transparent pass.
+function unitTestScene(gl,build){
+  const link=(fragment,names)=>{
+    const id=gl.createProgram();
+    gl.attachShader(id,build(gl.VERTEX_SHADER,UNIT_TEST_VERTEX));
+    gl.attachShader(id,build(gl.FRAGMENT_SHADER,fragment));
+    gl.linkProgram(id);
+    if(!gl.getProgramParameter(id,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(id));
+    return {id,at:gl.getAttribLocation(id,'position'),
+            u:Object.fromEntries(names.map(name=>[name,gl.getUniformLocation(id,name)]))};
+  };
+  const material=link(UNIT_TEST_FRAGMENT,['size','center','scale','turn','depth']);
+  const shell=link(UNIT_TEST_CAPSID,['origin','radius','closure']);
+  const vertices=gl.createBuffer(), texture=gl.createTexture();
+  gl.bindBuffer(gl.ARRAY_BUFFER,vertices);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  let last=null;
+  const draw=({id,at,u},set)=>{
+    gl.useProgram(id); set(u);
+    gl.bindBuffer(gl.ARRAY_BUFFER,vertices);
+    gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at,2,gl.FLOAT,false,0,0);
+    gl.drawArrays(gl.TRIANGLES,0,3); gl.disableVertexAttribArray(at);
+  };
+  // The source ray tracer uses an eye at 3.4 and an object radius of 1.055.
+  const projection=3.4*1.055/Math.sqrt(3.4**2-1.055**2);
+  return (sample,x,y,r,closed,turn,dpr)=>{
+    if(r<=0) return;
+    const cx=x*dpr, cy=gl.drawingBufferHeight-y*dpr, radius=r*dpr;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texture);
+    if(sample!==last){
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.LUMINANCE,16,8,0,gl.LUMINANCE,gl.UNSIGNED_BYTE,sample);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+      last=sample;
+    }
+    draw(material,u=>{
+      gl.uniform2f(u.size,gl.drawingBufferWidth,gl.drawingBufferHeight);
+      gl.uniform2f(u.center,cx,gl.drawingBufferHeight-cy);
+      gl.uniform1f(u.scale,radius*(1-.10*closed)/projection);
+      gl.uniformMatrix3fv(u.turn,false,turn); gl.uniform1i(u.depth,0);
+    });
+    if(closed>0) draw(shell,u=>{
+      gl.uniform2f(u.origin,cx,cy); gl.uniform1f(u.radius,radius*.985);
+      gl.uniform1f(u.closure,closed);
+    });
+  };
+}
 function nodeGlassScene(gl, build) {
   const prog=gl.createProgram();
   gl.attachShader(prog,build(gl.VERTEX_SHADER,NODE_GLASS_VS));
@@ -293,9 +346,9 @@ function edgeScene(gl){ const build=(type,text)=>{ const s=gl.createShader(type)
   const buffer=(floats,parts)=>{ const b=gl.createBuffer(), at=parts.map(([k,n,o])=>[gl.getAttribLocation(prog,k),n,o]);
     return {use(){ gl.bindBuffer(gl.ARRAY_BUFFER,b); at.forEach(([k,n,o])=>{ gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k,n,gl.FLOAT,false,floats*4,o*4); }); }, set(v,use){ gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,v,use); }}; };
   const shape=buffer(9,[['p',3,0],['t',3,3],['way',3,6]]), carried=buffer(FLOW,[['look0',4,0],['look1',4,4],['beat',3,8],['flag',4,11]]), lit=buffer(1,[['lit',1,0]]);
-  const index=gl.createBuffer(), buds=budScene(gl,build); let count=0;
+  const index=gl.createBuffer(), buds=budScene(gl,build); let count=0, unitTest;
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-  return { buds, glass:nodeGlassScene(gl,build), shape(v,i){ shape.set(v,gl.STATIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
+  return { buds, glass:nodeGlassScene(gl,build), unitTest(...args){ (unitTest??=unitTestScene(gl,build))(...args); }, shape(v,i){ shape.set(v,gl.STATIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
     carried(v){ carried.set(v,gl.DYNAMIC_DRAW); }, lit(v){ lit.set(v,gl.DYNAMIC_DRAW); },
     draw(w,h,dpr,cam,tween,rest,phase){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.useProgram(prog); shape.use(); carried.use(); lit.use(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
       gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform3fv(uni.tween,tween); gl.uniform4fv(uni.rest,rest); gl.uniform2f(uni.motion,phase,0); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
@@ -316,6 +369,28 @@ function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createEle
   u.list=make('div','overflow:auto;background:#151518',u.holder); const bar=make('div','position:sticky;top:0;background:#1d1d22;padding:6px;display:flex;gap:6px',u.list);
   u.find=make('input','flex:1;min-width:0;background:#222;color:#ddd;border:1px solid #444;padding:3px 6px',bar); u.find.placeholder='Find a table';
   u.sort=make('select','background:#222;color:#ddd;border:1px solid #444',bar); u.rows=make('table','width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums',u.list);
+  u.unitTest=make('div','padding:6px;color:#ddd;font:12px system-ui',u.list); u.unitTest.hidden=true;
+  u.list.insertBefore(u.unitTest,u.rows);
+  const label=make('label','display:block',u.unitTest); label.textContent='Unit Test depth';
+  const file=make('input','display:block;max-width:100%',label); file.type='file'; file.accept='.json,application/json';
+  u.unitTarget=make('select','max-width:100%',u.unitTest); u.unitTarget.setAttribute('aria-label','Unit Test console table');
+  const clear=make('button','margin:0 5px',u.unitTest); clear.textContent='Clear';
+  const status=make('span','',u.unitTest); status.setAttribute('role','status');
+  file.onchange=async()=>{
+    const selected=file.files[0];
+    if(!selected) return;
+    try {
+      if(selected.size>65536) throw new Error('Choose a Unit Test depth JSON file.');
+      const input=JSON.parse(await selected.text()), values=input?.stage==='prepared'?input.depth?.flat():input;
+      if(file.files[0]!==selected) return;
+      if(!Array.isArray(values)||values.length!==128||values.some(v=>!Number.isInteger(v)||v<0||v>255))
+        throw new Error('Unit Test depth requires 128 values from 0 to 255.');
+      u.unitDepth=Uint8Array.from(values); status.textContent='Recorded depth';
+    } catch(error){ if(file.files[0]===selected){ u.unitDepth=null; status.textContent=error.message; } }
+    u.refreshUnitTest?.();
+  };
+  clear.onclick=()=>{ file.value=''; u.unitDepth=null; status.textContent=''; u.refreshUnitTest?.(); };
+  u.unitTarget.onchange=()=>u.refreshUnitTest?.();
   u.edit=make('div','position:absolute;left:10px;bottom:10px;display:none;gap:10px;align-items:center;flex-wrap:wrap;max-width:calc(100% - 40px);background:rgba(27,27,33,.94);border:1px solid #555;padding:8px 10px;font:12px system-ui;cursor:default',u.stage);
   ['pointerdown','pointerup','pointermove','wheel'].forEach(k=>u.edit.addEventListener(k,v=>v.stopPropagation()));
   const gl=u.paths.getContext('webgl',{alpha:true,premultipliedAlpha:true,antialias:true}); u.scene=gl&&edgeScene(gl); u.gl=gl; return u; }
@@ -398,6 +473,11 @@ function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.get
   for(const e of paths) if(e.plugged&&e.ssbo){ gpuTables.add(e.a); gpuTables.add(e.b); }
   const capsules=capsuleSpheres(p,lay,buds);
   const capsuleFor=new Map(capsules.map(c=>[c.t,c]));
+  const unitTarget=ui.unitTarget.value;
+  ui.unitTest.hidden=!capsules.length;
+  ui.unitTarget.replaceChildren(...capsules.map(({t})=>new Option(t.name,t.key)));
+  if(capsules.some(({t})=>t.key===unitTarget)) ui.unitTarget.value=unitTarget;
+  ui.refreshUnitTest=()=>{ stale=true; };
   const previousCapsules=kept.capsules||new Map(), capsuleTime=performance.now();
   const closure=(c,now)=>{ if(calm)return c.to; const fraction=Math.min(1,Math.max(0,(now-c.at)/800));
     return c.from+(c.to-c.from)*settle(fraction); };
@@ -426,7 +506,7 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     for(const {t,center,radius} of capsules){
       const [x,y,z]=seen(center), r=radius*cam.r*EYE/(EYE-z), closed=closure(kept.capsules.get(t.key),overlay.now||performance.now());
       paintSphere(o2,x,y,r,STEEL.join(','),.19);
-      paintSphere(o2,x,y,r*.985,'155,105,70',.86*closed);
+      if(!ui.unitDepth||ui.unitTarget.value!==t.key) paintSphere(o2,x,y,r*.985,'155,105,70',.86*closed);
     }
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(placed(t,x)); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
     const nuclei=new Map();
@@ -612,6 +692,13 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
       if(table.python||table.pythonCallout) glass.push([x,y,table.pythonCallout?13:10,opacity,0]);
     }
     scene.glass(w,H,phase,glass);
+    if(ui.unitDepth){
+      const capsule=capsules.find(({t})=>t.key===ui.unitTarget.value);
+      if(capsule){
+        const [x,y,z]=seen(capsule.center), radius=capsule.radius*cam.r*EYE/(EYE-z);
+        scene.unitTest(ui.unitDepth,x,y,radius,closure(kept.capsules.get(capsule.t.key),now),cam.turn,dpr);
+      }
+    }
     edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 const gradeBy=()=>{ let by='even'; try{ by=localStorage.getItem('graph gradient')||by; }catch(e){} return by==='time'?'time':'even'; };
