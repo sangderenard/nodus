@@ -32,7 +32,7 @@ function port(t,c){ const row=c>=20000?Math.min(Math.max(0,(t.rows||[]).length-1
 function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
   const add=(a,b,ca,cb,r,wire,canvas,index,plugged=1,link=false)=>{ if(!a||!b||!r) return; const run=(a.inst||b.inst||p).run||0, per=v=>run>0?v/run:0;
     let key=a.key+'|'+ca+'>'+b.key+'|'+cb; count[key]=(count[key]||0)+1; if(count[key]>1) key+='#'+count[key];
-    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),unread:!!(r[0]&8),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
+    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),unread:!!(r[0]&8),ssbo:!!(r[0]&16),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
       dropped:r[6],mean:r[7],full:r[8],now:r[9],slots:r[10],keep:r[11],change:r[12],empty:r[13],delay:r[14],
       turns:r[15]||0,several:r[16]||0,left:r[17]||0,found:r[18]||0,taken:r[19]||0,most:r[20]||0,
       pps:per(r[2]),bps:per(r[4]),
@@ -88,7 +88,7 @@ function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) ret
     const prior=joined.get(left);
     if(prior?.has(right)||joined.get(right)?.has(left)) return;
     const lay=(from,to,packets,bytes,refused,dropped,metered=true)=>{
-      if(!from||!to)return false;
+      if(!from||!to||(from[0]===to[0]&&from[1]===to[1]))return false;
       p.crossing.push([from[0],to[0],from[1],to[1],[metered?3:1,metered?1:0,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]);
       return true;
     };
@@ -104,7 +104,8 @@ function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) ret
   };
   const collect=(graph,root)=>{
     for(const link of graph.connections||[]){
-      if(!root?.tables[link.table]||(link.role!==1&&link.role!==2)) continue;
+      if(!root?.tables[link.table]||(link.role!==1&&link.role!==2)||
+         !/^[0-9a-f]{32}$/.test(link.connection)||/^0+$/.test(link.connection)) continue;
       if(!connections.has(link.connection)) connections.set(link.connection,[]);
       connections.get(link.connection).push({root,...link});
     }
@@ -129,7 +130,8 @@ function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) ret
   p.unmatchedLinks=[];
   for(const candidates of connections.values()){
     const host=candidates.find(x=>x.role===1), dialer=candidates.find(x=>x.role===2);
-    if(host&&dialer&&host.root!==dialer.root) connect(host.root,host.table,dialer.root,dialer.table,host.counts,true);
+    if(host&&dialer&&(host.root!==dialer.root||host.table!==dialer.table))
+      connect(host.root,host.table,dialer.root,dialer.table,host.counts,true);
     else for(const end of candidates) {
       const t=end.root.tables[end.table];
       if(!shown.has(t)) p.unmatchedLinks.push(t.name.replace(/ bulk send$/,''));
@@ -143,6 +145,7 @@ function bitree(p){
   const links=new Map(), link=(a,b)=>{ if(a===b) return; if(!links.has(a)) links.set(a,new Map()); links.get(a).set(b,(links.get(a).get(b)||0)+1); };
   p.canvases.forEach(c=>c.edges.forEach(e=>{ const a=c.tables[e[0]],b=c.tables[e[1]]; if(a&&b){ link(a,b); link(b,a); } }));
   p.wires.forEach(w=>{ const a=p.canvases[w[0]]&&p.canvases[w[0]].tables[w[1]], b=p.canvases[w[2]]&&p.canvases[w[2]].tables[w[3]]; if(a&&b){ link(a,b); link(b,a); } });
+  (p.crossing||[]).forEach(([a,b])=>{ link(a,b); link(b,a); });
   const leaves=n=>n.table?[n.table]:leaves(n.kids[0]).concat(n.kids.length>1?leaves(n.kids[1]):[]);
   function pair(items){ let nodes=items.map(n=>({n,set:leaves(n)}));
     while(nodes.length>1){ const owner=new Map(); nodes.forEach((x,i)=>x.set.forEach(t=>owner.set(t,i)));
@@ -157,7 +160,7 @@ function bitree(p){
       nodes=next; }
     return nodes.length?nodes[0].n:null; }
   const canvas=c=>{ const made=pair(c.tables.map(t=>{ const leaf={table:t}; const held=t.kids.map(k=>p.canvases[k]&&canvas(p.canvases[k])).filter(Boolean);
-      if(!held.length) return leaf; const inner=pair(held); inner.holder=t; return {kids:[leaf,inner]}; }));
+      if(!held.length) return leaf; const inner=pair(held); inner.holder=t; inner.stackSlice=!!t.supercanvasMember; inner.stackOrder=t.index; return {kids:[leaf,inner]}; }));
     if(made&&!made.table) made.canvas=c; return made; };
   if(!p.canvases.length) return null; if(!p.instances) return canvas(p.canvases[0]);
   // Each instance is a slice of its own, under its name, however few its tables.
@@ -166,7 +169,7 @@ function bitree(p){
 // Placed on a sphere. The leaves fill a band around its rim, each branch a patch of it, halved along its longer side, so
 // neighbours in the tree are neighbours both along the rim and across it. Inner branches lie nearer the middle.
 const BAND=.6;
-function place(root,axle=false){ let deep=1, base=0; const size=x=>x.size||(x.size=x.table?1:size(x.kids[0])+(x.kids[1]?size(x.kids[1]):0));
+function place(root){ let deep=1, base=0; const size=x=>x.size||(x.size=x.table?1:size(x.kids[0])+(x.kids[1]?size(x.kids[1]):0));
   (function walk(x,d,up){ x.up=up; x.depth=d; deep=Math.max(deep,d); if(x.kids) x.kids.forEach(k=>walk(k,d+1,x)); })(root,0,null); size(root);
   const leaf=new Map();
   function put(x,l0,l1,b0,b1){ const l=(l0+l1)/2,b=(b0+b1)/2,f=x.table?1:.9*Math.pow((x.depth-base)/Math.max(1,deep-base),.8);
@@ -181,15 +184,38 @@ function place(root,axle=false){ let deep=1, base=0; const size=x=>x.size||(x.si
   if(!own||own.length<2) all(root);
   else { const most=Math.max(...own.map(size)), R=own.map(x=>Math.max(.4,Math.sqrt(size(x)/most))), gap=.6, wide=Math.max(...R.slice(1)), turn=2*Math.PI/(own.length-1);
     const away=Math.max(R[0]+gap+wide,own.length>2?(wide+gap/2)/Math.sin(turn/2):0), at=own.map((x,i)=>i?[away*Math.cos(turn*(i-1)),away*Math.sin(turn*(i-1))]:[0,0]);
-    // Rotate the bands onto a common axis and flatten their thickness along it.
-    const thickness=.32;
-    if(axle) for(let i=1;i<at.length;i++) at[i]=[at[i-1][0]+thickness*(R[i-1]+R[i])+gap*.35,0];
-    const extent=(i,d)=>R[i]*(axle&&d===0?thickness:1);
+    const extent=i=>R[i];
     const lo=d=>Math.min(...at.map((c,i)=>c[d]-extent(i,d))), hi=d=>Math.max(...at.map((c,i)=>c[d]+extent(i,d))), fit=2/Math.max(hi(0)-lo(0),hi(1)-lo(1)), mid=[(hi(0)+lo(0))/2,(hi(1)+lo(1))/2];
     const spot=i=>[(at[i][0]-mid[0])*fit,(at[i][1]-mid[1])*fit,0];
     own.forEach((x,i)=>{ base=x.depth; all(x); const c=spot(i), r=R[i]*fit; x.ball={c,r};
-      (function pull(y){ y.on=x.ball; const [a,b,z]=y.p; y.p=(axle?[thickness*z,a,b]:y.p).map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
+      (function pull(y){ y.on=x.ball; y.p=y.p.map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
     (function join(x){ if(!x.apart) return; x.p=spot(0); x.kids.forEach(join); })(root); }
+  // Only real supercanvas children form a stack. Each child keeps the same
+  // band coordinates, offset along the normal to the band.
+  for(const instance of own||[root]){
+    const stack=[];
+    (function collect(x){ if(x.stackSlice){ stack.push(x); return; } (x.kids||[]).forEach(collect); })(instance);
+    if(!stack.length) continue;
+    stack.sort((a,b)=>a.stackOrder-b.stackOrder);
+    const {c,r}=instance.ball||{c:[0,0,0],r:1};
+    const radius=.72*r, span=Math.min(1.6, .36*(stack.length-1))*r;
+    const pitch=stack.length>1?span/(stack.length-1):0;
+    const latitude=pitch?Math.asin(pitch/(2*radius*(1+SHELL_OFF))):BAND;
+    const priorDeep=deep, priorBase=base;
+    stack.forEach((slice,i)=>{
+      base=slice.depth; deep=base;
+      (function extent(x){ deep=Math.max(deep,x.depth); (x.kids||[]).forEach(extent); })(slice);
+      put(slice,-Math.PI/2,1.5*Math.PI,-latitude,latitude);
+      const center=[c[0],c[1],c[2]+(stack.length>1?(i/(stack.length-1)-.5)*span:0)];
+      slice.ball={c:center,r:radius,sliceBand:latitude};
+      (function move(x){
+        x.on=slice.ball;
+        x.p=x.p.map((value,d)=>center[d]+radius*value);
+        (x.kids||[]).forEach(move);
+      })(slice);
+    });
+    deep=priorDeep; base=priorBase;
+  }
   return {root,leaf,n:leaf.size}; }
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], len=a=>Math.hypot(a[0],a[1],a[2])||1;
 // One path's curve: up its branch to where the two meet, down the other, pulled toward the straight line a little.
@@ -219,6 +245,36 @@ R"JS(`;
 const EDGE_FS=`precision highp float; )JS"
 #include "nodus_graph_edges_fs.inc"
 R"JS(`;
+const NODE_GLASS_VS=`)JS"
+#include "nodus_graph_node_glass_vs.inc"
+R"JS(`, NODE_GLASS_FS=`precision highp float; )JS"
+#include "nodus_graph_node_glass_fs.inc"
+R"JS(`;
+function nodeGlassScene(gl, build) {
+  const prog=gl.createProgram();
+  gl.attachShader(prog,build(gl.VERTEX_SHADER,NODE_GLASS_VS));
+  gl.attachShader(prog,build(gl.FRAGMENT_SHADER,NODE_GLASS_FS));
+  gl.linkProgram(prog);
+  if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  const buf=gl.createBuffer(), at=gl.getAttribLocation(prog,'position'), local=gl.getAttribLocation(prog,'local');
+  const strength=gl.getAttribLocation(prog,'strength'), rainbow=gl.getAttribLocation(prog,'rainbow');
+  const size=gl.getUniformLocation(prog,'size'), motion=gl.getUniformLocation(prog,'motion');
+  return (w,h,phase,dots)=>{
+    if(!dots.length) return;
+    const points=[];
+    for(const [x,y,r,opacity,spectrum] of dots) for(const [u,v] of [[-1,-1],[1,-1],[-1,1],[-1,1],[1,-1],[1,1]])
+      points.push(x+r*u,y+r*v,u,v,opacity,spectrum);
+    gl.useProgram(prog); gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(points),gl.STREAM_DRAW);
+    gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at,2,gl.FLOAT,false,24,0);
+    gl.enableVertexAttribArray(local); gl.vertexAttribPointer(local,2,gl.FLOAT,false,24,8);
+    gl.enableVertexAttribArray(strength); gl.vertexAttribPointer(strength,1,gl.FLOAT,false,24,16);
+    gl.enableVertexAttribArray(rainbow); gl.vertexAttribPointer(rainbow,1,gl.FLOAT,false,24,20);
+    gl.uniform2f(size,w,h); gl.uniform2f(motion,phase,0);
+    gl.drawArrays(gl.TRIANGLES,0,points.length/6);
+    for(const index of [at,local,strength,rainbow]) gl.disableVertexAttribArray(index);
+  };
+}
 // What a path carries, as the shader has it: its look before and after the last change (colour, width), its beat, its flags.
 const FLOW=15, EASE=1.2;   // seconds a change takes
 const tweenAt=s=>{ const k=Math.min(1,s/EASE); return [k*k*(3-2*k),s,EASE*(k*k*k-k*k*k*k/2)+Math.max(0,s-EASE)]; };
@@ -233,16 +289,16 @@ function edgeScene(gl){ const build=(type,text)=>{ const s=gl.createShader(type)
   if(!gl.getExtension('OES_element_index_uint')) throw new Error('This browser draws too few points at once.');
   const prog=gl.createProgram(); gl.attachShader(prog,build(gl.VERTEX_SHADER,EDGE_VS)); gl.attachShader(prog,build(gl.FRAGMENT_SHADER,EDGE_FS));
   gl.linkProgram(prog); if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog)); gl.useProgram(prog);
-  const uni={}; ['turn','view','size','tween','rest'].forEach(k=>uni[k]=gl.getUniformLocation(prog,k));
+  const uni={}; ['turn','view','size','tween','rest','motion'].forEach(k=>uni[k]=gl.getUniformLocation(prog,k));
   const buffer=(floats,parts)=>{ const b=gl.createBuffer(), at=parts.map(([k,n,o])=>[gl.getAttribLocation(prog,k),n,o]);
     return {use(){ gl.bindBuffer(gl.ARRAY_BUFFER,b); at.forEach(([k,n,o])=>{ gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k,n,gl.FLOAT,false,floats*4,o*4); }); }, set(v,use){ gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,v,use); }}; };
   const shape=buffer(9,[['p',3,0],['t',3,3],['way',3,6]]), carried=buffer(FLOW,[['look0',4,0],['look1',4,4],['beat',3,8],['flag',4,11]]), lit=buffer(1,[['lit',1,0]]);
   const index=gl.createBuffer(), buds=budScene(gl,build); let count=0;
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-  return { buds, shape(v,i){ shape.set(v,gl.STATIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
+  return { buds, glass:nodeGlassScene(gl,build), shape(v,i){ shape.set(v,gl.STATIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
     carried(v){ carried.set(v,gl.DYNAMIC_DRAW); }, lit(v){ lit.set(v,gl.DYNAMIC_DRAW); },
-    draw(w,h,dpr,cam,tween,rest){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.useProgram(prog); shape.use(); carried.use(); lit.use(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
-      gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform3fv(uni.tween,tween); gl.uniform4fv(uni.rest,rest); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
+    draw(w,h,dpr,cam,tween,rest,phase){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.useProgram(prog); shape.use(); carried.use(); lit.use(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
+      gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform3fv(uni.tween,tween); gl.uniform4fv(uni.rest,rest); gl.uniform2f(uni.motion,phase,0); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
 )JS"
 R"JS(let edgeFrame=0;
 // Full screen: the browser's own where it has one, and the picture alone filling the window either way (a phone's
@@ -252,7 +308,7 @@ R"JS(let edgeFrame=0;
       if(on&&d.requestFullscreen) d.requestFullscreen().catch(()=>{}); if(!on&&document.fullscreenElement) document.exitFullscreen(); set(on); };
     document.addEventListener('fullscreenchange',()=>{ if(!document.fullscreenElement&&document.body.classList.contains('full')) set(false); }); } }
 // What stays while the readings change under it: the elements, the curves, and what the viewer chose.
-const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},axle:false,ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),cores:new Map(),buds:new Map(),changed:performance.now()};
+const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),cores:new Map(),buds:new Map(),changed:performance.now()};
 function stopEdges(){ cancelAnimationFrame(edgeFrame); edgeFrame=0; }
 function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createElement(tag); e.style.cssText=css; if(into) into.appendChild(e); return e; };
   const u={holder:make('div','position:relative;display:flex;width:100%')}; u.stage=make('div','position:relative;background:#0b0b10;cursor:grab;touch-action:none',u.holder);
@@ -269,12 +325,6 @@ const NAMES=(()=>{ const on={leaves:true,branches:true,roots:true,buds:true}; fo
 function nameSwitches(bar,before){ const box=document.createElement('span'); box.append('Names: '); const about={leaves:'tables',branches:'the canvases that hold them',roots:'instances, and the links between them',buds:'kits and units'};
   Object.keys(NAMES).forEach(k=>{ const l=document.createElement('label'), c=document.createElement('input'); c.type='checkbox'; c.checked=NAMES[k]; l.title=about[k]; l.style.marginRight='8px'; l.append(c,' '+k); box.append(l);
     c.addEventListener('change',()=>{ NAMES[k]=c.checked; try{ localStorage.setItem('graph names '+k,c.checked?'on':'off'); }catch(e){} show(); }); }); bar.insertBefore(box,before); }
-function instanceLayout(bar,before){
-  const label=document.createElement('label'), select=document.createElement('select');
-  select.add(new Option('Around','around'));select.add(new Option('Stacked','axle'));
-  select.addEventListener('change',()=>{kept.axle=select.value==='axle';show();});
-  label.append('Instance layout ',select);bar.insertBefore(label,before);
-}
 // The roots, each canvas's one way in and out, packed at the middle of their instance as the nucleus of an atom: the top canvas's own in
 // the middle and the others around it, on a close-packed lattice. `through`: its canvas only hands what comes in straight out again.
 const isRoot=t=>t.name==='ROOT'||t.name.endsWith('/ROOT');
@@ -282,20 +332,26 @@ function nucleus(p,lay){ const by=new Map();
   p.canvases.forEach((c,i)=>c.tables.forEach((t,m)=>{ const x=isRoot(t)&&lay.leaf.get(t.key); if(!x) return; const ball=x.on||ORIGIN; if(!by.has(ball)) by.set(ball,[]);
     x.through=c.edges.some(e=>e[0]===m&&e[1]===m)&&!c.edges.some(e=>(e[0]===m)!==(e[1]===m)); by.get(ball).push(x); }));
   by.forEach((xs,ball)=>{ const count=Math.min(xs.length,graphGeometry.nodus_graph_nucleus_count());
-    const s=graphGeometry.nodus_graph_nucleus_radius(count,ball.r);
+    const extent=ball.sliceBand?Math.min(1,Math.sin(ball.sliceBand)/MIN_CORE_RADIUS):1;
+    const s=graphGeometry.nodus_graph_nucleus_radius(count,ball.r*extent);
     xs.slice(0,count).forEach((x,i)=>{ const cell=[0,1,2].map(k=>graphGeometry.nodus_graph_nucleus_point(i,k));
       x.core=s; x.out=i?cell:[.6,.5,.62]; x.p=cell.map((v,k)=>ball.c[k]+v*s*.96); }); }); }
 // The curves of this graph: made once, and again only when its tables or cables change.
 // Which tables and cables are asleep inside a unit, and which have only just gone in or come out, is kept from one shape to
 // the next, so those move and the rest stay where they are.
-function shapeOf(p,paths,scene){ const gold=goldOf(p), asleep=asleepOf(p), key=kept.axle+'\n'+p.all.length+'\n'+paths.map(e=>e.key).join('\n')+'\n'+[...gold].map(t=>t.key).join('\n')+'\n'+[...asleep].map(t=>t.key).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
+function shapeOf(p,paths,scene){ const bands=fusionBands(p), asleep=asleepOf(p);
+  const units=groupsOf(p).filter(group=>group.unit), key=p.all.map(t=>t.supercanvasMember?t.key+':'+t.kids.join(','):'').filter(Boolean).join('|')+'\n'+p.all.length+'\n'+paths.map(e=>e.key+(e.ssbo?':ssbo':'')).join('\n')+'\n'+[...bands].map(([t,kind])=>t.key+':'+kind).join('\n')+'\n'+[...asleep].map(t=>t.key).join('\n')+'\n'+units.map(group=>group.unit.key+':'+group.tables.map(t=>t.key).join(',')).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
   const was=kept.shape?kept.shape.sleepers:null, sleepers=new Set([...asleep].map(t=>t.key)), home=p.instances?p.instances[0].at:Infinity; kept.sleep=performance.now();
   const deep=t=>{ const now=sleepers.has(t.key), then=was?was.has(t.key):now; return now?(then?2:3):then?4:0; }, own=t=>t.canvas<home;
-  const lay=place(bitree(p),kept.axle); nucleus(p,lay); const N=STEPS+1, v=new Float32Array(paths.length*N*18), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
+  const memberOf=new Map();
+  units.forEach(group=>group.tables.forEach(table=>memberOf.set(table,group.unit)));
+  const lay=place(bitree(p)); nucleus(p,lay); const N=STEPS+1, v=new Float32Array(paths.length*N*18), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
   paths.forEach((e,i)=>{ const pair=[e.a.key,e.b.key].sort().join('|'), j=lanes[pair]=(lanes[pair]||0)+1;
     const A=lay.leaf.get(e.a.key), B=lay.leaf.get(e.b.key), da=deep(e.a), db=deep(e.b), inside=da&&db&&own(e.a);
     // A unit's cable runs from the opening in its shell; one from a sleeping table elsewhere from where that is drawn.
-    const g=inside?Math.max(da,db):gold.has(e.a)||gold.has(e.b)?1:0, end=(x,t,c,d)=>{ const o=openingOf(p,lay,t,c); return o?{p:o.p,up:o.leaf.up,depth:o.leaf.depth,on:x.on}:!inside&&(d===2||d===3)?{p:inward(x,1),up:x.up,depth:x.depth,on:x.on}:x; };
+    const consumed=memberOf.has(e.a)&&memberOf.get(e.a)===memberOf.get(e.b);
+    const outer=bands.get(e.a)===1||bands.get(e.b)===1?1:bands.get(e.a)||bands.get(e.b)||0;
+    const g=(inside?Math.max(da,db):outer)+(consumed?6:0)+(e.ssbo?12:0), end=(x,t,c,d)=>{ const o=openingOf(p,lay,t,c); return o?{p:o.p,up:o.leaf.up,depth:o.leaf.depth,on:x.on}:!inside&&(d===2||d===3)?{p:inward(x,1),up:x.up,depth:x.depth,on:x.on}:x; };
     const pts=curve(end(A,e.a,e.ca,da),e.a===e.b?end(A,e.a,e.ca,da):end(B,e.b,e.cb,db),((j-1)%2?-1:1)*Math.min(6,Math.ceil((j-1)/2))); curves.push(pts); let along=0;
     pts.forEach((c,s)=>{ const d=pts[Math.min(STEPS,s+1)].map((x,k)=>x-pts[Math.max(0,s-1)][k]), l=len(d); if(s) along+=len(c.map((x,k)=>x-pts[s-1][k]));
       for(const side of [-1,1]){ v.set([c[0],c[1],c[2],d[0]/l,d[1]/l,d[2]/l,side,along,g],o); o+=9; }
@@ -338,6 +394,9 @@ function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.get
   const seen=q=>{ const m=cam.turn,x=m[0]*q[0]+m[3]*q[1]+m[6]*q[2],y=m[1]*q[0]+m[4]*q[1]+m[7]*q[2],z=m[2]*q[0]+m[5]*q[1]+m[8]*q[2],f=cam.r*EYE/(EYE-z); return [cam.x+x*f,cam.y+y*f,z]; };
   // How far the sleepers have gone in, and where a table is drawn now.
   const slept=now=>calm?1:settle((now-kept.sleep)/2200), centre=(root.own?root.own[0].ball:ORIGIN).c, placed=(t,x)=>{ const d=kept.shape.deep(t), k=slept(overlay.now||performance.now()); return d?inward(x,d===2?1:d===3?k:1-k):x.p; };
+  const gpuTables=new Set(p.all.filter(t=>t.gpuWork));
+  for(const e of paths) if(e.plugged&&e.ssbo){ gpuTables.add(e.a); gpuTables.add(e.b); }
+  const glassTables=p.all.filter(t=>(t.python||t.pythonCallout||gpuTables.has(t))&&lay.leaf.has(t.key));
   let focus=null; const inFocus=e=>!focus||(focus.path?focus.path===e:focus.table?e.a===focus.table||e.b===focus.table:focus.set.has(e));
   function light(){ paths.forEach((e,i)=>lit.fill((inFocus(e)?1:.06)*(typeof realDim==='function'?realDim(p,e):1),i*per,(i+1)*per)); scene.lit(lit); stale=true; }
   kept.light=light; kept.page=p;
@@ -360,6 +419,16 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const n=lay.leaf.get(t.key);
       if(!n.core) return; const ball=n.on||ORIGIN;
       if(!nuclei.has(ball)) nuclei.set(ball,[]); nuclei.get(ball).push([t,q,n]); });
+    const drawNucleus=ball=>{
+      for(const [t,p,n] of nuclei.get(ball)||[]){
+        const s=n.core*cam.r*EYE/(EYE-p[2]), k=n.through?[96,150,235]:[232,92,70], d=dotsTo.get(t.key);
+        const hot=d[1]+(d[3]-d[1])*share, alpha=focus&&!near.has(t)?.2:.96;
+        const g=o2.createRadialGradient(p[0]-s*.36,p[1]-s*.4,s*.05,p[0],p[1],s);
+        const tone=(f,w)=>'rgba('+k.map(c=>Math.round(Math.min(255,c*f+(255-c*f)*w))).join(',')+','+alpha+')';
+        g.addColorStop(0,tone(1,.72)); g.addColorStop(.35,tone(1+.3*hot,.1)); g.addColorStop(1,tone(.34,0));
+        o2.fillStyle=g; o2.beginPath(); o2.arc(p[0],p[1],s,0,7); o2.fill();
+      }
+    };
     cores.map(o=>[o,seen(o.c)]).sort((a,b)=>a[1][2]-b[1][2]).forEach(([o,q])=>{
       const v=coresTo.get(o.key), at=k=>v[k]+(v[k+6]-v[k])*share, r=at(0)*cam.r*EYE/(EYE-q[2]), a=(.1+.55*at(4))*(focus?.5:1);
       const ink=[1,2,3].map(k=>Math.round(36+219*at(k))).join(','), shell=front=>{
@@ -371,17 +440,12 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
       // Paint the far side of the glass, the nucleus in depth order, then the near side.
       shell(false);
       o2.save(); o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.clip();
-      for(const [t,p,n] of nuclei.get(o.ball)||[]){
-        const s=n.core*cam.r*EYE/(EYE-p[2]), k=n.through?[96,150,235]:[232,92,70], d=dotsTo.get(t.key);
-        const hot=d[1]+(d[3]-d[1])*share, alpha=focus&&!near.has(t)?.2:.96;
-        const g=o2.createRadialGradient(p[0]-s*.36,p[1]-s*.4,s*.05,p[0],p[1],s);
-        const tone=(f,w)=>'rgba('+k.map(c=>Math.round(Math.min(255,c*f+(255-c*f)*w))).join(',')+','+alpha+')';
-        g.addColorStop(0,tone(1,.72)); g.addColorStop(.35,tone(1+.3*hot,.1)); g.addColorStop(1,tone(.34,0));
-        o2.fillStyle=g; o2.beginPath(); o2.arc(p[0],p[1],s,0,7); o2.fill();
-      }
+      drawNucleus(o.ball);
       o2.restore(); shell(true);
       const rim=tickRing(o2,o,q,cam.r*o.r*.3*EYE/(EYE-q[2]),at(5),focus?.35:1); o.seen=[q[0],q[1]+Math.max(r,rim)];
     });
+    // Child roots have their own lattice but no independent instance clock.
+    for(const ball of nuclei.keys()) if(ball.sliceBand) drawNucleus(ball);
     dots.forEach(([t,q])=>{ const v=dotsTo.get(t.key), n=lay.leaf.get(t.key);
       if(n.core) return;
       const r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
@@ -524,8 +588,16 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();
   const f=kept.focus, e=f&&f.path&&p.pathBy[f.path], t=f&&f.table&&p.byKey[f.table]; look3(); focus=e?{path:e}:t?{table:t}:null; light(); tell(); editor(); if(!focus&&find.value) search();
   let last=0; (function frame(now){ if(ui.gl.isContextLost()) return; if(!calm&&!kept.over&&!kept.held&&last){ view.yaw+=Math.min(.1,(now-last)/1000)*.05; look3(); } last=now;
-    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now; const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); scene.draw(w,H,dpr,cam,tween,[...centre,inn]);
-    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm}); edgeFrame=requestAnimationFrame(frame); })(performance.now());
+    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now; const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); const phase=calm?0:(now/1000)%(2*Math.PI); scene.draw(w,H,dpr,cam,tween,[...centre,inn],phase);
+    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm});
+    const glass=[];
+    for(const table of glassTables) {
+      const [x,y]=seen(placed(table,lay.leaf.get(table.key))), opacity=table.paused ? .44 : 1;
+      if(gpuTables.has(table)) glass.push([x,y,16,opacity,1]);
+      if(table.python||table.pythonCallout) glass.push([x,y,table.pythonCallout?13:10,opacity,0]);
+    }
+    scene.glass(w,H,phase,glass);
+    edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 const gradeBy=()=>{ let by='even'; try{ by=localStorage.getItem('graph gradient')||by; }catch(e){} return by==='time'?'time':'even'; };
 )JS"
@@ -540,6 +612,6 @@ function gradLegend(p){ const g=gradient(p), even=gradeBy()==='even'; return 'Wo
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+
-    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake. The ring around it is one tick\'s sixtieth of a second: what its tables hold the tick for is stacked along it, the largest first; past once round, in red, it cannot keep 60. Tables on their own clock are not on it. The nucleus inside it is the roots, each canvas\'s one way in and out; a <span style="color:#6096eb">blue</span> one belongs to a canvas that only hands on what it is given.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them; a <span style="color:'+css(GOLD)+'">gold shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+lookingText(p); }
+    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake. The ring around it is one tick\'s sixtieth of a second: what its tables hold the tick for is stacked along it, the largest first; past once round, in red, it cannot keep 60. Tables on their own clock are not on it. The nucleus inside it is the roots, each canvas\'s one way in and out; a <span style="color:#6096eb">blue</span> one belongs to a canvas that only hands on what it is given.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(STEEL)+'">Steel bands</span>: one unit stands for them; a <span style="color:'+css(STEEL)+'">steel shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+(p.all.some(t=>t.python||t.pythonCallout)?' Blue and yellow spheres: Python rows or callouts.':'')+(p.all.some(t=>t.gpuWork)||e.some(x=>x.ssbo)?' Rainbow spheres: GPU rows and SSBO endpoints. A rainbow band marks SSBO storage.':'')+lookingText(p); }
 )JS";
 }  // namespace house_load

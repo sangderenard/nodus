@@ -67,6 +67,13 @@ public:
 #include "nodus_graph_edges_fs.inc"
             ;
         curves_ = program(curve_vertex, curve_fragment, {"p", "t", "way", "look0", "look1", "beat", "flag", "lit"});
+        static constexpr const char* glass_vertex =
+#include "nodus_graph_node_glass_vs.inc"
+            ;
+        static constexpr const char* glass_fragment =
+#include "nodus_graph_node_glass_fs.inc"
+            ;
+        glass_ = program(glass_vertex, glass_fragment, {"position", "local", "strength", "rainbow"});
         flat_ = program("attribute vec2 at,uv; attribute vec4 ink; uniform vec2 size; varying vec2 vUv; varying vec4 vInk;"
                         "void main(){ vUv=uv; vInk=ink; gl_Position=vec4(at.x/size.x*2.-1.,1.-at.y/size.y*2.,0.,1.); }",
                         "uniform sampler2D letters; varying vec2 vUv; varying vec4 vInk;"
@@ -110,8 +117,8 @@ public:
         BindBuffer(index_buffer, buffers_[6]);
         BufferData(index_buffer, std::ptrdiff_t(index.size() * 4), index.data(), static_draw);
     }
-    // `gold`: for each path, 1 when a unit stands for a table at its end; 2, 3, 4 when it is asleep inside one (nodus_graph_edges_vs.inc).
-    void shape(const Shape& s, const std::vector<char>& gold) {
+    // `bands`: for each path, 1 when a unit stands for a table at its end; 2, 3, 4 when it is asleep inside one (nodus_graph_edges_vs.inc).
+    void shape(const Shape& s, const std::vector<char>& bands) {
         std::vector<float> v;
         std::vector<std::uint32_t> index;
         v.reserve(s.curves.size() * (steps + 1) * 18);
@@ -123,7 +130,7 @@ public:
                 const V at = c[std::size_t(k)], d = c[std::size_t(std::min(steps, k + 1))] - c[std::size_t(std::max(0, k - 1))];
                 const float l = length(d);
                 if (k) { const V e = at - c[std::size_t(k - 1)]; along += std::sqrt(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]); }
-                for (float side : {-1.f, 1.f}) v.insert(v.end(), {at[0], at[1], at[2], d[0] / l, d[1] / l, d[2] / l, side, along, i < gold.size() ? float(gold[i]) : 0.f});
+                for (float side : {-1.f, 1.f}) v.insert(v.end(), {at[0], at[1], at[2], d[0] / l, d[1] / l, d[2] / l, side, along, i < bands.size() ? float(bands[i]) : 0.f});
                 if (k < steps) {
                     const auto b = std::uint32_t((i * (steps + 1) + std::size_t(k)) * 2);
                     index.insert(index.end(), {b, b + 1, b + 2, b + 2, b + 1, b + 3});
@@ -141,6 +148,12 @@ public:
     // ---- flat things, in pixels: `back` under the curves, `front` over them ------------------------------------------
     struct Ink { float x, y, u, v; Color c; };
     std::vector<Ink> back, front;
+    std::vector<float> glass_markers;
+    void glass_ball(float x, float y, float radius, float opacity, bool rainbow) {
+        static constexpr float corners[][2]{{-1,-1},{1,-1},{-1,1},{-1,1},{1,-1},{1,1}};
+        for (const auto& uv : corners)
+            glass_markers.insert(glass_markers.end(), {x + radius * uv[0], y + radius * uv[1], uv[0], uv[1], opacity, rainbow ? 1.f : 0.f});
+    }
     static void quad(std::vector<Ink>& to, const std::array<float, 8>& p, Color c, std::array<float, 4> uv = {-1, -1, -1, -1}) {
         const Ink q[4]{{p[0], p[1], uv[0], uv[1], c}, {p[2], p[3], uv[2], uv[1], c}, {p[4], p[5], uv[2], uv[3], c}, {p[6], p[7], uv[0], uv[3], c}};
         to.insert(to.end(), {q[0], q[1], q[2], q[0], q[2], q[3]});
@@ -203,7 +216,7 @@ public:
     }
 
     // The whole picture, as the display's tensor; 0 when it could not be made. Takes what was put in `back` and `front`.
-    std::uint64_t draw(int w, int h, const std::array<float, 9>& turn, float cx, float cy, float radius, float zoom, const std::array<float, 3>& tween, const std::array<float, 4>& rest) {
+    std::uint64_t draw(int w, int h, const std::array<float, 9>& turn, float cx, float cy, float radius, float zoom, const std::array<float, 3>& tween, const std::array<float, 4>& rest, float phase) {
         if (w != wide_ || h != high_) {
             for (int i = 0; i < 2; ++i) {
                 BindRenderbuffer(renderbuffer, stores_[i]);
@@ -228,6 +241,7 @@ public:
             Uniform2f(GetUniformLocation(curves_, "size"), float(w), float(h));
             Uniform3f(GetUniformLocation(curves_, "tween"), tween[0], tween[1], tween[2]);
             Uniform4f(GetUniformLocation(curves_, "rest"), rest[0], rest[1], rest[2], rest[3]);
+            Uniform2f(GetUniformLocation(curves_, "motion"), phase, 0);
             point(0, {{0, 3, 0}, {1, 3, 3}, {2, 3, 6}}, 9);
             point(1, {{3, 4, 0}, {4, 4, 4}, {5, 3, 8}, {6, 4, 11}}, flow_size);
             point(2, {{7, 1, 0}}, 1);
@@ -251,6 +265,16 @@ public:
                 DrawElements(GL_TRIANGLES, GLsizei(r.count), GL_UNSIGNED_INT, reinterpret_cast<const void*>(std::uintptr_t(r.from * 4)));
             }
             for (GLuint i = 0; i < 4; ++i) DisableVertexAttribArray(i);
+        }
+        if (!glass_markers.empty()) {
+            UseProgram(glass_);
+            Uniform2f(GetUniformLocation(glass_, "size"), float(w), float(h));
+            Uniform2f(GetUniformLocation(glass_, "motion"), phase, 0);
+            fill(4, glass_markers, dynamic_draw);
+            point(4, {{0, 2, 0}, {1, 2, 2}, {2, 1, 4}, {3, 1, 5}}, 6);
+            DrawArrays(GL_TRIANGLES, 0, GLsizei(glass_markers.size() / 6));
+            for (GLuint i = 0; i < 4; ++i) DisableVertexAttribArray(i);
+            glass_markers.clear();
         }
         flat(front, w, h);
         back.clear(); front.clear();
@@ -276,7 +300,7 @@ private:
     GV_GL(X)
 #undef X
     nodus::gpu::gl_context::Offscreen context_;   // its objects go with it
-    GLuint curves_{}, flat_{}, buds_{}, letters_{}, buffers_[7]{}, frames_[2]{}, stores_[2]{};
+    GLuint curves_{}, flat_{}, buds_{}, glass_{}, letters_{}, buffers_[7]{}, frames_[2]{}, stores_[2]{};
     struct Run { std::size_t from, count; V mid, seat; };
     std::vector<Run> runs_;
     GLsizei count_{};
@@ -330,7 +354,7 @@ private:
         BufferData(array_buffer, std::ptrdiff_t(ink.size() * sizeof(Ink)), ink.data(), dynamic_draw);
         point(4, {{0, 2, 0}, {1, 2, 2}, {2, 4, 4}}, 8);
         DrawArrays(GL_TRIANGLES, 0, GLsizei(ink.size()));
-        for (GLuint i = 0; i < 3; ++i) DisableVertexAttribArray(i);
+        for (GLuint i = 0; i < 4; ++i) DisableVertexAttribArray(i);
     }
     // The letters, 32 pixels a cell, 16 cells a row: how much each pixel is covered.
     void letter() {

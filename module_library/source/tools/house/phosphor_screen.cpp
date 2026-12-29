@@ -297,6 +297,7 @@ public:
     ~PhosphorScreen() override { for (auto h : held_) if (h) nodus_tensor_destroy(h); if (waiting_) nodus_tensor_destroy(waiting_); }
     const char* id_cstr() const noexcept override { return "phosphor_screen"; }
     const char* name_cstr() const noexcept override { return "Phosphor screen"; }
+    ToolCaps caps() const override { return ToolCaps::GpuWork; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}

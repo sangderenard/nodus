@@ -50,7 +50,12 @@ public:
     ~GpuWorkRowTool() override;
     const char* id_cstr() const noexcept override { return id_.c_str(); }
     const char* name_cstr() const noexcept override { return "GPU work row"; }
-    ToolCaps caps() const override { return ToolCaps::None; }
+    ToolCaps caps() const override {
+        if (!job_) return ToolCaps::None;
+        const auto child = job_->caps();
+        return ((target_ && target_ != UINT64_MAX) || (child & ToolCaps::GpuWork) != ToolCaps::None)
+            ? ToolCaps::GpuWork : ToolCaps::None;
+    }
     int32_t port_count() const override { return 2; }
     ToolPortSpec port_spec(int32_t index) const override {
         if (index == 0) return {ToolPortKind::Argument, 1};

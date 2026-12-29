@@ -603,6 +603,7 @@ bool generate_plugin_source(const Descriptor& descriptor, std::string* source, s
     out << "    const char* name_cstr() const noexcept override { return \"" << cpp_escape(descriptor.tool_name) << "\"; }\n";
     out << "    void initialize(const ToolInitContext&) override { std::string e; if (!interpreter_.initialize(&e)) throw std::runtime_error(e); }\n";
     out << "    void shutdown() override { interpreter_.shutdown(); }\n";
+    out << "    ToolCaps caps() const override { return ToolCaps::PythonInterpreter; }\n";
     out << "    void tick(double, HostAPI&) override {}\n";
     out << "    void render(RenderContext&) override {}\n";
     // An interpreted row reads its inputs and never keeps or destroys them (ToolTensorRole::Borrower): in a table with

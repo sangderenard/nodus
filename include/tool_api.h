@@ -28,6 +28,9 @@ enum class ToolCaps : uint32_t {
     Table = 1u << 0,
     Led = 1u << 1,
     Text = 1u << 2,
+    PythonInterpreter = 1u << 3,
+    PythonCallout = 1u << 4,
+    GpuWork = 1u << 5,
 };
 
 inline ToolCaps operator|(ToolCaps a, ToolCaps b) {

@@ -629,7 +629,7 @@ def write_spirv_row_source(
         "public:",
         f"    const char* id_cstr() const noexcept override {{ return {json.dumps(tool_id)}; }}",
         f"    const char* name_cstr() const noexcept override {{ return {json.dumps('Turing SPIR-V ' + product.component_id)}; }}",
-        "    ToolCaps caps() const override { return ToolCaps::None; }",
+        "    ToolCaps caps() const override { return ToolCaps::GpuWork; }",
         "    void initialize(const ToolInitContext&) override {}",
         "    void shutdown() override {}",
         "    void tick(double, HostAPI&) override {}",

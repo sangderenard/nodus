@@ -234,6 +234,7 @@ std::string PluginLoader::load_module(const std::string& path, void* host) {
     entry.caps = caps;
     entry.source_path = find_plugin_source_path(path, h);
     entry.library_path = path;
+    if (entry.interprets_python()) entry.caps |= ToolCaps::PythonInterpreter;
     // Optional autobind exports
     {
         using autobind_fn = int (*)();

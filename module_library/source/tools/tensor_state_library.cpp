@@ -403,6 +403,15 @@ WaitLine wait_line(const std::array<std::uint64_t,8>& aheads,const std::array<st
     return {std::max(total-each*ahead,static_cast<long double>(0)),each};
 }
 }
+ToolCaps TensorStateLibraryTool::caps() const {
+    if (resident_gl_banks_.load(std::memory_order_relaxed)) return ToolCaps::GpuWork;
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock || !library_) return ToolCaps::None;
+    for (const auto& bank : library_->stats().vram)
+        if (bank.resident_bytes) return ToolCaps::GpuWork;
+    return ToolCaps::None;
+}
+
 std::optional<TensorStateLibraryTool::DevicePerformance>
 TensorStateLibraryTool::device_performance(std::size_t device) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1702,6 +1711,7 @@ TensorStateLibraryTool::OpenGLBank::OpenGLBank(TensorStateLibraryTool& library,s
 }
 TensorStateLibraryTool::OpenGLBank::~OpenGLBank(){
     buffers_.clear();
+    if(reported_resident_) library_.resident_gl_banks_.fetch_sub(1, std::memory_order_relaxed);
     owner_.reset();
     std::lock_guard lock(library_.mutex_);
     library_.cards_.at(card_).gpu_pinned[device_]-=reserved_;
@@ -1761,6 +1771,10 @@ gp_gl_storage_binding TensorStateLibraryTool::OpenGLBank::view(
         resident.first=resident_first;
         resident.bytes=resident_bytes;
         resident.state_bytes=state_bytes;
+        if(!reported_resident_){
+            reported_resident_ = true;
+            library_.resident_gl_banks_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     gp_gl_storage_binding result{};
     if(!gp_mem_backend_opengl_storage_view(resident.buffer.get(),0,offset-resident.first,bytes,&result))

@@ -136,6 +136,29 @@ NODUS_HEADLESS_API void nodus_headless_destroy(NodusHeadlessGraph* g);
 // canvas module-library root there for the duration of the call and restore
 // the previous root afterward, so nothing is written to or read from the cwd.
 NODUS_HEADLESS_API int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* path);
+// Build a supercanvas in an empty graph, before its clock starts. Each copy of
+// the saved program is held by its own table. Set that table's exec mode to
+// change how the parent schedules its child. Host links belong to the parent.
+NODUS_HEADLESS_API int32_t nodus_headless_load_supercanvas(
+    NodusHeadlessGraph* g, const char* path, int32_t copies, int32_t mode,
+    char* error, int32_t error_capacity);
+// Connect one declared tensor port on a member to a root-owned bulk link.
+// One receive link has one recipient. Use its existing routed link identities
+// for distinct recipients rather than copying a received tensor between them.
+NODUS_HEADLESS_API int32_t nodus_headless_supercanvas_link(
+    NodusHeadlessGraph* g, int32_t member, const char* port, const char* link, int32_t slots);
+// Attach one addressed concentrator to the root's registered bulk link to one peer.
+// The peer must declare reciprocal addresses. Each member supplies its named
+// tensor boundary ports, with a null or empty port disabling that direction.
+typedef struct NodusSupercanvasLobe {
+    int32_t member;
+    const char* send_port;
+    const char* receive_port;
+    uint64_t local_address;
+    uint64_t remote_address;
+} NodusSupercanvasLobe;
+NODUS_HEADLESS_API int32_t nodus_headless_supercanvas_trunk(
+    NodusHeadlessGraph* g, const char* link, const NodusSupercanvasLobe* lobes, int32_t count, int32_t slots);
 // Unite a saved canvas into this graph's canvas (gp_canvas_union_from_file): its modules are added after the ones
 // here and everything it names (edges, rows, row state, nodes, and the trailer's EDGE_FIFO, PORT, MODULE_POLICY,
 // MODULE_STACK_LOOPBACK, MODULE_CLASS and CONTRACT_PORT records) is shifted to follow them; nothing here is dropped.

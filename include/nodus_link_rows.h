@@ -124,6 +124,7 @@ private:
 };
 
 enum class EndpointState : int32_t { Waiting = 0, Linked = 1, Closed = 2, Failed = 3 };
+enum class EndpointTransport : int32_t { Unresolved = 0, Tcp = 1, Udp = 2 };
 struct EndpointReport {
     EndpointState state = EndpointState::Waiting;
     LinkId connection{};                    // opaque identity shared by both ends of the current connection
@@ -190,6 +191,7 @@ bool register_link_route(ToolRegistry& registry, const std::string& id, const st
                          std::string* error = nullptr);
 // State and counters of a registered endpoint (by the id given at registration).
 bool link_endpoint_report(const std::string& id, EndpointReport* out);
+EndpointTransport link_endpoint_transport(const std::string& id);
 // Only the authenticated host console grants a play link. No lease is serialized.
 bool arm_play_link(const std::string& id, const LinkId& link, uint64_t account, uint64_t expires_at, bool renew);
 bool disarm_play_link(const std::string& id, const LinkId& link);
