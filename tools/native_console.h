@@ -1520,7 +1520,7 @@ private:
             return Json::object().set("handled", Json::boolean(true)).set("revision", Json::integer(revision_))
                 .set("canvas", Json::string(c_.canvas_name)).set("link", link_report(id.s));
         } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew" ||
-                   op == "link_keep" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "link_options" || op == "cross_cable" || op == "worker_offer" || op == "rows_offer" || op == "table_shift" || op == "hub_offer" || op == "hub_cable") {
+                   op == "link_keep" || op == "link_close" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "link_options" || op == "cross_cable" || op == "worker_offer" || op == "rows_offer" || op == "table_shift" || op == "hub_offer" || op == "hub_cable") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;
@@ -1561,8 +1561,15 @@ private:
                 return Json::object().set("handled", Json::boolean(true)).set("revision", Json::integer(revision_))
                     .set("canvas", Json::string(c_.canvas_name)).set("link", link_report(id));
             }
-            handled = apply_link(op, id, request, subset, value_or);
-            if (std::find(c_.link_ids.begin(), c_.link_ids.end(), id) == c_.link_ids.end() && op != "link_send") c_.link_ids.push_back(id);
+            if (op == "link_close") {
+                if (!exactly({"op", "expected_revision", "id"})) throw ValueError("link_close takes op, expected_revision, id");
+                if (!nodus_headless_close_link(c_.g, id.c_str())) throw ValueError("link is not registered on this canvas");
+                std::erase(c_.link_ids, id);
+                handled = true;
+            } else {
+                handled = apply_link(op, id, request, subset, value_or);
+                if (std::find(c_.link_ids.begin(), c_.link_ids.end(), id) == c_.link_ids.end() && op != "link_send") c_.link_ids.push_back(id);
+            }
         } else if (op == "meta_group" || op == "meta_report" || op == "meta_destroy") {
             if (op == "meta_group") {
                 if (!exactly({"op", "expected_revision", "edges", "channel_group"}))

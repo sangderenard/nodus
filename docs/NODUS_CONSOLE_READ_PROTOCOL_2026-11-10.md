@@ -81,6 +81,8 @@ Read-only; the same readers as the console-v2 `meta_report` and `link_report` op
 
 ## Client
 
+On an authenticated console-v2 action connection, `{"op":"link_close","expected_revision":N,"id":"NAME"}` closes a registered link owned by the current canvas. It stops the native endpoint and removes the saved declaration. The action returns the new revision and the link drops out of `META`. A stale revision or a link that is absent from this canvas is rejected.
+
 ```python
 from nodus_graph.console_client import ConsoleClient, ConsoleError
 with ConsoleClient("127.0.0.1", port, token, timeout=10.0) as c:   # hello() on enter
