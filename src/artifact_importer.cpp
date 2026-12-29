@@ -118,6 +118,7 @@ struct ApiDoc {
     // metadata.runtime_dependencies -- packed by the producer at compile
     // time (the toolchain knows its own support DLLs; error register E15).
     std::vector<ApiRuntimeDependency> runtime_dependencies;
+    bool private_cpython_runtime = false;
 };
 
 struct BufferValue {
@@ -617,7 +618,7 @@ bool parse_api_yaml(const fs::path& path, ApiDoc* out, std::string* err) {
         }
         if (m < lines.size()) {
             ++m;
-            bool in_deps = false;
+            bool in_deps = false, in_private_python = false;
             ApiRuntimeDependency* dep = nullptr;
             for (; m < lines.size(); ++m) {
                 const std::string& l = lines[m];
@@ -628,9 +629,13 @@ bool parse_api_yaml(const fs::path& path, ApiDoc* out, std::string* err) {
                 const std::string key = scalar_key(l);
                 if (ind == 2 && !is_item) {
                     in_deps = (key == "runtime_dependencies");
+                    in_private_python = (key == "private_cpython_runtime");
                     dep = nullptr;
                     continue;
                 }
+                if (in_private_python && ind == 4 && key == "schema" &&
+                    scalar_value(l) == "turing.private-cpython-runtime.v1")
+                    doc.private_cpython_runtime = true;
                 if (!in_deps) continue;
                 if (ind == 2 && is_item) {
                     doc.runtime_dependencies.emplace_back();
@@ -1022,7 +1027,8 @@ std::string generate_wrapper_source(const ApiDoc& doc,
     ss << "    const char* id_cstr() const noexcept override { return \"" << tool_id << "\"; }\n";
     ss << "    const char* name_cstr() const noexcept override { return \"imported "
        << doc.module << "\"; }\n";
-    ss << "    ToolCaps caps() const override { return static_cast<ToolCaps>(0); }\n";
+    ss << "    ToolCaps caps() const override { return ToolCaps::"
+       << (doc.private_cpython_runtime ? "PythonCallout" : "None") << "; }\n";
     ss << "    void initialize(const ToolInitContext&) override {\n";
     ss << "        if (!module_) {\n";
     ss << "            module_ = ImportedLib_" << sym << "_open();\n";

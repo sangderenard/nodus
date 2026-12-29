@@ -280,6 +280,11 @@ public:
 
     uint64_t maximum() const { return maximum_; }
     EndpointReport& report() { return report_; }
+    EndpointTransport transport() const {
+        if (udp_ || over_udp_) return EndpointTransport::Udp;
+        if (listener_ || wss_ || dialer_) return EndpointTransport::Tcp;
+        return EndpointTransport::Unresolved;
+    }
 
 private:
     void clear_play() {

@@ -27,6 +27,7 @@ struct Group {                                // what is to be fused; indices as
     std::vector<int32_t> keeps;               // one per table
     int32_t tables = 0;
     std::string label;
+    bool python_callout = false, gpu_work = false;
 };
 
 // C++ text with comments and what raw strings hold taken out (a shader's own # lines are not this file's), lines kept.
@@ -242,12 +243,12 @@ inline std::string source_of(const Group& g, const fs::path& checkout, std::stri
     const std::string body = o.str() + p.str();
     // The name follows from what is inside: FNV-1a over the text.
     uint64_t h = 1469598103934665603ull;
-    for (const unsigned char c : body + g.label) h = (h ^ c) * 1099511628211ull;
+    for (const unsigned char c : body + g.label + (g.python_callout ? " [Python callout]" : "") + (g.gpu_work ? " [GPU work]" : "")) h = (h ^ c) * 1099511628211ull;
     char hex[17]; std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(h));
     id = std::string("nodus.fused.") + hex;
     std::ostringstream e;
     e << "const Plan kPlan{" << quoted(id) << ", " << quoted(g.label) << ", kRows, " << g.rows.size() << ", kCables, " << g.cables.size() << ", kSteps, " << g.steps.size()
-      << ", kPins, " << g.pins.size() << ", kPorts, " << g.ports.size() << ", " << g.tables << ", kObjects, kGates, " << g.gates.size() << ", kKeeps};\n}  // namespace\n"
+      << ", kPins, " << g.pins.size() << ", kPorts, " << g.ports.size() << ", " << g.tables << ", kObjects, kGates, " << g.gates.size() << ", kKeeps, " << (g.python_callout ? "true" : "false") << ", " << (g.gpu_work ? "true" : "false") << "};\n}  // namespace\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT ITool* create_tool() { return new nodus::fused::FusedRow(kPlan); }\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT void destroy_tool(ITool* t) { delete t; }\n"
       << "extern \"C\" NODUS_PLUGIN_EXPORT void nodus_fused_exchange(ITool* t, int32_t row, void* other) { static_cast<nodus::fused::FusedRow*>(t)->exchange(row, *static_cast<std::unique_ptr<ITool, std::function<void(ITool*)>>*>(other)); }\n"

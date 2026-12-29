@@ -39,6 +39,40 @@ std::string entry(const std::string& page, const std::string& id) {
     return page.substr(at, end == std::string::npos ? end : end-at);
 }
 
+int python_execution_report() {
+    auto original = sample(.1);
+    Result result{};
+    result.op = static_cast<uint32_t>(Op::TimingSnapshot);
+    result.status = 1;
+    result.value = 1;
+    const auto plain = GraphDump::snapshot_entry("plain", "plain", true, 1., 1, original);
+    CHECK(plain.find("\"python\"") == std::string::npos);
+    CHECK(plain.find("\"pythonCallout\"") == std::string::npos);
+    original.edges.push_back({0,0,0,0,1,0});
+    original.edge_readings.emplace_back();
+    original.edge_readings[0].metered = true;
+    original.edge_readings[0].ssbo = true;
+    original.header.flags |= timing_readings;
+    original.canvas_meter_ns = {0};
+    for (const auto flag : {timing_table_python, timing_table_python_callout, timing_table_gpu_work, timing_table_supercanvas_member}) {
+        original.tables[0].head.flags = timing_table_measured | flag;
+        std::vector<uint8_t> encoded;
+        CHECK(encode_timing_snapshot(result, original, encoded));
+        TimingSnapshot decoded;
+        Result received{};
+        CHECK(decode_timing_snapshot(encoded.data(), encoded.size(), received, decoded));
+        CHECK(decoded.tables[0].head.flags == (timing_table_measured | flag));
+        CHECK(decoded.edge_readings.size() == 1 && decoded.edge_readings[0].ssbo);
+        const auto page = GraphDump::snapshot_entry("python", "python", true, 1., 1, decoded);
+        CHECK((page.find("\"python\":true") != std::string::npos) == (flag == timing_table_python));
+        CHECK((page.find("\"pythonCallout\":true") != std::string::npos) == (flag == timing_table_python_callout));
+        CHECK((page.find("\"supercanvasMember\":true") != std::string::npos) == (flag == timing_table_supercanvas_member));
+        CHECK((page.find("\"gpuWork\":true") != std::string::npos) == (flag == timing_table_gpu_work));
+        CHECK(page.find("\"edges\":[[0,0,0,1,[17,") != std::string::npos);
+    }
+    return 0;
+}
+
 int play_seat_report() {
     GraphRunReport report("", "portal", "portal");
     const auto start = GraphRunReport::Clock::now();
@@ -85,6 +119,7 @@ int play_seat_report() {
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
+    if (const int why = python_execution_report()) return why;
     if (const int why = play_seat_report(); why || std::string(argv[1]) == "--play") return why;
     const fs::path path(argv[1]);
     if (argc > 2 && std::string(argv[2]) == "--abrupt") {

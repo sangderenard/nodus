@@ -703,7 +703,8 @@ private:
             else if (!scene_->current()) throw std::runtime_error("The graph view lost its context");
             const int w = std::clamp(width_, 640, 2560), h = std::clamp(height_, 400, 1440);
             compose(w, h);
-            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, tween(), rest());
+            const float phase = float(std::fmod(std::chrono::duration<double>(Clock::now().time_since_epoch()).count(), 6.283185307));
+            const auto made = scene_->draw(w, h, turn_, cx_, cy_, radius_, zoom_, tween(), rest(), phase);
             if (made && !put(out_picture, made)) nodus_tensor_destroy(made);
             scene_->leave();
         } catch (const std::exception& e) {
@@ -744,10 +745,12 @@ private:
             buds_now += "\n";
         }
         for (const auto& c : g->copies) buds_now += "@" + c.name + char('0' + c.stage) + std::to_string(c.done) + "\n";
+        buds_now += "\nSSBO:";
+        for (const auto& path : g->paths) buds_now += path.r.ssbo ? '1' : '0';
         if (buds_now != bud_key_) {
             bud_key_ = buds_now;
             buds_ = buds_of(*g, *shape_);
-            const auto on = g->gold(), asleep = g->asleep();
+            const auto on = g->fusion_bands(), asleep = g->asleep();
             std::set<std::string> names;
             for (std::size_t t = 0; t < asleep.size(); ++t) if (asleep[t]) names.insert(g->tables[t].name);
             if (names != asleep_ || deep_.size() != asleep.size()) {
@@ -758,12 +761,20 @@ private:
                 }
                 asleep_ = std::move(names); slept_ = Clock::now(); slept_before_ = true;
             }
-            std::vector<char> gold;
+            std::vector<int> owner(g->tables.size(), -1);
+            for (const auto& group : g->groups)
+                if (group.unit >= 0)
+                    for (int table : group.tables) owner[std::size_t(table)] = group.unit;
+            std::vector<char> bands;
             for (const auto& p : g->paths) {
-                const char a = deep_[std::size_t(p.a)], b = deep_[std::size_t(p.b)];
-                gold.push_back(a && b && !p.inst ? std::max(a, b) : char(on[std::size_t(p.a)] || on[std::size_t(p.b)]));
+                const auto from = std::size_t(p.a), to = std::size_t(p.b);
+                const char a = deep_[from], b = deep_[to];
+                const bool internal = a && b && !p.inst;
+                const bool consumed = owner[from] >= 0 && owner[from] == owner[to];
+                const char outer = on[from] == 1 || on[to] == 1 ? char(1) : std::max(on[from], on[to]);
+                bands.push_back(char((internal ? std::max(a, b) : outer) + (consumed ? 6 : 0) + (p.r.ssbo ? 12 : 0)));
             }
-            s.shape(*shape_, gold);
+            s.shape(*shape_, bands);
             s.buds(buds_);
             const auto now = Clock::now();
             decltype(bud_seen_) next;
@@ -847,7 +858,17 @@ private:
         };
         std::vector<std::pair<V, int>> dots;
         for (std::size_t t = 0; t < g->tables.size(); ++t) dots.emplace_back(seen(placed(int(t))), int(t));
+        std::vector<bool> ssbo_endpoint(g->tables.size());
+        for (const auto& path : g->paths)
+            if (path.plugged && path.r.ssbo)
+                ssbo_endpoint[std::size_t(path.a)] = ssbo_endpoint[std::size_t(path.b)] = true;
         for (const auto& [q, t] : dots) {
+            const auto& table = g->tables[std::size_t(t)];
+            const float ink = table.paused ? .44f : 1.f;
+            if (table.gpu_work || ssbo_endpoint[std::size_t(t)])
+                s.glass_ball(q[0], q[1], 16.f, ink, true);
+            if (table.python || table.python_callout)
+                s.glass_ball(q[0], q[1], table.python_callout ? 13.f : 10.f, ink, false);
             const auto& node = shape_->nodes[std::size_t(shape_->leaf[std::size_t(t)])];
             if (node.core > 0) {
                 const float r = node.core * radius_ * 3.4f / (3.4f - q[2]);

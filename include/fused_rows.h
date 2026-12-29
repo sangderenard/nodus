@@ -71,6 +71,7 @@ struct Plan {
     const Object* objects;                                                // one per table
     const Gate* gates = nullptr; int32_t gate_count = 0;
     const int32_t* keeps = nullptr;                                       // one per table: it keeps its stack from run to run
+    bool python_callout = false, gpu_work = false;
 };
 
 constexpr uint64_t kStateMagic = 0x3144455355460001ull;
@@ -86,6 +87,10 @@ public:
     explicit FusedRow(const Plan& p) : p_(p) {}
     const char* id_cstr() const noexcept override { return p_.id; }
     const char* name_cstr() const noexcept override { return p_.name; }
+    ToolCaps caps() const override {
+        return (p_.python_callout ? ToolCaps::PythonCallout : ToolCaps::None) |
+               (p_.gpu_work ? ToolCaps::GpuWork : ToolCaps::None);
+    }
     void initialize(const ToolInitContext& ctx) override {
         if (!rows_.empty()) return;
         (void)ctx;

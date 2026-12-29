@@ -4992,6 +4992,7 @@ public:
     ~PhongRasterRowImpl() override { shutdown(); }
     const char* id_cstr() const noexcept override { return "phong_raster"; }
     const char* name_cstr() const noexcept override { return "Phong raster"; }
+    ToolCaps caps() const override { return ToolCaps::GpuWork; }
     bool serialize(OutputArchive& out) const override { return s_.serialize(out); }
     bool deserialize(InputArchive& in) override {
         PhongRasterSettings next;
