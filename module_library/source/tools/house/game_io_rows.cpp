@@ -182,8 +182,10 @@ public:
     void shutdown() override {}
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 3; }
+    int32_t row_port_count() const override { return joystick_selector_port+1; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==joystick_selector_port)
+            return {ToolPortKind::Argument,0.f,.94f,"pad selector",sizeof(std::int32_t)};
         if (pin<2) return {ToolPortKind::Argument,0.f,pin==0?.3f:.7f,pin==0?"pad 1":"pad 2",sizeof(signals::PadState)};
         return {ToolPortKind::Return,1.f,.5f,"control",sizeof(signals::PlayerControl)};
     }
@@ -194,7 +196,17 @@ public:
         const auto& object=*context.object;
         uint64_t count{};
         const char* storage{};
-        const auto* select=static_cast<const int64_t*>(object.field(object.host,"select",&count,&storage));
+        auto* select=static_cast<std::int64_t*>(object.field(object.host,"select",&count,&storage));
+        if (!storage || std::string_view(storage)!="int64" || count!=1) select=nullptr;
+        std::size_t used{};
+        for (std::int32_t steps{}; ports.consume(ports.host,joystick_selector_port,&steps,sizeof(steps),&used);) {
+            if (used!=sizeof(steps)) throw std::runtime_error("Invalid PAD selector detent");
+            if (select) {
+                const auto old_slot=(*select>=0 && *select<=2)?*select:0;
+                const auto next=(old_slot+(steps?std::int64_t(steps):1))%3;
+                *select=(next+3)%3;
+            }
+        }
         const auto slot=select?*select:0;
         const auto capture_use=[&](const signals::PadState& state) {
             const bool west=state[0]!=0. && ((int64_t(state[7])>>signals::pad_button_west)&1)!=0;
@@ -207,7 +219,6 @@ public:
             if(finder&&!finder_)pending_finder_=true;
             finder_=finder;
         };
-        std::size_t used{};
         for (int pin=0;pin<2;++pin)
             for (signals::PadState state{}; ports.consume(ports.host,pin,&state,sizeof(state),&used);) {
                 if (used!=sizeof(state)) throw std::runtime_error("Invalid gamepad signal");
