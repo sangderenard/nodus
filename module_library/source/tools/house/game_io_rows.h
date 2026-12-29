@@ -8,6 +8,7 @@
 struct ITool;
 
 namespace studio::machines {
+inline constexpr int joystick_selector_port = 3;
 inline constexpr char joystick_schema[]="nodus.table-class.v1\nclass JoystickReader\nfield select int64 1\n";
 // The rows "sdl_input" and "joystick_reader" have no settings.
 ITool* make_sdl_input();

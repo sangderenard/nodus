@@ -1254,7 +1254,10 @@ void lay_player_controls(HouseBuild& h) {
         FieldInitSettings select;
         select.set_one<std::int64_t>("select", 1);
         h.power_board(reader_machine.canvas, reader, always_on(), {{"field_init", saved(select)}});
-        h.row(reader_machine.canvas, reader, "joystick_reader");
+        const int reader_row=h.row(reader_machine.canvas, reader, "joystick_reader");
+        if (!nodus_headless_set_port_empty(reader_machine.canvas, reader,
+                contact(reader_row, studio::machines::joystick_selector_port), nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot set the PAD selector's optional input");
         // The controller chip shares the Game I/O AI receiver's board when it names the same one.
         bool shared = false;
         const int io = table_of(h, io_canvas, io_board, &shared);

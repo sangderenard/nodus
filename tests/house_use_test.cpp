@@ -201,6 +201,37 @@ void signs_toggle() {
     assert(p.take<std::uint8_t>(4)==0);
 }
 // The camera's keys and the pad's right stick reach the Player Camera as one packet, a press counted once.
+void pad_selector() {
+    const auto reader=std::unique_ptr<ITool>(make_joystick_reader());
+    std::int64_t selection=1;
+    ToolTableObject object{&selection,[](void*)->const char* { return "Joystick Reader"; },
+        [](void* host,const char*,std::uint64_t* count,const char** storage)->void* {
+            *count=1; *storage="int64"; return host;
+        }};
+    Ports pad;
+    pad.available[2]=true;
+    signals::PadState first{}, second{};
+    first[0]=second[0]=1.;
+    first[signals::pad_left_x]=.5;
+    second[signals::pad_left_x]=-.5;
+    pad.send(0,first);
+    pad.send(1,second);
+    pad.run(*reader,&object);
+    assert(pad.take<signals::PlayerControl>(2)[1]==.5);
+
+    pad.send(joystick_selector_port,std::int32_t{0});  // a press advances one detent
+    pad.run(*reader,&object);
+    assert(selection==2 && pad.take<signals::PlayerControl>(2)[1]==-.5);
+
+    pad.send(joystick_selector_port,std::int32_t{1});
+    pad.run(*reader,&object);
+    assert(selection==0 && pad.outputs[2].empty());
+
+    pad.send(joystick_selector_port,std::int32_t{-2});
+    pad.run(*reader,&object);
+    assert(selection==1 && pad.take<signals::PlayerControl>(2)[1]==.5);
+}
+
 void finder_input() {
     auto controller=std::unique_ptr<ITool>(make_game_controller());
     auto joystick=std::unique_ptr<ITool>(make_joystick_reader());
@@ -998,6 +1029,7 @@ int main(int argc,char** argv) {
     signs_toggle();
     fire_input();
     finder_input();
+    pad_selector();
     climb();
     weather_ladder();
     lift_contacts();

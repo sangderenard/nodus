@@ -1648,6 +1648,11 @@ void lay_control_desk(HouseBuild& h) {
     if (auto lines=h.lines_of("map_view_rack");!lines.empty()) lines.front()>>std::quoted(camera)>>std::quoted(filter);
     if (auto lines=h.lines_of("map_blueprint");!lines.empty()) lines.front()>>std::quoted(blueprint);
     if (auto lines=h.lines_of("map_video_matrix");!lines.empty()) lines.front()>>std::quoted(matrix);
+    std::string joystick;
+    if (h.has("map_wired_head")) {
+        auto readers=h.lines_of("map_joystick_reader");
+        if (readers.size()==1) readers.front()>>std::quoted(joystick);
+    }
     std::vector<std::string> camera_heads;
     if (std::ifstream input(h.package/"camera-heads.txt");input)
         for (std::string owner,board;input>>std::quoted(owner)>>std::quoted(board);) {
@@ -1726,6 +1731,10 @@ void lay_control_desk(HouseBuild& h) {
             const auto* packet = reinterpret_cast<const std::uint8_t*>(&bench->second.second);
             face.native_packet.assign(packet, packet + sizeof(BoardControl));
             detents(ControlSteps::real, offsetof(BoardControl, value));
+        } else if (machine=="nodus.studio.joystick_reader" && action=="select" &&
+                   !joystick.empty() && joystick.substr(0,joystick.rfind('/'))==owner) {
+            route(face,"@"+joystick+".joystick_reader:pad selector",std::int32_t{});
+            detents(ControlSteps::integer,0);
         } else if (machine=="bench_cable_stock" && !drag) {
             CableJackPress press;
             std::istringstream jack(action);
@@ -1870,7 +1879,8 @@ void lay_control_desk(HouseBuild& h) {
         if (native_targets[k].starts_with("rocker ")) { h.paddles[native_targets[k].substr(7)]=output; continue; }
         auto wire=size<0 ? "bytes 8 slots 8 type abstract-tensor dtype 16" : "bytes "+std::to_string(size)+" slots 8";
         // A rear or front rocker keeps its position between hand actions.
-        if (native_targets[k].ends_with(".power_switch:paddle")) wire += " empty skip";
+        if (native_targets[k].ends_with(".power_switch:paddle") ||
+            native_targets[k].ends_with(".joystick_reader:pad selector")) wire += " empty skip";
         if (native_targets[k].ends_with(".bench_cable_stock:plug")) wire += h.has("map_bnc_mesh") ? " empty skip" : " empty any";
         h.cable(output+" > "+native_targets[k],wire);
     }
