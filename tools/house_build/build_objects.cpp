@@ -1868,7 +1868,7 @@ void lay_control_desk(HouseBuild& h) {
             route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
         } else if (machine=="nodus.studio.video.matrix" && !matrix.empty()) {
             const std::string pin=action=="shell_source"?"shell_selector":action=="projector_source"?"projector_selector":action=="tv_source"?"tv_selector":"";
-            if(pin.empty())continue;
+            if(pin.empty() || (action=="tv_source" && !h.has("map_video_lab_tv")))continue;
             route(face,"@"+matrix+"/Video matrix board.video_switch:"+pin,std::int64_t(0));
         } else if (machine=="creature_view" && h.has("map_creature_view") && !drag) {
             // The menu's buttons: "automatic", "eyes", "face", "next", "kind <k>" for the next of the k-th kind, "choose <k>" for the k-th.
