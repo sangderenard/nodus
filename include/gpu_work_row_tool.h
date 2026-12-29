@@ -17,6 +17,10 @@
 
 namespace nodus::gpu {
 
+// In the library's U64[8] work request, this flag makes the level word a fixed
+// level instead of an adaptive ceiling. Slots and receipts carry the actual level.
+inline constexpr std::uint64_t kFixedWorkLevel = std::uint64_t{1} << 63;
+
 // The cycle's batch: U64[N,12], one slot per row. Word 0 of a slot is its kind (the payload's size); the other eleven
 // words are the payload and spare words, which are 0. The kinds (owner-agreed 2026-11-18; 12 words 2026-12-24):
 //   0  null sentinel (an empty slot)

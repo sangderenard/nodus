@@ -566,6 +566,35 @@ int main() {
             check(observed && observed->samples==1 && observed->average_total_ns>=100,
                   "worker receipt records measured wait and completion for the chosen program");
         }
+        using Slots = nodus::gpu::VolunteerSlots;
+        constexpr std::uint64_t max_level=7;
+        check(library->configure_program_levels({{program,max_level}}) && library->set_level(program,4),
+              "configure the batch program's adaptive level");
+        const auto check_level = [&](std::uint64_t id, std::uint64_t requested, std::uint64_t expected) {
+            pins.waiting[0].push_back(nodus_tensor_create(NODUS_DTYPE_U64,2,batch_shape));
+            const std::array<std::uint64_t,8> request{kCard,kAddress,1,id,0,0,program,requested};
+            const std::uint64_t shape[]{request.size()};
+            const auto ticket=nodus_tensor_create(NODUS_DTYPE_U64,1,shape);
+            nodus_tensor_write(ticket,0,request.data(),sizeof(request));
+            run({ticket});
+            check(pins.work.size()==1,"the quality order reaches the worker");
+            if (pins.work.empty()) return;
+            const auto batch=pins.work.front();
+            pins.work.pop_front();
+            std::array<std::uint64_t,Slots::kWords> words{};
+            nodus_tensor_read(batch,0,words.data(),sizeof(words));
+            check(words[0]==Slots::kWork && words[4]==id && words[Slots::kLevel]==expected,
+                  "the work slot contains the expected actual level");
+            words={Slots::kReceipt,0,Library::kCpuTarget,1,100,id,kAddress,10,90,1,expected};
+            nodus_tensor_write(batch,0,words.data(),sizeof(words));
+            run({batch});
+        };
+        check_level(200,max_level,4);
+        check(library->set_budget(program,1),"set a short adaptive budget");
+        for (std::uint64_t level=0;level<=max_level;++level)
+            check_level(201+level,nodus::gpu::kFixedWorkLevel | level,level);
+        check(library->set_budget(program,0),"clear the test budget");
+        check_level(209,max_level,4);
     }
     // A remote lane only becomes eligible after the actual adapter enrolls.
     // Its ordinary receipts are matched to the assigned work rather than to

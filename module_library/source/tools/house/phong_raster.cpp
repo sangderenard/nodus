@@ -1933,7 +1933,8 @@ void main() {
                                request.up,request.panorama};
         shadow_passes_ = masked_passes_ = 0;
         stamp(1);
-        const auto shadows = prepare_live_shadows(request.changed || dirty_,active,plan,request.feed);
+        const auto shadows = prepare_live_shadows(request.changed || dirty_,active,plan,request.feed,
+                                                  strips(request) ? request.level : 0);
         draw_frame(target,width,height,shadows,plan,active,request.blur,request.linear,request.signs);
         if (smaller) {
             gl_.BindFramebuffer(GL_READ_FRAMEBUFFER,small_.fbo);
@@ -2588,7 +2589,8 @@ private:
     }
     // The lights the draw uses and the shadow views to draw them: the budget's selection of the sources by priority, the
     // sun's shadow when the scene, the sun or the geometry's detail changed, the projector's second, the point lights'.
-    LiveShadows prepare_live_shadows(bool changed, const PhongView& view, const PhongRasterPlan& plan, int feed) {
+    LiveShadows prepare_live_shadows(bool changed, const PhongView& view, const PhongRasterPlan& plan, int feed,
+                                    std::uint64_t level) {
         LiveShadows frame;
         frame.projector = wall_ && screens_[std::size_t(Screen::projector)].uploaded;
         const bool hull_changed = upload_light();
@@ -2688,10 +2690,11 @@ private:
         }
         frame.lights = &preview_lights_;
         if (diagnostics().profile)
-            std::fprintf(stderr,"[light profile] feed=%d selected=%zu passes=%zu reach=%zu shadows=%d full=%d point_maps=%zu\n",
+            std::fprintf(stderr,"[light profile] feed=%d selected=%zu passes=%zu reach=%zu shadows=%d full=%d point_maps=%zu level=%llu shader=%d\n",
                 feed,preview_lights_.size(),plan.passes.size(),influence.size(),int(passes_.shadows),int(panel_.full_shadows),
                 passes_.shadows && panel_.full_shadows && loc(phong_,"uLiveFirstPoint")>=0 && preview_lights_.size()>fixed ?
-                    6*(preview_lights_.size()-fixed):size_t(0));
+                    6*(preview_lights_.size()-fixed):size_t(0),static_cast<unsigned long long>(level),
+                live_ ? panel_.shader : int(phong_shader_studio));
         if (!passes_.shadows) {
             frame.sun = frame.wall = false;
             return frame;

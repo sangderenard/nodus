@@ -6,6 +6,7 @@
 #include "vcr_capture.h"
 #include "object_store.h"
 #include "phong_view_packet.h"
+#include "gpu_work_row_tool.h"
 
 #include "row_settings.h"
 #include "tool_api.h"
@@ -26,10 +27,11 @@
 namespace studio::machines {
 namespace {
 
-template<class T> T* columns(const ToolTableObject& table, const char* name, std::size_t n = 1) {
+template<class T> T* columns(const ToolTableObject& table, const char* name, std::size_t n = 1, bool required = true) {
     std::uint64_t count{};
     const char* kind{};
     auto* data = table.field(table.host,name,&count,&kind);
+    if (!data && !required) return nullptr;
     const std::string_view expected = std::is_same_v<T,double> ? "float64" : "int64";
     if (!data || count != n || !kind || kind != expected) throw std::runtime_error("Invalid Phong board field " + std::string(name));
     return static_cast<T*>(data);
@@ -467,8 +469,10 @@ private:
             const PanoramaReceipt receipt{panorama_->ticket,0};
             if (port.publish(port.host,deferred,&receipt,sizeof(receipt))) panorama_.reset();
         }
-        if(scene_ready && device_.device && work_.finished>=generation)
-            order(powered);
+        if(scene_ready && device_.device && work_.finished>=generation) {
+            const auto* quality = columns<std::int64_t>(table,"manual_quality",1,false);
+            order(powered,quality ? std::clamp(*quality,std::int64_t{0},phong_quality_last) : 0);
+        }
         // An archived exposure owns its retained package and distinct library
         // workspace. Only actual pending live orders defer it; a headless
         // live scene's delivery acknowledgements, adapter sample and idle
@@ -525,7 +529,7 @@ private:
     }
     // The next order, once the last is drawn: frames and images take alternate turns when both wait.
     // An accepted frame remains pending; retention of waiting requests belongs to its edge.
-    void order(bool powered) {
+    void order(bool powered, std::int64_t quality) {
         const bool images = held_image_ && powered;
         std::uint64_t address{};
         if (panorama_) {
@@ -580,9 +584,11 @@ private:
         if (images) image_next_ = !image_next_;
         if (!address) return;
         const auto job = address == a_.panorama ? phong_job_panorama : address == a_.slime ? phong_job_slime : address == a_.image ? phong_job_image : phong_job_frame;
-        // A frame may be stripped for speed as far as it has levels; how far is the library's to say. The rest is whole.
+        std::uint64_t level{};
+        if (job == phong_job_frame)
+            level = quality == 0 ? phong_levels : nodus::gpu::kFixedWorkLevel | std::uint64_t(quality-1);
         const std::array<std::uint64_t,8> ticket{a_.card,address,1,++work_.generation,0,a_.library_select?0:device_.device,
-                                                 device_.program+job,job==phong_job_frame?phong_levels:0};
+                                                 device_.program+job,level};
         const auto h = make_tensor(NODUS_DTYPE_U64,ticket.data(),ticket.size(),sizeof(std::uint64_t));
         if (!h) throw std::runtime_error("Cannot make a Phong work order");
         nodus::video_profile::mark("board_order",ticket[3],ticket[0]);
@@ -602,6 +608,7 @@ private:
         auto& shader = *columns<std::int64_t>(table,"shader");
         auto& layers = *columns<std::int64_t>(table,"layers");
         auto& marks = *columns<std::int64_t>(table,"marks");
+        auto* quality = columns<std::int64_t>(table,"manual_quality",1,false);
         // per lane: coverage, aa, redraw, ev, softness, shader, layers, marks
         auto* lanes = columns<double>(table,"lanes",phong_lane_fields*phong_lanes);
         auto* knobs = columns<double>(table,"knobs",10);
@@ -697,6 +704,13 @@ private:
             const int steps = control.steps;
             auto* settings = lanes+phong_lane_fields*std::clamp<std::int64_t>(lane,0,phong_lanes-1);
             switch (control.action) {
+            case phong_manual_quality:
+                if (quality) {
+                    const auto at = std::clamp(*quality,std::int64_t{0},phong_quality_last);
+                    *quality = steps ? std::clamp(at+steps,std::int64_t{0},phong_quality_last)
+                                     : (at+1)%(phong_quality_last+1);
+                }
+                break;
             case phong_lane:
                 lane = steps ? std::clamp<std::int64_t>(lane+steps,0,phong_lanes-1) : (lane+1)%phong_lanes;
                 break;

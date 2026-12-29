@@ -125,8 +125,8 @@ public:
     // The volunteer cycle (case a11b5c9b1be74c9b9fb684790f7fd5a3): "the state library on a table that outputs work
     // and inputs state returns from the work". Besides its U64[12] requests the row takes, on its table's Input row:
     //   U64[8] work packet {card, base, invocations, work id, Y invocations, target, program, level}: queued (rule 3);
-    //   U64[7] (no level word) is level 0: the work is never stripped. The level word is the deepest level the work may
-    //   be stripped to for speed; how far it is stripped is the Level number above;
+    //   U64[7] (no level word) is level 0: the work is never stripped. The level word is the adaptive ceiling, or a
+    //   fixed level when kFixedWorkLevel is set (gpu_work_row_tool.h). Both are bounded by the program's levels;
     //   U64[6] (no program word) is program 0, any job on the target device;
     //   U64[N,12] batch (gpu_work_row_tool.h VolunteerSlots): each receipt slot finishes its work, or re-queues it
     //   when it failed (rule 2: retry, no re-checking); each null slot is filled with queued work, its target kept

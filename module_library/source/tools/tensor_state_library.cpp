@@ -816,16 +816,17 @@ bool TensorStateLibraryTool::set_route(std::uint64_t target,RouteNumber which,st
 // The furthest an order can be stripped: what its own work packet allows, and what the law's record lists or the program
 // was declared to have.
 std::uint64_t TensorStateLibraryTool::deepest_level_locked(const WorkPacket& packet) const {
-    if(!packet[7])return 0;
-    if(const auto law=laws_.find(packet[6]);law!=laws_.end())return std::min(packet[7],std::uint64_t(law->second.levels.size()));
+    const auto requested=packet[7]&~kFixedWorkLevel;
+    if(!requested)return 0;
+    if(const auto law=laws_.find(packet[6]);law!=laws_.end())return std::min(requested,std::uint64_t(law->second.levels.size()));
     const auto batch=batch_levels_.find(packet[6]);
-    return batch==batch_levels_.end()?0:std::min(packet[7],batch->second);
+    return batch==batch_levels_.end()?0:std::min(requested,batch->second);
 }
 // The level an order leaves at: as far as its program is stripped now (the program's own number, else the one for every
 // program), no further than it can be.
 std::uint64_t TensorStateLibraryTool::order_level_locked(const WorkPacket& packet) const {
     const auto deepest=deepest_level_locked(packet);
-    if(!deepest)return 0;
+    if(!deepest || (packet[7]&kFixedWorkLevel))return deepest;
     auto now=level_now_.find(packet[6]);
     if(now==level_now_.end())now=level_now_.find(0);
     return std::min(std::max(now==level_now_.end()?0:now->second,table_level_),deepest);   // or as its table is set, if that is further
@@ -860,7 +861,7 @@ void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::u
     if(budget==budget_ns_.end())budget=budget_ns_.find(0);
     auto within=budget==budget_ns_.end()?0:budget->second;             // and the table's own, if that is shorter
     if(table_budget_ns_&&(!within||table_budget_ns_<within))within=table_budget_ns_;
-    if(!deepest || !within)return;
+    if(!deepest || !within || (packet[7]&kFixedWorkLevel))return;
     while(level<deepest && target && law_target(target)==laws_.contains(packet[6])) {
         const std::pair<std::uint64_t,std::uint64_t> whole_key{target,packet[6]};
         if(whole_only_.contains(whole_key))return;

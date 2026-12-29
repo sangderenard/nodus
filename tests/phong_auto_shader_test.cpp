@@ -2,6 +2,8 @@
 // draws with comes out in its panel record.
 #include "house/phong_board.h"
 #include "house/board_timing_card.h"
+#include "nodus_shell_contract.h"
+#include "gpu_work_row_tool.h"
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -193,6 +195,58 @@ void switch_wins() {
     rig.click(phong_shader,1);
     assert(rig.shader(0) == phong_shader_studio);
 }
+
+void frame_quality_selector_orders() {
+    Rig rig;
+    auto resolve = std::unique_ptr<ITool>(make_phong_resolve());
+    PhongSettings settings{};
+    settings.addresses = {1,2,3,4,5,8,4096};
+    settings.addresses.devices.push_back({1,""});
+    MemoryOutputArchive setup;
+    assert(settings.serialize(setup));
+    MemoryInputArchive input(setup.bytes);
+    assert(resolve->deserialize(input));
+
+    house_test::Ports worker;
+    worker.available[0] = true;
+    worker.access.connected = [](void*,int pin) -> int32_t { return pin != phong_mirror_pin; };
+    worker.send(8,NodusShellGpu{});
+    const auto expect_level = [&](std::uint64_t frame, std::uint64_t cap) {
+        if (frame > 1) worker.send(9,PhongSettled{1,2,frame-1,0});
+        worker.send(3,PhongRequest{1280,720,1,0,double(frame)});
+        worker.run(*resolve,&rig.board.object);
+        unsigned orders = 0;
+        while (!worker.outputs[0].empty()) {
+            const auto handle = worker.take<std::uint64_t>(0);
+            NodusTensorDesc desc{};
+            assert(nodus_tensor_describe(handle,&desc) == NODUS_OK);
+            if (desc.dtype == NODUS_DTYPE_U64) {
+                std::array<std::uint64_t,8> ticket{};
+                assert(desc.total_bytes == sizeof(ticket));
+                assert(nodus_tensor_read(handle,0,ticket.data(),sizeof(ticket)) == sizeof(ticket));
+                assert(ticket[1] == settings.addresses.frame && ticket[3] == frame && ticket[7] == cap);
+                ++orders;
+            }
+            nodus_tensor_destroy(handle);
+        }
+        assert(orders == 1);
+    };
+    expect_level(1,phong_levels);  // An old saved board has no switch column.
+    rig.board.columns["manual_quality"].whole.resize(1);
+    expect_level(2,phong_levels);
+    for (std::uint64_t level = 0; level <= phong_levels; ++level) {
+        rig.click(phong_manual_quality,0);
+        expect_level(3+level,nodus::gpu::kFixedWorkLevel | level);
+    }
+    rig.click(phong_manual_quality,1);
+    expect_level(11,nodus::gpu::kFixedWorkLevel | phong_levels);
+    rig.click(phong_manual_quality,0);
+    expect_level(12,phong_levels);
+    rig.click(phong_manual_quality,4);
+    expect_level(13,nodus::gpu::kFixedWorkLevel | 3);
+    rig.click(phong_manual_quality,-4);
+    expect_level(14,phong_levels);
+}
 } // namespace
 
 int main() {
@@ -205,5 +259,6 @@ int main() {
     lanes_are_their_own();
     rule_is_adjustable();
     switch_wins();
-    std::puts("phong_auto_shader_test: 9 cases passed");
+    frame_quality_selector_orders();
+    std::puts("phong_auto_shader_test: 10 cases passed");
 }
