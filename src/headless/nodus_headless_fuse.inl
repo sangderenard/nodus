@@ -244,7 +244,7 @@ bool plan_fuse(NodusHeadlessGraph* home, const std::vector<FusePlace>& asked, co
         // One row runs by one setting: the one most of its tables have.
         std::map<std::tuple<int32_t, int32_t, int32_t>, int32_t> votes;
         for (const auto& t : tables) ++votes[{t.mode, t.clock, t.skip}];
-        if (votes.empty()) return no("none of the tables can be in one row");
+        if (votes.empty()) return no(fit ? "no more groups" : "none of the tables can be in one row");
         // `flags` may ask for the next setting after it, and so on: a graph that gained nothing from its largest group has others.
         const int32_t past = (flags >> kFusePastShift) & 0xff;
         if (past >= int32_t(votes.size())) return no("no more groups");
@@ -283,7 +283,7 @@ bool plan_fuse(NodusHeadlessGraph* home, const std::vector<FusePlace>& asked, co
         plan.group = {}; plan.outer.clear(); plan.inside.clear();
     };
     for (;;) {
-    if (places.empty()) return no("none of the tables can be in one row");
+    if (places.empty()) return no(fit ? "no more groups" : "none of the tables can be in one row");
     plan.places = places;
     std::map<std::pair<NodusHeadlessGraph*, int32_t>, int32_t> of;       // a table -> its place in the group
     for (size_t i = 0; i < places.size(); ++i) of.emplace(std::pair(places[i].canvas, places[i].module), int32_t(i));
