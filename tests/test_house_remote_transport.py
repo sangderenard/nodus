@@ -1,6 +1,7 @@
 """Verify the wire layout and REST delivery independently of the house lay."""
 from __future__ import annotations
 
+from contextlib import closing
 import gzip
 import http.client
 import json
@@ -19,6 +20,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, BROWSER_PREVIEW_JOIN, BROWSER_PREVIEW_GRANT, BROWSER_PREVIEW_PROGRAM, decode_browser_preview_grant, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route, native_belongings, native_map_state
 import house_remote
+from house_play_gateways import GatewayDirectory
+from house_play_identity import Portal
 from house_text_terminal import PROGRESS, replies
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
@@ -52,6 +55,50 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_registered_gateway_preserves_the_browser_authority_for_join_and_text(self):
+        fixture = TransportFixture(None, None)
+        portal = Portal("https://play.example")
+        terminal = house_remote.TextTerminal(18761, seated=True)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = root / "gateways.json"
+            with (
+                ThreadingHTTPServer(("127.0.0.1", 0), handler_for(
+                    fixture, root, portal=portal, text_terminal=terminal)) as world,
+                ThreadingHTTPServer(("127.0.0.1", 0), handler_for(
+                    fixture, root, portal=portal, gateways=GatewayDirectory(registry, 0))) as front,
+            ):
+                registry.write_text(json.dumps({"house": world.server_port}), encoding="utf-8")
+                servers = (world, front)
+                for server in servers:
+                    threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    with closing(http.client.HTTPConnection("127.0.0.1", front.server_port, timeout=3)) as connection:
+                        for origin, extra, status, error in (
+                            ("https://direct.example:8766", {}, 503, "No live player graph"),
+                            ("https://play.example", {"X-Speaktome-Front-Host": "play.example"}, 503,
+                             "No live player graph"),
+                            ("https://unrelated.example", {}, 403, "Same-origin HTTPS required"),
+                        ):
+                            with self.subTest(origin=origin):
+                                headers = {"Host": "direct.example:8766", "Origin": origin,
+                                           "Content-Type": "application/json", **extra}
+                                connection.request("POST", "/instances/house/api/live/join", body="{}",
+                                                   headers=headers)
+                                response = connection.getresponse()
+                                self.assertEqual(response.status, status)
+                                self.assertEqual(json.loads(response.read()), {"error": error})
+                                connection.request("POST", "/instances/house/api/play/text",
+                                                   body='{"command":"look","session":""}',
+                                                   headers=headers)
+                                response = connection.getresponse()
+                                expected = (403, error) if status == 403 else (400, "Invalid player session")
+                                self.assertEqual(response.status, expected[0])
+                                self.assertEqual(json.loads(response.read()), {"error": expected[1]})
+                finally:
+                    for server in servers:
+                        server.shutdown()
+
     def test_text_gateway_is_capability_gated_and_rejects_cross_origin_commands(self):
         fixture = TransportFixture(None, None)
         for terminal in (None, house_remote.TextTerminal(18761)):

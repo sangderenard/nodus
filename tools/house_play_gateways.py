@@ -14,8 +14,9 @@ from urllib.parse import parse_qs, urlsplit
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 PREFIX = "/instances/"
 MAX_OFFER_BYTES = 16384
-CLIENT_HEADERS = ("Accept", "Accept-Encoding", "Content-Type", "Cookie", "Origin",
-                  "Referer", "Sec-Fetch-Site", "If-None-Match", "Range", "Idempotency-Key")
+ORIGIN_HEADERS = ("Host", "X-Speaktome-Front-Host", "Origin", "Sec-Fetch-Site")
+CLIENT_HEADERS = (*ORIGIN_HEADERS, "Accept", "Accept-Encoding", "Content-Type", "Cookie",
+                  "Referer", "If-None-Match", "Range", "Idempotency-Key")
 RESPONSE_HEADERS = ("Content-Type", "Content-Encoding", "Cache-Control", "ETag", "Vary",
                     "Content-Range", "Accept-Ranges", "Cross-Origin-Embedder-Policy",
                     "Cross-Origin-Opener-Policy", "Cross-Origin-Resource-Policy",
@@ -42,10 +43,17 @@ class GatewayDirectory:
 
     @staticmethod
     def headers(request):
+        # Let the selected gateway validate the same authority the browser
+        # reached. The registry still decides which loopback socket to open.
+        if (not request.headers.get("Host")
+                or any(len(request.headers.get_all(name, [])) > 1 for name in ORIGIN_HEADERS)):
+            return None
         return {name: request.headers[name] for name in CLIENT_HEADERS if name in request.headers}
 
     def offers(self, request):
         headers = self.headers(request)
+        if headers is None:
+            return []
         headers.pop("Accept-Encoding", None)
 
         def offer(entry):
@@ -83,7 +91,9 @@ class GatewayDirectory:
             port = self.entries().get(incoming[0]) if set(query) == {"instance"} and len(incoming) == 1 else None
         except (ValueError, OSError):
             port = None
+        incoming_headers = self.headers(request)
         if (port is None or request.command != "GET"
+                or incoming_headers is None
                 or request.headers.get("Upgrade", "").lower() != "websocket"
                 or not request.headers.get("Sec-WebSocket-Key")):
             request.json(400, {"error": "Invalid instance socket request"})
@@ -95,9 +105,9 @@ class GatewayDirectory:
             return True
         request.close_connection = True
         with upstream:
-            headers = [("Host", f"127.0.0.1:{port}"), ("Connection", "Upgrade"), ("Upgrade", "websocket")]
-            for name in ("Origin", "Cookie", "Sec-Fetch-Site", "Sec-WebSocket-Key", "Sec-WebSocket-Version"):
-                value = request.headers.get(name, "")
+            headers = [("Connection", "Upgrade"), ("Upgrade", "websocket")]
+            for name in (*ORIGIN_HEADERS, "Cookie", "Sec-WebSocket-Key", "Sec-WebSocket-Version"):
+                value = incoming_headers.get(name, request.headers.get(name, ""))
                 if value and not any(mark in value for mark in ("\r", "\n")):
                     headers.append((name, value))
             opening = "GET /api/live/ws HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in headers) + "\r\n"
@@ -136,6 +146,10 @@ class GatewayDirectory:
         if port is None:
             request.json(404, {"error": "No such player gateway"})
             return True
+        headers = self.headers(request)
+        if headers is None:
+            request.json(400, {"error": "Invalid player origin headers"})
+            return True
         body = None
         if request.command == "POST":
             lengths = request.headers.get_all("Content-Length", [])
@@ -148,7 +162,7 @@ class GatewayDirectory:
             path += "?" + target.query
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as connection:
             try:
-                connection.request(request.command, path, body=body, headers=self.headers(request))
+                connection.request(request.command, path, body=body, headers=headers)
                 response = connection.getresponse()
             except (OSError, http.client.HTTPException):
                 request.json(503, {"error": "The selected player gateway is unavailable"})
