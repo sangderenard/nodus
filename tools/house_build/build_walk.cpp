@@ -438,6 +438,11 @@ void lay_walker(HouseBuild& h) {
     }
     settings.player_journeys=h.has("map_player_journeys");
     settings.player_service=settings.player_journeys && h.has("inventory_fixed_service");
+    // A machine that claims a space of its own (house/confine_claim.h) is heard by the walker that has the pins for it.
+    for (auto& line:h.lines_of("map_chip_cable")) {
+        std::string from,out,to;
+        settings.confines=settings.confines || (line>>std::quoted(from)>>std::quoted(out)>>std::quoted(to) && to=="walker");
+    }
     const bool browser_actors = !browser_source.empty() && h.has("map_avatar_pose") && h.has("map_joystick_reader");
     settings.keyed_live_actors = (browser_actors || settings.player_journeys) &&
         h.has("map_occupancy") && h.pather_installed();
@@ -637,7 +642,7 @@ void lay_walker(HouseBuild& h) {
         boundary_in(canvas, "curtain_seat", t, port(row, 10), fifo(sizeof(Tool::CurtainSeat), 64));
     if (h.has("map_go_to")) {
         // The connector is only the carrier's boundary traces. The same powered walker owns every contact.
-        const int legacy_contacts = contacts - (settings.player_journeys ? 2 : 0) - settings.player_service;
+        const int legacy_contacts = contacts - (settings.player_journeys ? 2 : 0) - settings.player_service - 3 * settings.confines;
         const int fps = legacy_contacts - 3;
         boundary_out(canvas, "fps_position", t, port(row, fps), fifo(sizeof(navigation::Position), 1, 1));
         boundary_in(canvas, "fps_route", t, port(row, fps + 1), tensor_fifo(1, 0));
@@ -708,7 +713,7 @@ void lay_walker(HouseBuild& h) {
         if(nav.player_journeys) {
             h.cable("@"+card+".pather:player journey route > @"+walk_board+".walk_collide:player journey route",
                     "bytes 8 slots 4 type abstract-tensor empty skip");
-            boundary_out(canvas,"player_journey_result",t,port(row,contacts-1-settings.player_service),
+            boundary_out(canvas,"player_journey_result",t,port(row,contacts-1-settings.player_service-3*settings.confines),
                          fifo(sizeof(navigation::PlayerJourneyResult),8));
         }
         if (!nodus_headless_set_module_empty_input(canvas,pt,1)) throw std::runtime_error("Cannot clock PATHER");

@@ -410,6 +410,10 @@ std::string rocker_board(const HouseBuild& h, const std::string& owner) {
             if (slash != std::string::npos && board.compare(0, slash, owner) == 0 && slash == owner.size())
                 return std::string_view(key) == "map_resident_rack" ? board + ".nn_input" : board;
         }
+    for (auto& line : h.lines_of("map_chip_machine")) {
+        std::string unit, board;
+        if (line >> std::quoted(unit) >> std::quoted(board) && unit == owner) return board;
+    }
     // The creature view's switch: behind it is its own rack's battery (build_creature_view).
     for (auto& line : h.lines_of("map_creature_view")) {
         std::string rack, board;
@@ -800,6 +804,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_compute_cable_kernel", "map_compute_cable_meter",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
+        "map_chip_machine", "map_chip_cable", "map_chip_control", "map_chip_timing", "timing_crystal",
         "map_occupancy", "map_occupant", "map_place", "map_surface", "map_edge", "map_chip",
         "map_spawn", "map_seed", "map_read", "map_placement_bounds",
         "map_player_journeys", "map_retain_player_inventory", "map_inventory_board", "map_player_seat_board",
@@ -839,6 +844,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     house_build::build_plants(build);
     if (playable) {
         house_build::build_play_boundary(build);
+        house_build::build_chip_machines(build);
         house_build::build_creature_view(build);
         house_build::build_cables(build);
         auto peer = std::filesystem::path(destination);

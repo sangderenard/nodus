@@ -1,6 +1,7 @@
 #pragma once
 // The walker's world: its geometry, doors, curtains and colliders, and the walk the compiled law steps. Walk / Collide
 // owns one; the shell's mirror of its state wire is a copy.
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +38,23 @@ struct Support {
     Vec origin, u, v;
     int pose{};
     bool contains(double x, double z) const;
+};
+
+// A space a machine has claimed (house/confine_claim.h). While it holds contact there, who is inside stands on its ground
+// and on nothing else: the machine solves the contact and sends it, and the walker only obeys.
+struct Confine {
+    int machine{};
+    bool contact{}, solved{};
+    Vec low{}, high{};
+    Point2 foot{}, slope{}, belt{};     // where the contact was solved, how the ground leans there and how it runs
+    double height{};
+    std::array<double,4> free{};        // how far from that place to a face too high to step on: +x, -x, +z, -z
+    double at(double x, double z) const {
+        return height + slope[0]*std::clamp(x-foot[0],-.1,.1) + slope[1]*std::clamp(z-foot[1],-.1,.1);
+    }
+    bool holds(const Vec& at) const {
+        return contact && at[0]>=low[0] && at[0]<=high[0] && at[1]>=low[1] && at[1]<=high[1] && at[2]>=low[2] && at[2]<=high[2];
+    }
 };
 
 struct Door {
@@ -140,6 +158,11 @@ struct WalkState : WalkActor {
     // Counts the doors' and curtains' moves, so a reader sees that they moved without being told by the mover.
     std::uint64_t motion_revision{};
     std::vector<Support> surfaces;
+    std::vector<Confine> confines;   // the machines' claims; they arrive on wires and are not saved
+    const Confine* confine_at(const Vec& at) const {
+        for (const auto& c : confines) if (c.holds(at)) return &c;
+        return nullptr;
+    }
     std::map<std::string, std::size_t> physics_in, physics_out;
     std::vector<double> inputs, outputs;
     // The weather vane's cross and arrow: one pose turned about the mast from the heading they were built at.

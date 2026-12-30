@@ -19,6 +19,7 @@
 #include "inventory.h"
 #include "hal_panel.h"
 #include "pond_ground.h"
+#include "confine_claim.h"
 #include "fabric_spring_state_tool.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -146,10 +147,13 @@ struct WalkCollideSettings {
     bool loop_end{};
     bool player_journeys{};
     bool player_service{};
+    // Its last three pins: machines' claims in and the contacts they solved in (house/confine_claim.h), and out who may be in
+    // one: F64[8], the eye x y z, the yaw and pitch, the walking speed along x and z, 1 when standing.
+    bool confines{};
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
         if ((player_service && !player_journeys) || (player_journeys && !keyed_live_actors)) return false;
-        if (!house::open_settings(w, house::magic("WALK"), player_service ? 10 : player_journeys ? 9 : loop_end ? 8 : keyed_live_actors ? 7 : 6)) return false;
+        if (!house::open_settings(w, house::magic("WALK"), confines ? 11 : player_service ? 10 : player_journeys ? 9 : loop_end ? 8 : keyed_live_actors ? 7 : 6)) return false;
         walk_collide_detail::write_world(w, world);
         w(resident)(controller)(player)(avatar_pose)(eye)(target)(authored_eye)(driven);
         w(std::uint64_t(places.size()));
@@ -160,13 +164,14 @@ struct WalkCollideSettings {
         w(std::uint64_t(actors.size()));
         for(const auto& actor:actors)w(actor.identity)(actor.eye)(actor.room);
         w(local_room);
+        if (confines) return w(keyed_live_actors)(loop_end)(player_journeys)(player_service).ok;
         if (keyed_live_actors || loop_end) w(keyed_live_actors);
         return w.ok && (!player_journeys || w(loop_end).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>10) return false;
+        if (!r(magic)(version).ok || magic!=house::magic("WALK") || version<2 || version>11) return false;
         WalkCollideSettings read;
         walk_collide_detail::read_world(r, read.world);
         r(read.resident)(read.controller)(read.player)(read.avatar_pose)(read.eye)(read.target)(read.authored_eye)(read.driven);
@@ -195,10 +200,16 @@ struct WalkCollideSettings {
         if (version>=6 && (!r(read.local_room).ok || read.local_room < -1 ||
             (read.local_room >= 0 && std::size_t(read.local_room) >= read.places.size()))) return false;
         if (version >= 7 && (!r(read.keyed_live_actors).ok || (version == 7 && !read.keyed_live_actors))) return false;
-        read.loop_end = version == 8;
-        read.player_journeys = version >= 9;
-        read.player_service = version == 10;
-        if (read.player_journeys && (!read.keyed_live_actors || !r(read.loop_end).ok)) return false;
+        read.confines = version == 11;
+        if (read.confines) {
+            if (!r(read.loop_end)(read.player_journeys)(read.player_service).ok ||
+                (read.player_service && !read.player_journeys) || (read.player_journeys && !read.keyed_live_actors)) return false;
+        } else {
+            read.loop_end = version == 8;
+            read.player_journeys = version >= 9;
+            read.player_service = version == 10;
+            if (read.player_journeys && (!read.keyed_live_actors || !r(read.loop_end).ok)) return false;
+        }
         if (read.lift.enabled()) for (int pose:{read.lift.car,read.lift.gate,read.lift.west,read.lift.east})
             if (pose<1 || size_t(pose)>=read.world.poses.size()) return false;
         if (!r.ok) return false;
@@ -277,11 +288,14 @@ public:
     int32_t resident_navigation_pin() const {return actor_live_use_pin()+1;}
     static int32_t configured_port_count(const WalkCollideSettings& settings) {
         return first_drive+21+2*int32_t(settings.driven.size())+(settings.separate_bake?4:0)+
-            3*int32_t(settings.actors.size())+(!settings.actors.empty()||settings.keyed_live_actors)+(settings.player_journeys?2:0)+settings.player_service;
+            3*int32_t(settings.actors.size())+(!settings.actors.empty()||settings.keyed_live_actors)+(settings.player_journeys?2:0)+settings.player_service+3*settings.confines;
     }
     int32_t fps_pin() const {return resident_navigation_pin()+2;}
-    int32_t row_port_count() const override { return fps_pin()+3+(settings_.player_journeys?2:0)+settings_.player_service; }
+    int32_t row_port_count() const override { return fps_pin()+3+(settings_.player_journeys?2:0)+settings_.player_service+3*settings_.confines; }
     ToolRowPort row_port(int32_t pin) const override {
+        if(settings_.confines&&pin==row_port_count()-3)return {ToolPortKind::Argument,0.f,.99f,"confine claim",sizeof(std::uint64_t)};
+        if(settings_.confines&&pin==row_port_count()-2)return {ToolPortKind::Argument,0.f,.99f,"confine contact",sizeof(std::uint64_t)};
+        if(settings_.confines&&pin==row_port_count()-1)return {ToolPortKind::Return,1.f,.99f,"occupant",sizeof(std::uint64_t)};
         if(pin==fps_pin())return {ToolPortKind::Return,1.f,.99f,"FPS navigation",sizeof(navigation::Position)};
         if(pin==fps_pin()+1)return {ToolPortKind::Argument,0.f,.99f,"FPS route",sizeof(std::uint64_t)};
         if(pin==fps_pin()+2)return {ToolPortKind::Return,1.f,.99f,"FPS result",sizeof(navigation::JourneyResult)};
@@ -384,6 +398,24 @@ public:
             std::size_t used{};
             for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,edit_pin,&edit,sizeof(edit),&used);)
                 if (used==sizeof(edit)) apply(*world,edit);
+            // The machines' claims on their own spaces and the contacts they solve there: the newest of each machine.
+            if (settings_.confines && !blocked) for (const int which : {3,2})
+                for (std::uint64_t handle{}; ports->consume(ports->host,row_port_count()-which,&handle,sizeof(handle),&used);) {
+                    if (used!=sizeof(handle) || !handle) continue;
+                    const auto g=machines::claim_numbers(handle);
+                    if (g.empty()) continue;
+                    auto confine=std::ranges::find(world->confines,int(g[0]),&Confine::machine);
+                    if (confine==world->confines.end()) confine=world->confines.insert(confine,Confine{int(g[0])});
+                    if (which==3) {
+                        if (const auto claim=machines::ConfineClaim::of(g)) {
+                            confine->contact=claim->contact;confine->low=claim->low;confine->high=claim->high;
+                        }
+                    } else if (g.size()==12 && std::ranges::all_of(g,[](double v){return std::isfinite(v);})) {
+                        confine->foot={g[1],g[2]};confine->height=g[3];confine->slope={g[4],g[5]};confine->belt={g[6],g[7]};
+                        std::copy(g.begin()+8,g.end(),confine->free.begin());
+                        confine->solved=true;
+                    }
+                }
             // The Avatar Projector's pose for the Resident's body.
             for (Edit edit{}; !(blocked=world->vertical_pending()) && ports->consume(ports->host,avatar_pin,&edit,sizeof(edit),&used);)
                 if (used==sizeof(edit) && edit.kind==Edit::pose && avatar_pose_>0) {
@@ -585,6 +617,12 @@ public:
                                                       world->height()};
             if (std::memcmp(&place,&place_,sizeof(place)) && ports->can_publish(ports->host,12,1) &&
                 ports->publish(ports->host,12,&place,sizeof(place))) place_=place;
+            if (settings_.confines && ports->can_publish(ports->host,row_port_count()-1,1)) {
+                const auto eye=world->eye();
+                auto signal=walk_tensor(NODUS_DTYPE_F64,std::vector<double>{eye[0],eye[1],eye[2],world->yaw,world->pitch,
+                    world->velocity[0],world->velocity[1],world->grounded?1.:0.});
+                if (!ports->publish(ports->host,row_port_count()-1,&signal,sizeof(signal))) nodus_tensor_destroy(signal);
+            }
             std::vector<double> openings;
             for (const auto& door:world->doors)
                 openings.push_back(door.open==door.initial?0.:std::clamp((door.value-door.initial)/(door.open-door.initial),0.,1.));

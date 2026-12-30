@@ -125,6 +125,7 @@ struct HouseBuild {
     std::multimap<std::string, Split> splits;                 // by the source table's identity
     // The control desk's output for each rocker circuit, by its owner: the desk is laid before some of their tables stand.
     std::map<std::string, std::string> paddles;
+    std::vector<std::string> own_clocks;   // boards that run once a tick on a thread of their own, whatever has come (build_cables)
     // Says which row ports have more than one cable: only the first of them carries anything.
     void report_doubled_cables() const;
 };
@@ -223,6 +224,10 @@ void build_device_peer(HouseBuild&,const std::filesystem::path&); // independent
 void build_benches(HouseBuild&);        // map_bench, map_phosphor: a bench of instruments, each its own table, and its tube's screen
 void build_plants(HouseBuild&);         // map_plants: object tables of growing plants, cabled to the walker
 void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
+void build_chip_machines(HouseBuild&);  // map_chip_machine: machines whose tables their package's chip programs spell out
+// A control that belongs to a chip machine: the table it is on and what a press does there (map_chip_control).
+struct ChipControl { std::string board; std::vector<std::uint8_t> press; };
+std::map<std::string, ChipControl> chip_controls(const HouseBuild&);
 void build_play_boundary(HouseBuild&);  // the map's native player controls and video transport
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
 void build_player_state(HouseBuild&);   // map register and inventory for a map with authored player seats

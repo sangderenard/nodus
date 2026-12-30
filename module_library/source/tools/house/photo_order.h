@@ -58,6 +58,8 @@ inline constexpr int raster_photo_pin = 50;
 // U8 [h, w, 4], top row first). The line ends with whose picture it is, for the house builder's cables.
 inline constexpr int raster_panel_pin = 51, raster_panel_count = 8;
 inline constexpr int raster_cable_meter_pin = raster_panel_pin + raster_panel_count;
+// The machines' claims on their own spaces (confine_claim.h).
+inline constexpr int raster_claim_pin = raster_cable_meter_pin + 1;
 inline constexpr std::size_t photo_head = 39;
 
 inline std::vector<double> encode_photo_order(const PhotoOrder& o) {

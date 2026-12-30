@@ -457,7 +457,9 @@ void WalkWorld::complete_vertical() {
         throw std::runtime_error("Compiled world physics produced non-finite output");
     const double previous_foot = position[1]-height(), next_foot = next-height();
     double support = -std::numeric_limits<double>::infinity();
-    if (vertical_velocity <= .18) {
+    // In a space a machine has claimed the ground is the machine's.
+    const auto* confine = confine_at(position);
+    if (vertical_velocity <= .18 && !confine) {
         for (const auto& surface : surfaces) {
             const auto& matrix=poses.at(surface.pose);
             const auto origin=point(matrix,surface.origin);
@@ -467,9 +469,14 @@ void WalkWorld::complete_vertical() {
             if (moved.contains(position[0],position[2])) support=height;
         }
     }
+    // The machine's ground is met as it is here, up a slope and down it: who stood on it stays on it while it falls away
+    // no faster than a step.
+    if (vertical_velocity <= .18 && confine && confine->solved)
+        if (const double here = confine->at(position[0], position[2]); here <= previous_foot+step_height+.06 &&
+            here >= next_foot-(grounded ? step_height : .058)) support = here;
     // A low tread can overlap the floor below it. Keep the higher contact
     // while supported, then let the normal falling law handle the descent.
-    if (support<previous_foot-1e-5 && vertical_velocity <= .15) {
+    if (!confine && support<previous_foot-1e-5 && vertical_velocity <= .15) {
         for (const auto& box : colliders) {
             const double top = box.maximum[1];
             if (box.walk_support && top>support && previous_foot>=top-.035 && next_foot<=top+.012 &&
@@ -515,7 +522,19 @@ void WalkWorld::walk(double dt, double forward, double strafe, bool sprint, bool
         if (std::hypot(velocity[0], velocity[1]) < .008) velocity = {};
     }
     const Vec previous = position;
+    // On a machine's ground the walker's own step ends at a face too high to step on, and then the ground carries them.
+    const auto* confine = confine_at(previous);
+    const bool stands = confine && confine->solved && grounded &&
+        std::abs(confine->at(previous[0], previous[2])-(previous[1]-height())) < .06;
+    if (confine && confine->solved) for (std::size_t axis = 0; axis < 2; ++axis) {
+        const double room = std::max(0., confine->free[2*axis+(velocity[axis] < 0)]-radius);
+        if (std::abs(velocity[axis])*dt > room) velocity[axis] = std::copysign(room/dt, velocity[axis]);
+    }
     Vec target = previous + Vec{velocity[0]*dt, 0, velocity[1]*dt};
+    if (stands) {
+        target[0] += confine->belt[0]*dt;
+        target[2] += confine->belt[1]*dt;
+    }
     horizontal(previous, target);
     for (int axis : {0, 2}) target[axis] = std::clamp(target[axis], minimum[axis]+radius, maximum[axis]-radius);
     position = target;

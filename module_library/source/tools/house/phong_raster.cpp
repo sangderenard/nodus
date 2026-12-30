@@ -1,5 +1,6 @@
 // The Phong raster row (phong_raster.h): the PHONG_GL draw, as Nodus code. Machine code like the Phong board's chips.
 // Drawing code that used to run on the shell's OpenGL worker threads lives here; the shell keeps no part of it.
+#include "confine_claim.h"
 #include "house/video_profile.h"
 #include "nodus_video_frame_key.h"
 #include "phong_raster.h"
@@ -214,6 +215,26 @@ void main() {
     vWorld = position;
     gl_Position = uMVP*vec4(position,1.0);
 })";
+// A panel's picture over the part that shows it (panel_surface): the picture's place is the part's as it was built, seen along
+// the panel's normal, so a mesh that bends and a wall that moves carry it with them.
+constexpr const char* panel_surface_vertex = R"(#version 430 core
+layout(location=0) in vec3 position;
+layout(location=1) in vec3 normal;
+uniform mat4 uViewProj;
+uniform mat4 uPlaced;
+uniform mat4 uPose;
+uniform vec3 uCenter;
+uniform vec3 uRight;
+uniform vec3 uUp;
+out vec2 vPicture;
+out float vFacing;
+void main() {
+    vec4 built = uPlaced*vec4(position,1.0);
+    vec3 from = built.xyz-uCenter;
+    vPicture = vec2(dot(from,uRight)+.5,.5-dot(from,uUp));
+    vFacing = dot(normalize(mat3(uPlaced)*normal),normalize(cross(uRight,uUp)));
+    gl_Position = uViewProj*(uPose*built);
+})";
 constexpr const char* mesh_fragment = R"(#version 430 core
 in vec3 vNormal;
 in vec3 vView;
@@ -414,6 +435,11 @@ struct StudioPlacement {
     V3 center{};
     M4 transform{identity_matrix};
     std::string emitter_profile, emitter_group;
+    // What lies over this part (panel_surface): the panel_screen whose picture it is, the region of that picture (left, top,
+    // width, height, of 1), and the face it lies on as it was built: its middle, and its right and up a whole picture long.
+    int panel{-1};
+    std::array<float,4> panel_region{0.f,0.f,1.f,1.f};
+    V3 panel_center{}, panel_right{}, panel_up{};
 };
 // A screen the house declares: its centre, its right and up and its normal, in the house frame, and its picture's size.
 struct ScreenSurface { V3 center{}, right{}, up{}, normal{}; int width{}, height{}; };
@@ -591,6 +617,18 @@ StudioScene parse_scene(const std::string& text, const std::string& folder,bool 
             panel.normal = cross_of(panel.right,panel.up);
             for (double& x : panel.right) x /= 2.*half[0];
             for (double& x : panel.up) x /= 2.*half[1];
+        } else if (key == "panel_surface" && !scene.placements.empty()) {
+            // The part before shows the panel_screen of this number (from 0) over itself, bent and moved as it is: the region of
+            // the picture, then the face's middle, right and up (unit vectors) and half its width and height.
+            auto& p = scene.placements.back();
+            std::array<double,2> half{};
+            row >> p.panel;
+            for (float& v : p.panel_region) row >> v;
+            for (auto* v : {&p.panel_center,&p.panel_right,&p.panel_up}) for (double& x : *v) row >> x;
+            row >> half[0] >> half[1];
+            if (!row || p.panel < 0 || !(half[0]>0.) || !(half[1]>0.)) throw std::runtime_error("Invalid panel surface");
+            for (double& x : p.panel_right) x /= 2.*half[0];
+            for (double& x : p.panel_up) x /= 2.*half[1];
         } else if (key == "curtain" && !scene.placements.empty()) {
             const auto& placement = scene.placements.back();
             auto& track = scene.curtains.emplace_back();
@@ -934,7 +972,7 @@ struct Casting {
 //   cartoon     paint, cells and depth as textures the ink pass reads, drawn multisampled when asked
 struct LiveShaders {
     Gl& gl;
-    Prog base, cel, ink, lamps, screen_linear, screen_layers;
+    Prog base, cel, ink, lamps, screen_linear, screen_layers, screen_surface;
     GLuint surfaces_buffer{}, surfaces{}, lamp_buffer{}, lamp_table{}, compare{}, box_target{}, cel_target{}, cel_samples_target{};
     std::array<GLuint,2> box{};
     std::array<GLuint,3> cel_textures{}, cel_samples{};
@@ -959,13 +997,43 @@ struct LiveShaders {
         if (!in) throw std::runtime_error(std::string("Missing live shader ")+name);
         return std::string(std::istreambuf_iterator<char>(in),{});
     }
+    // A screen's picture, on the side of its part that faces as the panel does.
+    static std::string surface_picture(std::string fragment) {
+        const std::string head="void main() {";
+        const auto at=fragment.find(head);
+        if (at==std::string::npos) throw std::runtime_error("The live screen shader has no main");
+        fragment.insert(at+head.size(),"\n    if (vFacing <= 0.02 || any(lessThan(vPicture,vec2(0.0))) || any(greaterThan(vPicture,vec2(1.0)))) discard;");
+        // To an eye in the space the machine holds, the picture is what the machine drew: 1 its display values as they are,
+        // 2 the light a lens pass at this exposure turns back into them.
+        const auto end=fragment.rfind('}');
+        fragment.insert(end,R"(
+    if (uAsDrawn == 1) FragColor = vec4(as_display(texture(uPicture,in_region()).rgb),1.0);
+    if (uAsDrawn == 2) FragColor = vec4(before_curve(as_display(texture(uPicture,in_region()).rgb))/max(uPictureGain,1e-6),1.0);
+)");
+        for (std::size_t seen=0;(seen=fragment.find("texture(uPicture, vPicture)",seen))!=std::string::npos;)
+            fragment.replace(seen,27,"texture(uPicture,in_region())");
+        fragment.insert(fragment.find(head),R"(in float vFacing;
+uniform vec4 uRegion;
+uniform vec4 uInside;
+vec2 in_region() { return clamp(uRegion.xy+vPicture*uRegion.zw,uInside.xy,uInside.zw); }
+uniform int uAsDrawn;
+vec3 as_display(vec3 c) { return mix(c*12.92,1.055*pow(c,vec3(1.0/2.4))-0.055,step(vec3(0.0031308),c)); }
+vec3 before_curve(vec3 d) {
+    vec3 y = min(mix(d/12.92,pow((d+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),d)),vec3(0.98));
+    vec3 a = 2.51-2.43*y, b = 0.03-0.59*y, c = -0.14*y;
+    return (-b+sqrt(max(b*b-4.0*a*c,vec3(0.0))))/(2.0*a);
+}
+)");
+        return fragment;
+    }
     LiveShaders(Gl& g, const std::filesystem::path& folder)
         : gl(g), base(g,text(folder,"live_base.vert.glsl"),text(folder,"live_base.frag.glsl")),
           cel(g,text(folder,"live_base.vert.glsl"),text(folder,"live_cel.frag.glsl")),
           ink(g,text(folder,"live_fullscreen.vert.glsl"),text(folder,"live_cel_ink.frag.glsl")),
           lamps(g,text(folder,"live_fullscreen.vert.glsl"),text(folder,"live_lamps.frag.glsl")),
           screen_linear(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_linear.frag.glsl")),
-          screen_layers(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_layers.frag.glsl")) {
+          screen_layers(g,text(folder,"live_screen.vert.glsl"),text(folder,"live_screen_layers.frag.glsl")),
+          screen_surface(g,panel_surface_vertex,surface_picture(text(folder,"live_screen_linear.frag.glsl"))) {
         gl.GenBuffers(1,&surfaces_buffer);
         gl.GenBuffers(1,&lamp_buffer);
         gl.GenTextures(1,&surfaces);
@@ -1698,6 +1766,13 @@ public:
     // A screen's picture, 8-bit RGBA with its top row first. A screen the house did not declare is ignored. The video
     // screens (projector, Lab TV, the exposure rack's monitors) take frames as the render targets hold them, bottom row
     // first and raw; the drawn surfaces (console, blueprint, light profile) keep their top row first and sRGB.
+    void set_claims(const std::map<int,ConfineClaim>& claims) { claims_ = claims; }
+    // A machine's own screens show its picture only while it holds the picture of its space.
+    const ConfineClaim* claim_of(std::size_t panel) const {
+        for (const auto& [machine,claim] : claims_) if (claim.has_panel(int(panel))) return &claim;
+        return nullptr;
+    }
+    bool panel_dark(std::size_t panel) const { const auto* claim = claim_of(panel); return claim && !claim->picture; }
     void set_panel(std::size_t which, const std::uint8_t* rgba, int width, int height) {
         auto& s = panels_[which];
         if (!s.id || width < 1 || height < 1) return;
@@ -3534,9 +3609,40 @@ void main(){
         program.integer("uLinearOutput",linear);
         program.integer("uDecode",0);
         for (std::size_t i = 0; i < panels_.size(); ++i) {
-            if (!panels_[i].uploaded) continue;
+            if (!panels_[i].uploaded || panel_dark(i) || std::ranges::any_of(scene_.placements,[&](const auto& p) { return p.panel == int(i); })) continue;
             gl_.BindTexture(GL_TEXTURE_2D,panels_[i].id);
             live_quad(program,mvp,eye,scene_.panels[i],false);
+        }
+        const Prog& over = live_->screen_surface;
+        bool begun = false;
+        for (const auto& p : scene_.placements) {
+            if (p.panel < 0 || std::size_t(p.panel) >= std::min(panels_.size(),scene_.panels.size()) || !panels_[std::size_t(p.panel)].uploaded ||
+                panel_dark(std::size_t(p.panel))) continue;
+            if (!begun) {
+                begun = true;
+                gl_.BindVertexArray(vao_);
+                gl_.UseProgram(over.id);
+                over.integer("uPicture",live_picture_unit);
+                over.scalar("uPictureGain",exposure);
+                over.integer("uLinearOutput",linear);
+                over.integer("uDecode",0);
+                gl_.UniformMatrix4fv(over.location("uViewProj"),1,GL_FALSE,mvp.data());
+            }
+            const auto* claim = claim_of(std::size_t(p.panel));
+            over.integer("uAsDrawn",claim && claim->holds(eye) ? linear ? 2 : 1 : 0);
+            const auto& region = p.panel_region;
+            const auto& panel = scene_.panels[std::size_t(p.panel)];
+            gl_.Uniform4f(over.location("uRegion"),region[0],region[1],region[2],region[3]);
+            gl_.Uniform4f(over.location("uInside"),region[0]+.5f/float(panel.width),region[1]+.5f/float(panel.height),
+                          region[0]+region[2]-.5f/float(panel.width),region[1]+region[3]-.5f/float(panel.height));
+            const auto& pose = p.pose >= 0 && std::size_t(p.pose) < scene_.poses.size() ? scene_.poses[std::size_t(p.pose)] : identity_matrix;
+            gl_.UniformMatrix4fv(over.location("uPlaced"),1,GL_FALSE,p.transform.data());
+            gl_.UniformMatrix4fv(over.location("uPose"),1,GL_FALSE,pose.data());
+            gl_.Uniform3f(over.location("uCenter"),float(p.panel_center[0]),float(p.panel_center[1]),float(p.panel_center[2]));
+            gl_.Uniform3f(over.location("uRight"),float(p.panel_right[0]),float(p.panel_right[1]),float(p.panel_right[2]));
+            gl_.Uniform3f(over.location("uUp"),float(p.panel_up[0]),float(p.panel_up[1]),float(p.panel_up[2]));
+            gl_.BindTexture(GL_TEXTURE_2D,panels_[std::size_t(p.panel)].id);
+            gl_.DrawArrays(GL_TRIANGLES,GLint(p.first),GLsizei(p.count));
         }
         gl_.DepthMask(GL_TRUE);
         gl_.DepthFunc(GL_LESS);
@@ -4121,6 +4227,7 @@ void main() {
     std::array<std::size_t,4> material_floats_{};
     std::array<ScreenTexture,std::size_t(Screen::count)> screens_{};
     std::array<ScreenTexture,raster_panel_count> panels_{};
+    std::map<int,ConfineClaim> claims_;
     struct PanelView { M4 mvp; V3 eye; float exposure; bool linear; };
     std::optional<PanelView> panel_view_;                    // where the next draw_materials shows them from
     std::map<unsigned,std::uint64_t> mesh_revisions_;
@@ -5029,7 +5136,7 @@ public:
     // materials (the material library's).
     static_assert(raster_profile_pin == raster_bake_video_pin+1 && raster_photo_order_pin == raster_profile_pin+1 &&
                   raster_photo_pin == raster_photo_order_pin+1 && raster_panel_pin == raster_photo_pin+1);
-    int32_t row_port_count() const override { return raster_cable_meter_pin+1; }
+    int32_t row_port_count() const override { return raster_claim_pin+1; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -5045,6 +5152,7 @@ public:
         if (i >= 8 && i < 13) return {ToolPortKind::Argument,0.f,.22f+.04f*float(i-8),tables[i-8],8};
         if (i >= 13 && i < 35) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),extras[i-13],8};
         if (i == 35) return {ToolPortKind::Return,1.f,.9f,"camera orders",8};
+        if (i == raster_claim_pin) return {ToolPortKind::Argument,0.f,.955f,"confine claim",8};
         if (i == raster_cable_meter_pin) return {ToolPortKind::Argument,0.f,.95f,"cable load LED poses",8};
         if (i >= 36 && i < 40) {
             static constexpr const char* poses[]{"inventory part poses","tone glyph poses","monitor knob pose","light panel knob poses"};
@@ -5248,6 +5356,9 @@ private:
         });
         static constexpr Screen later[]{Screen::blueprint,Screen::light_profile,Screen::hdr_linear,Screen::hdr_display};
         for (int k = 0; k < 4; ++k) drain(port,22+k,[&](std::uint64_t handle) { take_picture(handle,later[k]); });
+        drain(port,raster_claim_pin,[&](std::uint64_t handle) {
+            if (const auto claim = ConfineClaim::of(claim_numbers(handle))) { claims_[claim->machine] = *claim; claims_changed_ = true; }
+        });
         for (int k = 0; k < raster_panel_count; ++k)
             drain(port,raster_panel_pin+k,[&](std::uint64_t handle) { take_picture(handle,panel_pictures_[std::size_t(k)]); });
         drain(port,26,[&](std::uint64_t handle) {
@@ -5483,6 +5594,7 @@ private:
         }
         for (std::size_t k = 0; k < panel_pictures_.size(); ++k) {
             auto& picture = panel_pictures_[k];
+            if (claims_changed_ && !k) studio.set_claims(claims_);
             if (picture.dirty) studio.set_panel(k,picture.rgba.data(),picture.width,picture.height);
             picture.dirty = false;
         }
@@ -6296,6 +6408,8 @@ private:
     std::optional<SkyState> sky_;
     std::array<Picture,std::size_t(Screen::count)> pictures_{};
     std::array<Picture,raster_panel_count> panel_pictures_{};
+    std::map<int,ConfineClaim> claims_;
+    bool claims_changed_{};
     std::array<double,6> console_view_{0.,0.,1.,1.,1.,1.};
     std::array<double,2> player_pixel_{};
     std::map<std::string,std::array<double,4>> lamps_;

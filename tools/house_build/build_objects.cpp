@@ -1774,6 +1774,7 @@ void lay_control_desk(HouseBuild& h) {
         face.native_packet.assign(bytes,bytes+sizeof(packet));
     };
     const auto circuits=rocker_circuits(h);
+    const auto chips=chip_controls(h);
     const auto action_index=[](const auto& names,const std::string& action) {
         const auto found=std::ranges::find(names,action);
         return found==names.end()?-1:int(found-names.begin());
@@ -1798,6 +1799,12 @@ void lay_control_desk(HouseBuild& h) {
             face.board=found->second;
         else if (machine=="dyno_cell_chip:dyno_cell" && dyno_board>=0)
             face.board=dyno_board;
+        else if (const auto chip=chips.find(identity); chip!=chips.end()) {
+            BoardControl press{};
+            std::memcpy(&press,chip->second.press.data(),sizeof(press));
+            face.field=press.field.data();
+            route(face,"@"+chip->second.board+".board_controls:0",press);
+        }
         else if (machine=="nodus.studio.phong.panel" && compute.contains("nodus.studio.phong.raster")) {
             const int code=action_index(phong_actions,action);
             if(code<0)continue;
@@ -2059,9 +2066,8 @@ void lay_edit_asker(HouseBuild& h) {
 }  // namespace
 
 void build_creature_view(HouseBuild& h) {
-    if (!h.has("map_creature_view")) return;
-    lay_creature_view(h);
-    lay_control_desk(h);
+    if (h.has("map_creature_view")) lay_creature_view(h);
+    if (h.has("map_creature_view") || h.has("map_chip_control")) lay_control_desk(h);
 }
 
 void restore_raster_job_rows(HouseBuild& h) {
