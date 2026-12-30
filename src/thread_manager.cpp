@@ -1013,22 +1013,23 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
         auto wake=std::make_shared<std::atomic<uint64_t>>(0);
         free_wakes_.push_back(wake);
         bool subscribed=true;
-        for (const auto& i:set.inputs) if (i.waits || i.any) subscribed &= gp_table_watch_fifo(set.table,i.edge,false,wake);
-        for (const auto& i:set.row_inputs) if (i.waits || i.any) subscribed &= gp_table_watch_fifo(i.table,i.edge,false,wake);
-        for (const auto& o:set.outputs) subscribed &= gp_table_watch_fifo(set.table,o.first,true,wake);
-        for (const auto& o:set.row_outputs) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
-        for (const auto& o:set.relief) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
         const int32_t clock = req.modules[static_cast<size_t>(set.module)].free_clock;
-        if (clock == 1 || clock < 0) {
-            const auto& source = free_served_[static_cast<size_t>(set.module)].source;
-            if (source.ticks) source.ticks->follow(wake);
-            else subscribed &= gp_table_watch_fifo(source.table, source.edge, false, wake);
-        }
-        // An encapsidated table is looked at also when nothing comes, or it would never be found idle.
+        // An encapsidated table is looked at also when nothing comes, or it would never be found idle; asleep,
+        // it wakes for a packet at any input, also one that holds nothing back.
         ITool* capsule = nullptr;
         if (clock == 0 && graph_runtime_ && set.module < static_cast<int>(graph_runtime_->module_plugin_instances.size())) {
             const auto& rows = graph_runtime_->module_plugin_instances[static_cast<size_t>(set.module)];
             if (rows.size() == 1 && nodus::is_row_capsule(rows[0].get())) capsule = rows[0].get();
+        }
+        for (const auto& i:set.inputs) if (i.waits || i.any || capsule) subscribed &= gp_table_watch_fifo(set.table,i.edge,false,wake);
+        for (const auto& i:set.row_inputs) if (i.waits || i.any || capsule) subscribed &= gp_table_watch_fifo(i.table,i.edge,false,wake);
+        for (const auto& o:set.outputs) subscribed &= gp_table_watch_fifo(set.table,o.first,true,wake);
+        for (const auto& o:set.row_outputs) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
+        for (const auto& o:set.relief) subscribed &= gp_table_watch_fifo(o.first,o.second,true,wake);
+        if (clock == 1 || clock < 0) {
+            const auto& source = free_served_[static_cast<size_t>(set.module)].source;
+            if (source.ticks) source.ticks->follow(wake);
+            else subscribed &= gp_table_watch_fifo(source.table, source.edge, false, wake);
         }
         if ((clock > 1 || capsule) && !free_period_stop_) free_period_stop_ = std::make_shared<FreePeriodStop>();
         const void* lane = req.modules[static_cast<size_t>(set.module)].table;
@@ -1115,11 +1116,14 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
             }
             if (capsule) {
                 FreePeriodStop::Timer timer;
+                auto last = std::chrono::steady_clock::now();
                 while (free_running_.load(std::memory_order_acquire)) {
                     const auto observed = wake->load(std::memory_order_acquire);
                     const bool ready = channels_ready();
                     if (ready) {
-                        local.dt = free_dt_.load(std::memory_order_acquire);
+                        const auto now = std::chrono::steady_clock::now();
+                        local.dt = std::chrono::duration<double>(now - last).count();
+                        last = now;
                         ++local.tick_id;
                         execute_module_iteration(local, set.module, true);
                     }

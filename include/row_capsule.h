@@ -19,6 +19,8 @@ namespace nodus {
 
 inline constexpr instance_policy::CapsulePolicy kCapsuleAsMade{instance_policy::CapsulePolicy::kMagic, 1, 0, 1, 200, 5000};
 
+// A row's state, whole: a merged row's with the tensors that wait inside it (fused_state.h). False when it saves none.
+bool whole_row_state(ITool& row, std::vector<uint8_t>& state);
 // Why a row's saved state is not all of it, so that it cannot change hands or sleep with it now; empty when it is.
 std::string row_state_unsaved(const std::vector<uint8_t>& state);
 // The stand-in for `row`, asleep, with the state the row has now (`saved` false: it saves none and starts afresh). With
@@ -35,6 +37,11 @@ std::string row_capsule_says(const ITool* row);
 // For a Free table with no clock, which otherwise looks only when a packet comes: in how many ms it has to be looked at
 // again though none does, or -1 when only a packet can change anything. `ran` false: this look found it nothing to run on.
 int32_t row_capsule_look(ITool* row, bool ran);
+
+// How its table ran before it was encapsidated (exec mode, Free clock), for whoever undoes it: a program of its own is not
+// waited for by the graph's ticks, so its table is a Free one with no clock meanwhile.
+struct CapsuleBefore { int32_t mode = 0, clock = 0; };
+CapsuleBefore* row_capsule_before(ITool* row);
 
 // What waits at a row's ports for it, and all it ever wrote there, summed; `host` is the scheduler's own port access
 // (thread_manager.cpp).

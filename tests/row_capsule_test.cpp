@@ -100,6 +100,8 @@ void whole(const fs::path& work, bool free) {
     auto s = through(3);
     CHECK(s.pid == _getpid() && s.runs == 1);
     const double here = tick_us(3000);
+    int32_t ran = -1;
+    CHECK(nodus_headless_get_module_exec_mode(g, target, &ran));
     CHECK(order("say") && line("could " + at() + " counts") && line("periods 1 200 5000"));
     CHECK(!order("capsules on at 0 77") && !order("capsules off") && !order("capsules set idle 100"));
     CHECK(order("capsules set idle 500\ncapsules set slow 100") && line("periods 1 100 500"));
@@ -107,6 +109,8 @@ void whole(const fs::path& work, bool free) {
     // Made one: its program starts, is found idle and ends; the state it had goes with it.
     CHECK(order("capsules on at " + at()) && line("capsule " + at()) && line("made " + at()));
     CHECK(!line("could " + at()));
+    int32_t mode = -1;
+    CHECK(nodus_headless_get_module_exec_mode(g, target, &mode) && mode == 3);     // no tick waits for it
     CHECK(within(15000, [] { return stands("dormant auto"); }));
     const double asleep = tick_us(3000);
     s = through(7);
@@ -164,6 +168,7 @@ void whole(const fs::path& work, bool free) {
     CHECK(s.runs == so_far + 1 && s.pid != _getpid());
 
     CHECK(order("capsules off") && line("could " + at() + " counts") && !line("capsule "));
+    CHECK(nodus_headless_get_module_exec_mode(g, target, &mode) && mode == ran);
     s = through(40);
     CHECK(s.runs == so_far + 2 && s.pid == _getpid());
     nodus_headless_destroy(g);

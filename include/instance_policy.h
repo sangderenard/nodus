@@ -8,7 +8,8 @@
 //   fusing set NAME NUMBER           one of kNumbers (fuse_keeper.cpp says what each is)
 //   fusing apart [CANVAS TABLE]      that fused table, or all of them, as the tables they were made of again
 //   capsules on [at CANVAS TABLE]    that table, or every fused one, goes on as a console program of its own (row_capsule.h),
-//                                    asleep once it is idle and started by input; a table of several rows is fused first
+//                                    off the tick, asleep once it is idle and started by input; a table of several rows is
+//                                    fused first
 //   capsules off [at CANVAS TABLE]   it, or every one made so, runs here again from where it was
 //   capsules auto | awake | rest     every encapsidated table sleeps by itself when nothing comes, or stays awake, or sleeps now
 //   capsules again                   one that failed may start again

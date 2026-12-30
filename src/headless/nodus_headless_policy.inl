@@ -246,7 +246,7 @@ int32_t run_instance_policy(NodusHeadlessGraph* g, const std::string& text, std:
         auto* canvas = tree[size_t(c)];
         WorkersStand still(canvas);
         char why[256] = {};
-        if (!gp_canvas_set_module_capsule(canvas->ctx, m, on ? &made_now : nullptr, why, int(sizeof(why)))) stuck += (stuck.empty() ? "" : ", ") + one_line(label_of(canvas, m)) + ": " + why;
+        if (!set_capsule(canvas, m, on ? &made_now : nullptr, why, int(sizeof(why)))) stuck += (stuck.empty() ? "" : ", ") + one_line(label_of(canvas, m)) + ": " + why;
         else ++g->fuse_epoch;
     }
     if (timed || !engage.empty() || !release.empty() || fusing >= 0 || !numbers.empty() || !apart_these.empty() || std::find(told.begin(), told.end(), true) != told.end()) {

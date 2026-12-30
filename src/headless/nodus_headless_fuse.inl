@@ -956,6 +956,20 @@ extern "C" int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32
     return nodus_headless_fuse_group(g, nullptr, modules, count, repo, library, 0, error, error_capacity);
 }
 
+namespace {
+// A table encapsidated, set again or undone (canvas_abi.h gp_canvas_set_module_capsule), and off the tick for as long.
+bool set_capsule(NodusHeadlessGraph* g, int32_t m, const nodus::instance_policy::CapsulePolicy* policy, char* why, int32_t room) {
+    const auto before = [&] { return nodus::row_capsule_before(static_cast<ITool*>(gp_canvas_module_row_tool(g->ctx, m, 0))); };
+    nodus::CapsuleBefore was;
+    const auto* is = before();
+    if (is) was = *is;
+    else if (!nodus_headless_get_module_exec_mode(g, m, &was.mode) || !nodus_headless_get_module_free_clock(g, m, &was.clock)) return false;
+    const WorkersStand still(g);
+    if (!gp_canvas_set_module_capsule(g->ctx, m, policy, why, room)) return false;
+    if (policy) *before() = was;
+    return nodus_headless_set_module_free_clock(g, m, policy ? 0 : was.clock) && nodus_headless_set_module_exec_mode(g, m, policy ? 3 : was.mode);
+}
+}  // namespace
 extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t fused) {
     int32_t paused = 0;
     if (!g || !g->ctx || !nodus_headless_get_module_paused(g, fused, &paused) || paused) return 0;
@@ -965,7 +979,7 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
     for (auto* c : all) still.push_back(std::make_unique<WorkersStand>(c));
     // What waits inside it changes hands only from a row that runs here.
     if (nodus::instance_policy::CapsulePolicy p; gp_canvas_get_module_capsule(g->ctx, fused, &p))
-        if (char said[256] = {}; !gp_canvas_set_module_capsule(g->ctx, fused, nullptr, said, int(sizeof(said)))) {
+        if (char said[256] = {}; !set_capsule(g, fused, nullptr, said, int(sizeof(said)))) {
             std::fprintf(stderr, "[fuse] %s is not taken apart: %s\n", label_of(g, fused).c_str(), said);
             return 0;
         }

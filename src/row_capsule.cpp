@@ -160,6 +160,7 @@ public:
         if (!ran && !pending_ && !policy_.awake && idle(quiet) && sleep(now)) return -1;
         return int32_t(std::clamp<int64_t>(pending_ || quiet < policy_.slow_ms ? policy_.fast_ms : 10, 1, 10));
     }
+    CapsuleBefore before;
     std::string says() const { const std::lock_guard lock(turn_); return says_; }
 
 private:
@@ -173,11 +174,7 @@ private:
         for (int32_t i = 0; i < row.row_port_count(); ++i) { const auto p = row.row_port(i); ports_.push_back({p, text(p.name)}); }
         for (int32_t i = 0; i < row.row_control_count(); ++i) { const auto c = row.row_control(i); controls_.push_back({c, text(c.label)}); }
     }
-    void save() const {
-        MemoryOutputArchive out;
-        saved_ = live_->serialize(out);
-        state_ = std::move(out.bytes);
-    }
+    void save() const { saved_ = whole_row_state(*live_, state_); }
     void wake() {
         stands_ = CapsulePolicy::waking;
         rest_ = start_ = false;
@@ -273,11 +270,26 @@ const RowCapsule* of(const ITool* row) { return dynamic_cast<const RowCapsule*>(
 RowInstance row_capsule(ITool& row, std::string library, std::vector<uint8_t> state, bool saved, uint64_t user, const CapsulePolicy& policy) {
     return RowInstance(new RowCapsule(row, std::move(library), std::move(state), saved, user, policy), [](ITool* t) { delete t; });
 }
+bool whole_row_state(ITool& row, std::vector<uint8_t>& state) {
+    MemoryOutputArchive out;
+    bool saved = row.serialize(out);
+    if (saved && !unsaved_in(out.bytes).empty()) {
+        const uint64_t whole[2] = {fused::kWholeMagic, 0};
+        std::vector<uint8_t> ask(sizeof(whole));
+        std::memcpy(ask.data(), whole, sizeof(whole));
+        MemoryInputArchive in(ask);
+        out.bytes.clear();
+        saved = row.deserialize(in) && row.serialize(out);
+    }
+    state = std::move(out.bytes);
+    return saved;
+}
 std::string row_state_unsaved(const std::vector<uint8_t>& state) { return unsaved_in(state); }
 bool is_row_capsule(const ITool* row) { return of(row) != nullptr; }
 bool row_capsule_policy(const ITool* row, CapsulePolicy& out) { const auto* c = of(row); if (c) out = c->policy(); return c != nullptr; }
 bool set_row_capsule_policy(ITool* row, const CapsulePolicy& policy) { auto* c = dynamic_cast<RowCapsule*>(row); return c && c->set(policy); }
 int32_t row_capsule_look(ITool* row, bool ran) { auto* c = dynamic_cast<RowCapsule*>(row); return c ? c->look_again(ran) : -1; }
+CapsuleBefore* row_capsule_before(ITool* row) { auto* c = dynamic_cast<RowCapsule*>(row); return c ? &c->before : nullptr; }
 std::string row_capsule_says(const ITool* row) { const auto* c = of(row); return c ? c->says() : std::string(); }
 
 }  // namespace nodus

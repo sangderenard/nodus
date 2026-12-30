@@ -188,11 +188,38 @@ int main(int argc, char** argv) {
                 const auto t = Clock::now();
                 give();
                 CHECK(until([&] { return came == sent; }) && !wrong && stands("running auto"));
+                if (came != sent) std::printf("%d sent, %d back\n%s\n", sent, came, said.c_str());
                 std::printf("woken by input, its answer after %.0f ms\n", std::chrono::duration<double, std::milli>(Clock::now() - t).count());
                 for (int i = 0; i < 300; ++i) { give(); CHECK(until([&] { return came == sent; }) && !wrong); }
                 std::printf("as its own program %d sent, %d back, %d wrong\n", sent, came, wrong);
                 CHECK(until([&] { return stands("dormant auto"); }));
             }
+            // Put to sleep with tensors waiting inside it, its output full: they come out when it goes on, the newest last.
+            const auto first_of = [&] {
+                uint64_t h = 0;
+                size_t n = 0;
+                double v = -1;
+                if (!nodus_headless_canvas_port_consume(g, "made", &h, sizeof(h), &n) || !h) return v;
+                nodus_tensor_read(h, 0, &v, 8);
+                nodus_tensor_destroy(h);
+                return v - added;
+            };
+            for (int i = 0; i < 400; ++i) { if (i % 8 == 0) give(); nodus_headless_step(g, 1. / 60.); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            CHECK(order("capsules rest"));
+            for (int i = 0; i < 3000 && !stands("dormant auto"); ++i) { nodus_headless_step(g, 1. / 60.); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            CHECK(stands("dormant auto"));
+            size_t held = 0;
+            nodus_headless_get_row_state(g, fused, 0, nullptr, 0, &held);
+            give();
+            double last = -1;
+            int out = 0;
+            for (const auto end = Clock::now() + std::chrono::seconds(10); Clock::now() < end && std::abs(last - (sent - 1)) > 1e-6;) {
+                nodus_headless_step(g, 1. / 60.);
+                for (double v; (v = first_of()) > -.5; last = v, ++out) CHECK(v > last);
+            }
+            CHECK(std::abs(last - (sent - 1)) < 1e-6);
+            std::printf("slept with %zu bytes of state, %d came out after\n", held, out);
+            came = sent; wrong = 0;
             std::printf("nothing to do: %.1f us a tick here, %.1f us asleep\n", still, asleep);
         } else { std::printf("FAIL encapsidating: %s\n", said.c_str()); ++failures; }
         CHECK(nodus_headless_unfuse_tables(g, fused));

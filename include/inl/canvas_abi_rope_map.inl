@@ -6106,7 +6106,7 @@ static int canvas_replace_module_row(GP_CanvasContext* ctx_, int module_idx, int
     // Neither version may bring the graph down here: the present one may be the one that failed, the new one is untried.
     std::string why;
     try {
-        if (!nodus::guarded([&] { saved = old->serialize(state); }, why)) return fail(("the present row could not save its state: " + why).c_str());
+        if (!nodus::guarded([&] { saved = capsule || from_capsule ? nodus::whole_row_state(*old, state.bytes) : old->serialize(state); }, why)) return fail(("the present row could not save its state: " + why).c_str());
     } catch (...) { return fail("the present row could not save its state"); }
     if (capsule || from_capsule)
         if (const auto held = nodus::row_state_unsaved(state.bytes); !held.empty()) return fail((held + ", so it cannot change hands now").c_str());

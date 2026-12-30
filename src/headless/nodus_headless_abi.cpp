@@ -1854,7 +1854,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     std::vector<std::pair<int32_t, int32_t>> trailer_batches;       // MODULE_BATCH module most
     std::vector<std::array<int32_t, 3>> trailer_stress;             // MODULE_STRESS module level budget
     std::vector<std::pair<int32_t, int32_t>> trailer_apart;         // ROW_APART module row
-    std::vector<std::pair<int32_t, nodus::instance_policy::CapsulePolicy>> trailer_capsules;   // MODULE_CAPSULE module fast slow idle awake asleep
+    std::vector<std::tuple<int32_t, nodus::instance_policy::CapsulePolicy, nodus::CapsuleBefore>> trailer_capsules;   // MODULE_CAPSULE module fast slow idle awake asleep, and how it ran before: mode clock
     std::vector<std::pair<int32_t, int32_t>> trailer_free_clocks;   // MODULE_FREE_CLOCK module clock
     struct EdgeDelay { GP_CanvasEdgeDesc desc; int32_t frames; };
     std::vector<EdgeDelay> trailer_delays;                         // EDGE_DELAY a_module a_contact b_module b_contact frames
@@ -1990,12 +1990,13 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                 nodus::instance_policy::CapsulePolicy p;
                 p.changed = 1;
                 int32_t asleep = 0;
-                if (!(ss >> module >> p.fast_ms >> p.slow_ms >> p.idle_ms >> p.awake >> asleep) || module < 0 || !p.ok()) {
+                nodus::CapsuleBefore was;
+                if (!(ss >> module >> p.fast_ms >> p.slow_ms >> p.idle_ms >> p.awake >> asleep >> was.mode >> was.clock) || module < 0 || !p.ok()) {
                     std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
                     return 0;
                 }
                 if (!asleep) p.now = p.again;
-                trailer_capsules.emplace_back(module + base, p);
+                trailer_capsules.emplace_back(module + base, p, was);
             } else if (tag == "CAPSULE_PERIODS") {
                 auto p = nodus::kCapsuleAsMade;
                 if (!(ss >> p.fast_ms >> p.slow_ms >> p.idle_ms) || !p.ok()) {
@@ -2161,9 +2162,10 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
         }
         std::fprintf(stderr, "nodus_headless_load_file: row %d of module %d runs in this process: %s\n", row, module, why.c_str());
     }
-    for (const auto& [module, policy] : trailer_capsules)
+    for (const auto& [module, policy, was] : trailer_capsules)
         if (char said[256] = {}; !gp_canvas_set_module_capsule(g->ctx, module, &policy, said, int(sizeof(said))))
             std::fprintf(stderr, "nodus_headless_load_file: table %d is not encapsidated: %s\n", module, said);
+        else *nodus::row_capsule_before(static_cast<ITool*>(gp_canvas_module_row_tool(g->ctx, module, 0))) = was;
     for (const auto& [module, clock] : trailer_free_clocks) {
         if (!nodus_headless_set_module_free_clock(g, module, clock)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_FREE_CLOCK %d\n", module);
@@ -2625,8 +2627,10 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         if (int32_t level = 0, budget = 0; gp_canvas_get_module_stress(g->ctx, module, &level, &budget) && (level || budget)) trailer << "MODULE_STRESS " << module << " " << level << " " << budget << "\n";
         for (int32_t row = 0, rows = nodus_headless_get_module_row_count(g, module); row < rows; ++row)
             if (gp_canvas_module_row_apart(g->ctx, module, row)) trailer << "ROW_APART " << module << " " << row << "\n";
-        if (nodus::instance_policy::CapsulePolicy p; gp_canvas_get_module_capsule(g->ctx, module, &p))
-            trailer << "MODULE_CAPSULE " << module << " " << p.fast_ms << " " << p.slow_ms << " " << p.idle_ms << " " << p.awake << " " << (p.state == p.dormant) << "\n";
+        if (nodus::instance_policy::CapsulePolicy p; gp_canvas_get_module_capsule(g->ctx, module, &p)) {
+            const auto was = *nodus::row_capsule_before(static_cast<ITool*>(gp_canvas_module_row_tool(g->ctx, module, 0)));
+            trailer << "MODULE_CAPSULE " << module << " " << p.fast_ms << " " << p.slow_ms << " " << p.idle_ms << " " << p.awake << " " << (p.state == p.dormant) << " " << was.mode << " " << was.clock << "\n";
+        }
         if (!nodus_headless_get_module_free_clock(g, module, &free_clock)) return 0;
         if (free_clock) trailer << "MODULE_FREE_CLOCK " << module << " " << free_clock << "\n";
         int32_t needed = 0;
