@@ -137,6 +137,14 @@ void controls() {
     input.available[7]=true;input.run(*desk);
     const auto remote_miss=input.take<ActorUseRay>(7);
     assert(remote_miss.actor==3&&remote_miss.ray.reach==blocked.reach);
+    input.send(6,ActorUseRay{ray,{2,true}});input.run(*desk);
+    assert(input.outputs[1].empty()&&input.outputs[7].empty());
+    auto allowed=face;allowed.guest_allowed=true;
+    load(*desk,ControlDeskSettings{1,{allowed}});
+    input.send(6,ActorUseRay{ray,{2,true}});input.run(*desk);
+    assert(input.take<BoardControl>(1).op==BoardControl::pulse);
+    input.send(6,ActorUseRay{blocked,{2,true}});input.run(*desk);
+    assert(input.take<ActorUseRay>(7).actor.guest==1);
 
     // A button on a lamp stand that is turned a quarter and carried off is pressed where it now is, and there only.
     {
