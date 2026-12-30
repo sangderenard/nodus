@@ -962,7 +962,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     if (playable) house_build::build_blank_server_ring(build);
     if (playable) house_build::build_compute(build);
     house_build::build_walk(build);
-    if (player_state) house_build::build_player_state(build);
+    if (player_state && !playable) house_build::build_player_state(build);
 
     mount_saved_objects(build);
     place_flock(build);
@@ -971,8 +971,9 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         house_build::build_benches(build);
         house_build::build_play_boundary(build);
         house_build::build_blank_graph_board(build);
-        house_build::build_blank_inventory(build);
         house_build::build_blank_power(build);
+        if (player_state) house_build::build_player_state(build);
+        else house_build::build_blank_inventory(build);
         house_build::build_creature_view(build);
         house_build::wire_blank_power(build);
         house_build::build_cables(build);

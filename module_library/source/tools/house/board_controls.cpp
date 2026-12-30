@@ -169,7 +169,7 @@ public:
         int boards{};
         std::uint32_t magic{}, version{};
         if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || (version > 6 && version != 8)) ||
-            boards < 1 || boards > 256) return false;
+            boards < 0 || (boards == 0 && version < 2) || boards > 256) return false;
         std::vector<ControlFace> faces;
         std::vector<int> native_outputs;
         std::uint64_t local_actor{};

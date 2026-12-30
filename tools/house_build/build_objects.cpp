@@ -487,6 +487,9 @@ void lay_house_map(HouseBuild& h) {
     *static_cast<std::int64_t*>(column(seat.canvas, seat.table, "occupant_selected", 1, "int64")) = local;
     *static_cast<std::int64_t*>(column(seat.canvas, seat.table, "monitor_floor", 1, "int64")) = -1;
     *static_cast<std::int64_t*>(column(seat.canvas, seat.table, "monitor_floors", 1, "int64")) = floors;
+    int parent_module = -1, parent_row = -1;
+    if (auto* parent = nodus_headless_canvas_parent(seat.canvas, &parent_module, &parent_row))
+        nodus_headless_row_canvas(parent, parent_module, parent_row);
 }
 
 // ---- the units ------------------------------------------------------------------------------------------------------
@@ -562,7 +565,8 @@ void lay_objects(HouseBuild& h) {
     const auto owner = store_board.substr(0, store_board.rfind('/'));
     if (owner.size() == store_board.size()) throw std::runtime_error("The interior design layer has no Blueprint: " + store_board);
     const bool library = h.has("map_player_journeys");
-    auto* holder = library ? h.machine(machine_canvas(h,h.map_identity),owner) : machine_canvas(h, owner);
+    auto* owner_parent = h.room_of(owner).empty() ? machine_canvas(h, h.map_identity) : h.place_parent(owner);
+    auto* holder = library ? h.machine(owner_parent, owner) : machine_canvas(h, owner);
     auto* objects = h.machine(holder, store_board);
     studio::machines::ObjectStoreSettings directory_settings{};
 
@@ -1131,7 +1135,8 @@ void lay_inventory(HouseBuild& h) {
     // before); each asks for it when it comes, and the head's says what to take in the hand.
     auto dishes = h.lines_of("map_data_dish");
     const bool page = !dishes.empty() && h.has("map_occupancy"), head = h.has("map_native_head_peer");
-    if (page && (head || h.has("map_player_journeys"))) h.split(board, "inventory", {"belongings"}, 8, true, true);
+    if ((page && (head || h.has("map_player_journeys"))) || (head && h.has("map_player_journeys")))
+        h.split(board, "inventory", {"belongings"}, 8, true, true);
     const auto belongings = [&](const std::string& packet, const std::string& orders) {
         h.cable("@" + board + ".inventory:belongings > @" + packet + ".frame_tensor_packet:tensor in",
                 "bytes 8 slots 1 keep 1 type abstract-tensor dtype 16 empty skip");
@@ -1206,6 +1211,9 @@ void lay_inventory(HouseBuild& h) {
                         "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
         }
     }
+    int parent_module = -1, parent_row = -1;
+    if (auto* parent = nodus_headless_canvas_parent(server, &parent_module, &parent_row))
+        nodus_headless_row_canvas(parent, parent_module, parent_row);
 }
 
 // ---- the control desk and the Room edit asker -----------------------------------------------------------------------
@@ -1720,11 +1728,6 @@ void lay_control_desk(HouseBuild& h) {
         h.cable("@"+inventory+".inventory:shot request > @"+destination+".projectile_trigger:actor shot request",
                 "bytes "+std::to_string(sizeof(studio::machines::ActorShotRequest))+" slots 64 empty skip");
     }
-    if (targets.empty()) {
-        if (!walker.empty() && !inventory.empty()) h.cable(from_walker+" > "+to_inventory,ray_contract);
-        if(actor_uses&&!inventory.empty())h.cable(actor_from+" > "+actor_inventory,actor_contract);
-        return;
-    }
     studio::machines::ControlDeskSettings desk{static_cast<int>(targets.size())};
     std::uint64_t occupant{};
     for (auto& line:h.lines_of("map_occupant")) {
@@ -2147,10 +2150,9 @@ void build_blank_inventory(HouseBuild& h) {
 }
 
 void build_creature_view(HouseBuild& h) {
-    if (!h.has("map_creature_view")) return;
-    lay_creature_view(h);
+    if (h.has("map_creature_view")) lay_creature_view(h);
     if (h.has("map_dyno_cell") || h.has("map_bench")) lay_panel_screens(h);
-    lay_control_desk(h);
+    if (!h.has("map_player_journeys")) lay_control_desk(h);
 }
 
 void restore_raster_job_rows(HouseBuild& h) {
