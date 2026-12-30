@@ -105,7 +105,11 @@ public:
 
         if (phase_ == 1) {
             if (*result <= *sent) return;
+            const bool send_status = ports.connected && ports.connected(ports.host, 8);
             if (*status == 0) {
+                auto* reaction_sent = field<std::int64_t>(table, "published_reaction_id", 1, "int64");
+                // Status can stall after the reaction, so validate retry state before even sending the pose.
+                if (send_status && !reaction_sent) { context.succeeded = false; return; }
                 if (ports.connected && ports.connected(ports.host, 3)) {
                     std::uint64_t lanes{};
                     const auto* pose = field<double>(table, "settled_displacement", 0, "float64", &lanes);
@@ -116,7 +120,6 @@ public:
                         *pose_sent = *result;
                     }
                 }
-                auto* reaction_sent = field<std::int64_t>(table, "published_reaction_id", 1, "int64");
                 if (!reaction_sent) {
                     if (!send(ports, 2, NODUS_DTYPE_F64, reaction, 7)) return;
                 } else if (*reaction_sent < *result) {
@@ -124,8 +127,7 @@ public:
                     *reaction_sent = *result;
                 }
             }
-            if (ports.connected && ports.connected(ports.host, 8)
-                && !send(ports, 8, NODUS_DTYPE_I64, status, 1)) return;
+            if (send_status && !send(ports, 8, NODUS_DTYPE_I64, status, 1)) return;
             *sent = *result;
             return;
         }
