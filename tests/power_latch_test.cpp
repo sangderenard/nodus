@@ -5,12 +5,14 @@
 // work folder.
 #include "headless_rows.h"
 #include "nodus_headless_abi.h"
+#include "port_empty.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -235,6 +237,25 @@ int main(int argc, char** argv) {
         CHECK(ok);
         std::printf("%s power-good delay 5 turns: %d runs in the first 4; then BIOS %d, work %d\n",
                     ok ? "ok  " : "FAIL", early, bios, work);
+        nodus_headless_destroy(b.top);
+    }
+    for (const uint32_t turns : {1u, 2u}) {   // a Free board its power cannot wake, given one piece of work after the supply came
+        Board b = board(0, turns);
+        CHECK(nodus_headless_set_port_empty(b.g, b.table, row_port(0, 0), nodus::kPortEmptySkip) &&
+              nodus_headless_set_port_empty(b.g, b.table, row_port(0, 1), nodus::kPortEmptyWait) &&
+              nodus_headless_set_module_exec_mode(b.g, b.table, 3));
+        supply(b, 120.0);
+        step(b, 5);
+        press(b);
+        int work = 0;
+        for (int k = 0; k < 40 && !work; ++k) {
+            step(b, 1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            work += drain(b.g, "work");
+        }
+        const bool ok = work == (turns == 1 ? 1 : 0);   // a second good turn never comes: the one asking waits for its answer
+        CHECK(ok);
+        std::printf("%s a Free board woken by work alone, good after %u turn%s: %d run\n", ok ? "ok  " : "FAIL", turns, turns == 1 ? "" : "s", work);
         nodus_headless_destroy(b.top);
     }
     std::printf("%d failures\n", failures);

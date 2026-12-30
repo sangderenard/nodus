@@ -2273,9 +2273,42 @@ void build_blank_server_ring(HouseBuild& h) {
     port_out(device, "ring_out", table, 1, tensors(8));
 }
 
+// The Map Server's ring controller asks the map's own canvas, which knows every cabinet and room, in place of the rack's:
+// the graph a head looks at is the whole map's. One table on the top canvas carries the requests, one the answers.
+static void ask_the_map(HouseBuild& h, const std::string& server_name) {
+    NodusHeadlessGraph* region = nullptr;
+    const int rack = nodus_headless_find_place(h.top, ("@" + server_name).c_str(), &region);
+    if (rack < 0 || !region) throw std::runtime_error("The map's graph requests need the rack's ring");
+    const int controller = nodus_headless_get_module_row_count(region, rack) - 3;
+    for (int e = nodus_headless_get_edge_count(region) - 1; e >= 0; --e) {
+        GP_CanvasEdgeDesc d{};
+        int type = 0;
+        if (!nodus_headless_get_edge(region, e, &d, &type)) continue;
+        const bool ask = d.a_module == rack && d.a_contact_idx == contact(controller, 0);
+        const bool answer = d.b_module == rack && d.b_contact_idx == contact(controller, 1);
+        if ((ask || answer) && !nodus_headless_remove_edge(region, e))
+            throw std::runtime_error("Cannot take the ring controller off the rack's canvas");
+    }
+    const std::string asks = "Map graph request", answers = "Map graph answer";
+    const std::string frames = "bytes 8 slots 8 type abstract-tensor dtype 16 empty skip";
+    for (const auto& name : {asks, answers}) h.split_table(h.top, name, sizeof(std::uint64_t), true, false);
+    h.cable("@" + server_name + ".ring_controller:hooks > @" + asks + ".port_split:0", frames);
+    h.cable("@" + answers + ".port_split:1 > @" + server_name + ".ring_controller:results", frames);
+    const int port = nodus_headless_declare_canvas_port(h.top, head_policy.hook, GP_CANVAS_PORT_HOOK, 0);
+    const int root = nodus_headless_canvas_root_module(h.top);
+    const int ask = nodus_headless_find_place(h.top, ("@" + asks).c_str(), nullptr);
+    const int answer = nodus_headless_find_place(h.top, ("@" + answers).c_str(), nullptr);
+    if (port < 0 || root < 0 || ask < 0 || answer < 0) throw std::runtime_error("The map has no hook for its graph");
+    lay_cable(h.top, {ask, contact(0, 1), root, port}, tensors(8));
+    lay_cable(h.top, {root, port, answer, contact(0, 0)}, tensors(8));
+    if (!nodus_headless_set_port_empty(h.top, answer, contact(0, 0), nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the map's graph answers");
+}
+
 void build_blank_graph_board(HouseBuild& h) {
     const auto server_name = blank_server_name(h);
     if (server_name.empty()) return;
+    ask_the_map(h, server_name);
     auto* region = h.place_parent(server_name);
     int holder = -1, holder_row = -1;
     auto* server = h.machine(region, server_name, &holder, &holder_row);
@@ -2456,12 +2489,6 @@ void wire_blank_power(HouseBuild& h) {
             if (!nodus_headless_get_row_state(canvas, table, latch, current, sizeof(current), &count) || count < 12)
                 throw std::runtime_error("Cannot read a Blank machine's power latch");
             std::memcpy(&mode, current + 8, sizeof(mode));
-            if (mode == 3) {
-                const auto state = on_mains();
-                if (!nodus_headless_set_row_state(canvas, table, latch, state.data(), state.size()))
-                    throw std::runtime_error("Cannot connect a Blank latch to its rack supply");
-            }
-            if (identity == ups + "/Power board") continue;
             std::int32_t exec_mode{};
             if (!nodus_headless_get_module_exec_mode(canvas, table, &exec_mode))
                 throw std::runtime_error("Cannot read a Blank machine's execution mode");
@@ -2477,8 +2504,17 @@ void wire_blank_power(HouseBuild& h) {
                         sample_clocked |= contacts[i] < GP_CANVAS_ROW_PORT_CONTACT_BASE && settings[i] == nodus::kPortEmptyWait;
                 }
             }
-            loads.push_back({identity, rocker < 0 ? "power_latch:supply" : "power_switch:line",
-                             exec_mode == 3 && input > latch && !sample_clocked});
+            const bool wakes = exec_mode == 3 && input > latch && !sample_clocked;
+            if (mode == 3) {
+                // The latch counts its good readings in turns. A Free board that power cannot wake turns only when work
+                // comes, and drops what came while it was off: the one asking then waits for ever, and no second turn
+                // comes. Such a board closes on its first good reading.
+                const auto state = exec_mode == 3 && !wakes ? latch_settings(0, 85., 60., 1) : on_mains();
+                if (!nodus_headless_set_row_state(canvas, table, latch, state.data(), state.size()))
+                    throw std::runtime_error("Cannot connect a Blank latch to its rack supply");
+            }
+            if (identity == ups + "/Power board") continue;
+            loads.push_back({identity, rocker < 0 ? "power_latch:supply" : "power_switch:line", wakes});
             if (rocker >= 0)
                 h.cable("@" + identity + ".power_switch:load > @" + identity + ".power_latch:supply", volts);
         }
@@ -2536,8 +2572,13 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
         lay_work_view(house,peer,canvas);
         lay_carried_view(house,peer,canvas);
         lay_go_to_view(house,peer,canvas);
-        if(house.has("map_data_dish"))
-            if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
+        // The house answers the graph view from its data dish, a blank map from its Map Server's graph board.
+        if(house.has("map_data_dish")||house.has("map_blank_service_rack"))
+            if(const auto view=peer.tool_id("graph_view");!view.empty()) {
+                auto link=head_policy;
+                link.port=device_port(house,link.port);
+                lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str(),link);
+            }
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);
     } catch(...) {

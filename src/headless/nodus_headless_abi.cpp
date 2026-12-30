@@ -2953,6 +2953,11 @@ static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from
         if (e < 0 || (l.has_contract && !nodus_headless_set_edge_contract(g, e, &l.contract)))
             lost += (lost.empty() ? "" : ", ") + std::to_string(l.desc.a_module) + ":" + std::to_string(l.desc.a_contact_idx);
     }
+    if (const auto set = g->row_address_set.find(module); set != g->row_address_set.end()) {   // set by hand: with its row
+        std::map<int32_t, uint64_t> with;
+        for (const auto& [r, a] : set->second) with[moved(r)] = a;
+        set->second = std::move(with);
+    }
     refresh_row_addresses(g, module);
     if (!lost.empty()) return fail("moved, but cables not re-laid: " + lost);
     return 1;
@@ -3040,6 +3045,11 @@ extern "C" int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t modu
     for (const auto& w : wires)
         if (!gp_canvas_add_tree_wire(g->ctx, module, w.contact, w.writer, w.table, w.edge))
             lost += (lost.empty() ? "" : ", ") + std::string("wire at ") + std::to_string(w.contact);
+    if (const auto set = g->row_address_set.find(module); set != g->row_address_set.end()) {
+        std::map<int32_t, uint64_t> with;
+        for (const auto& [r, a] : set->second) if (r != row) with[r > row ? r - 1 : r] = a;
+        set->second = std::move(with);
+    }
     refresh_row_addresses(g, module);
     if (!lost.empty()) return fail("removed, but cables not re-laid: " + lost);
     return 1;
@@ -3088,7 +3098,9 @@ extern "C" int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* id
         const NodusHeadlessFifoConfig fifo{8, 8, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
         const int32_t port = GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE;
         const GP_CanvasEdgeDesc out{rack, port + 0, root, contact}, back{root, contact, rack, port + 1};
+        // An answer addressed to a machine leaves by RING OUT and comes to it on the next turn: the pack takes it along.
         if (contact < 0 || root < 0 || !nodus_headless_set_module_stack_addressed(g, rack, 1) ||
+            !nodus_headless_set_row_address(g, rack, row + 1, nodus::kStackEveryAddress) ||
             !nodus_headless_set_row_state(g, rack, row, state, sizeof(state)))
             return -1;
         const int32_t e1 = nodus_headless_add_edge(g, &out, 0), e2 = nodus_headless_add_edge(g, &back, 0);
