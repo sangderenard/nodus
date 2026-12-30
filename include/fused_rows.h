@@ -16,6 +16,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "fused_state.h"
 #include <winsock2.h>
 #include <windows.h>
 #undef near
@@ -74,7 +75,6 @@ struct Plan {
     bool python_callout = false, gpu_work = false;
 };
 
-constexpr uint64_t kStateMagic = 0x3144455355460001ull;
 constexpr uint64_t kObjectsMagic = 0x314a424f44455355ull;                 // after the rows' settings: the tables' objects
 constexpr uint64_t kMembersMagic = 0x314d454d44455355ull;                 // then which tables these were: kept, not read here
 constexpr uint64_t kWaitingMagic = 0x3154494157455355ull;                 // then what waits in the cables inside
@@ -209,7 +209,10 @@ public:
             for (uint64_t i = 0; i < n; ++i) if (!out.write(q.at.data() + size_t((q.first + i) % q.room) * cable.bytes, cable.bytes)) return false;
             if (over && n) q.held = 0;
         }
-        return true;
+        uint64_t last[2] = {kUnsavedMagic, 0};
+        for (size_t c = 0; c < queues_.size(); ++c) if (p_.cables[c].port < 0 && p_.cables[c].carries) last[1] += queues_[c].held;
+        for (size_t t = 0; p_.keeps && t < frames_.size(); ++t) last[1] += p_.keeps[t] && frames_[t].byte_count ? 1 : 0;
+        return out.write(last, sizeof(last));
     }
     bool deserialize(InputArchive& in) override {
         uint64_t head[2] = {};

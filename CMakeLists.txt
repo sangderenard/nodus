@@ -1034,6 +1034,15 @@ target_compile_definitions(row_process_test PRIVATE NOMINMAX)
 add_dependencies(row_process_test apart_row nodus_row_host)
 add_test(NAME row_process_test COMMAND row_process_test ${CMAKE_CURRENT_BINARY_DIR}/row-process $<TARGET_FILE:apart_row>)
 
+# A table as a console program that slows, ends when idle and is started by input (include/row_capsule.h).
+add_executable(row_capsule_test tests/row_capsule_test.cpp)
+target_include_directories(row_capsule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(row_capsule_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(row_capsule_test PUBLIC cxx_std_20)
+target_compile_definitions(row_capsule_test PRIVATE NOMINMAX)
+add_dependencies(row_capsule_test apart_row nodus_row_host)
+add_test(NAME row_capsule_test COMMAND row_capsule_test ${CMAKE_CURRENT_BINARY_DIR}/row-capsule $<TARGET_FILE:apart_row>)
+
 # A table that runs on any input also runs when an output that refused its work has room (include/port_empty.h).
 add_library(keep_row SHARED EXCLUDE_FROM_ALL tests/fixtures/keep_row.cpp)
 target_include_directories(keep_row PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)

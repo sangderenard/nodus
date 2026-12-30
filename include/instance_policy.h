@@ -7,9 +7,13 @@
 //   fusing on | off                  the table that fuses this graph runs, or stands still; what is fused stays
 //   fusing set NAME NUMBER           one of kNumbers (fuse_keeper.cpp says what each is)
 //   fusing apart [CANVAS TABLE]      that fused table, or all of them, as the tables they were made of again
+//   capsules on [at CANVAS TABLE]    that table, or every fused one, goes on as a console program of its own (row_capsule.h),
+//                                    asleep once it is idle and started by input; a table of several rows is fused first
+//   capsules off [at CANVAS TABLE]   it, or every one made so, runs here again from where it was
 //   capsules auto | awake | rest     every encapsidated table sleeps by itself when nothing comes, or stays awake, or sleeps now
 //   capsules again                   one that failed may start again
-//   capsules set fast|slow|idle MS   its periods, and how long nothing has to come before it sleeps
+//   capsules set fast|slow|idle MS   its periods, and how long nothing has to come before it sleeps; for all of them, also
+//                                    for those made later
 //     each may end in "at CANVAS TABLE" for that one only
 //   stop                             by itself: the program that runs this graph ends as it does by its own Stop, a moment after it
 //                                    has answered, and saves what it would save then
@@ -23,7 +27,10 @@
 //   now TEXT                what the table that fuses is at
 //   number NAME N
 //   fused CANVAS TABLE TABLES LABEL
+//   periods FAST SLOW IDLE  what the next table to be encapsidated gets
 //   capsule CANVAS TABLE STATE awake|auto FAST SLOW IDLE LABEL
+//   made CANVAS TABLE TEXT  one that was made by "capsules on" and can be undone; TEXT: why it failed or will not sleep
+//   could CANVAS TABLE LABEL   one that could be encapsidated
 #include <cstddef>
 #include <cstdint>
 

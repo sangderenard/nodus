@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int failures = 0;
@@ -164,6 +165,36 @@ int main(int argc, char** argv) {
         CHECK(came == sent && !wrong);
         std::printf("%.1f times the speed\n", apart / one);
         CHECK(fuse({line[0]}) < 0);                                    // it is paused: it has no work of its own now
+        // The whole network as one console program: it ends when idle, input starts it again, and it is where it was.
+        std::string said;
+        const auto order = [&](const std::string& text) {
+            std::vector<char> out(1 << 16);
+            const bool done = nodus_headless_instance_policy(g, text.c_str(), out.data(), int32_t(out.size())) != 0;
+            said = out.data();
+            return done;
+        };
+        const std::string at = "0 " + std::to_string(fused);
+        const auto until = [&](auto&& f) {
+            for (const auto end = Clock::now() + std::chrono::seconds(20); Clock::now() < end; std::this_thread::sleep_for(std::chrono::milliseconds(1))) { step(); if (f()) return true; }
+            return false;
+        };
+        const auto stands = [&](const char* how) { return order("say") && said.find("capsule " + at + " " + how) != std::string::npos; };
+        const auto idle = [&] { const auto t = Clock::now(); for (int i = 0; i < 3000; ++i) step(); return std::chrono::duration<double, std::micro>(Clock::now() - t).count() / 3000; };
+        const double still = idle();
+        if (order("capsules set idle 400\ncapsules on")) {
+            CHECK(until([&] { return stands("dormant auto"); }));
+            const double asleep = idle();
+            for (int round = 0; round < 3; ++round) {
+                const auto t = Clock::now();
+                give();
+                CHECK(until([&] { return came == sent; }) && !wrong && stands("running auto"));
+                std::printf("woken by input, its answer after %.0f ms\n", std::chrono::duration<double, std::milli>(Clock::now() - t).count());
+                for (int i = 0; i < 300; ++i) { give(); CHECK(until([&] { return came == sent; }) && !wrong); }
+                std::printf("as its own program %d sent, %d back, %d wrong\n", sent, came, wrong);
+                CHECK(until([&] { return stands("dormant auto"); }));
+            }
+            std::printf("nothing to do: %.1f us a tick here, %.1f us asleep\n", still, asleep);
+        } else { std::printf("FAIL encapsidating: %s\n", said.c_str()); ++failures; }
         CHECK(nodus_headless_unfuse_tables(g, fused));
         measure("apart again");
         CHECK(came == sent && !wrong);

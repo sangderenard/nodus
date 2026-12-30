@@ -151,6 +151,7 @@ std::string read_fuse_table(const FusePlace& p, const std::filesystem::path& rep
         }
         if (info.kind != 1 || !id[0]) return " has a row that is no plugin";
         if (row_base(id) == nodus::canvas_row::kCanvasRowToolId) return " holds a canvas: the tables in it can be in the group, the row that holds it cannot";
+        if (nodus::instance_policy::CapsulePolicy p; gp_canvas_get_module_capsule(g->ctx, m, &p)) return " is encapsidated";
         if (gp_canvas_module_row_apart(g->ctx, m, r)) return ": " + std::string(id) + " runs in a process of its own";
         const auto* entry = tool_registry_global().find(tool_registry_global().resolve(id));
         if (!entry) return ": " + std::string(id) + " is not registered here";
@@ -962,6 +963,12 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
     std::vector<NodusHeadlessGraph*> all;
     canvases_of(g, all);
     for (auto* c : all) still.push_back(std::make_unique<WorkersStand>(c));
+    // What waits inside it changes hands only from a row that runs here.
+    if (nodus::instance_policy::CapsulePolicy p; gp_canvas_get_module_capsule(g->ctx, fused, &p))
+        if (char said[256] = {}; !gp_canvas_set_module_capsule(g->ctx, fused, nullptr, said, int(sizeof(said)))) {
+            std::fprintf(stderr, "[fuse] %s is not taken apart: %s\n", label_of(g, fused).c_str(), said);
+            return 0;
+        }
     FusedTable was;
     if (!read_fused(g, fused, false, was)) return 0;
     const bool ports = move_ports(g, was.ends, fused, false);

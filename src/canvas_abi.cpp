@@ -8,6 +8,7 @@
 #include "text_render_helper.h"
 #include "thread_manager.h"
 #include "graph_runtime.h"
+#include "row_capsule.h"
 #include "module_library.h"
 #include "module_library_actualizer.h"
 #include "labels.h"

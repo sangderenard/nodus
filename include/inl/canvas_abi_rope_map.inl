@@ -6075,8 +6075,9 @@ extern "C" int gp_canvas_module_row_apart(GP_CanvasContext* ctx_, int module_idx
     return row < static_cast<int>(insts.size()) && nodus::is_row_apart(insts[static_cast<size_t>(row)].get()) ? 1 : 0;
 }
 
-extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_idx, int row, const char* plugin_id,
-                                            const void* process, int* out_fresh, char* error, int error_capacity) {
+// `capsule`: the row goes on as the program of an encapsidated table, asleep (row_capsule.h). `from_capsule`: it is one, and comes back.
+static int canvas_replace_module_row(GP_CanvasContext* ctx_, int module_idx, int row, const char* plugin_id, const void* process,
+                                     const nodus::instance_policy::CapsulePolicy* capsule, bool from_capsule, int* out_fresh, char* error, int error_capacity) {
     const auto fail = [&](const char* why) {
         if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why);
         return 0;
@@ -6090,11 +6091,14 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
         rows[static_cast<size_t>(row)].tool_origin != ModuleToolOrigin::Plugin) return fail("not a plugin row");
     auto& old = insts[static_cast<size_t>(row)];
     if (old->nested_canvas()) return fail("the row holds a canvas");
-    if (process) {
-        const auto* entry = tool_registry_global().find(plugin_id);
+    if (nodus::is_row_capsule(old.get()) != from_capsule) return fail(from_capsule ? "the table is not encapsidated" : "the table is encapsidated");
+    std::string library;
+    if (const auto* entry = tool_registry_global().find(plugin_id)) library = entry->library_path;
+    if (process || capsule) {
         const auto& graph = ctx->graph;
         const auto* object = graph && module_idx < static_cast<int>(graph->module_object.size()) ? graph->module_object[static_cast<size_t>(module_idx)].get() : nullptr;
-        const std::string no = nodus::why_not_apart(*old, entry ? entry->library_path : "", object ? static_cast<size_t>(object->table_class().bytes) : 0);
+        const size_t shared = object ? static_cast<size_t>(object->table_class().bytes) : 0;
+        const std::string no = capsule ? nodus::why_not_asleep(*old, library, shared) : nodus::why_not_apart(*old, library, shared);
         if (!no.empty()) return fail(("it cannot run in a process of its own: " + no).c_str());
     }
     MemoryOutputArchive state;
@@ -6104,19 +6108,22 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
     try {
         if (!nodus::guarded([&] { saved = old->serialize(state); }, why)) return fail(("the present row could not save its state: " + why).c_str());
     } catch (...) { return fail("the present row could not save its state"); }
+    if (capsule || from_capsule)
+        if (const auto held = nodus::row_state_unsaved(state.bytes); !held.empty()) return fail((held + ", so it cannot change hands now").c_str());
     int done = 0;
     std::remove_reference_t<decltype(old)> gone;
     try {
         if (!nodus::guarded([&] { done = [&]() -> int {
         std::remove_reference_t<decltype(old)> made;
-        if (process) made = nodus::row_apart(*static_cast<const std::shared_ptr<nodus::RowProcess>*>(process));
+        if (capsule) made = nodus::row_capsule(*old, library, state.bytes, saved, static_cast<uint64_t>(module_idx), *capsule);
+        else if (process) made = nodus::row_apart(*static_cast<const std::shared_ptr<nodus::RowProcess>*>(process));
         else made = tool_registry_global().create(plugin_id);
         if (!made) return fail("the new version makes no row");
         ToolInitContext tctx{};
         tctx.user = reinterpret_cast<void*>(static_cast<intptr_t>(module_idx));
         made->initialize(tctx);
         // The state first: a row's settings are in it, and its ports may come from them.
-        if (saved) {
+        if (saved && !capsule) {
             MemoryInputArchive in(state.bytes);
             if (!made->deserialize(in)) return fail("the new version does not take the present row's state");
         }
@@ -6141,11 +6148,49 @@ extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx_, int module_i
     return 1;
 }
 
+extern "C" int gp_canvas_replace_module_row(GP_CanvasContext* ctx, int module_idx, int row, const char* plugin_id,
+                                            const void* process, int* out_fresh, char* error, int error_capacity) {
+    return canvas_replace_module_row(ctx, module_idx, row, plugin_id, process, nullptr, false, out_fresh, error, error_capacity);
+}
+
+extern "C" int gp_canvas_set_module_capsule(GP_CanvasContext* ctx_, int module_idx, const void* policy, char* error, int error_capacity) {
+    const auto fail = [&](const char* why) {
+        if (error && error_capacity > 0) std::snprintf(error, static_cast<size_t>(error_capacity), "%s", why);
+        return 0;
+    };
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    ITool* tool = canvas_row_tool(ctx, module_idx, 0);
+    if (!tool || ctx->module_io_rows[static_cast<size_t>(module_idx)].size() != 1)
+        return fail("a table of one row can be a program of its own; one of several is merged to one row first");
+    const auto* p = static_cast<const nodus::instance_policy::CapsulePolicy*>(policy);
+    if (p && !p->ok()) return fail("the periods must rise: fast, slow, idle, up to an hour for slow and a day for idle");
+    if (p && nodus::is_row_capsule(tool)) return nodus::set_row_capsule_policy(tool, *p) ? 1 : 0;
+    const std::string id = ctx->module_io_rows[static_cast<size_t>(module_idx)][0].plugin_id;
+    return canvas_replace_module_row(ctx_, module_idx, 0, id.c_str(), nullptr, p, p == nullptr, nullptr, error, error_capacity);
+}
+
+extern "C" int gp_canvas_module_may_be_capsule(GP_CanvasContext* ctx_, int module_idx) {
+    auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
+    ITool* tool = canvas_row_tool(ctx, module_idx, 0);
+    if (!tool || nodus::is_row_capsule(tool) || nodus::is_row_apart(tool)) return 0;
+    const auto& rows = ctx->module_io_rows[static_cast<size_t>(module_idx)];
+    if (rows.size() != 1 || rows[0].tool_origin != ModuleToolOrigin::Plugin) return 0;
+    const auto* entry = tool_registry_global().find(rows[0].plugin_id);
+    const auto& objects = ctx->graph->module_object;
+    const auto* object = module_idx < static_cast<int>(objects.size()) ? objects[static_cast<size_t>(module_idx)].get() : nullptr;
+    return entry && nodus::why_not_asleep(*tool, entry->library_path, object ? static_cast<size_t>(object->table_class().bytes) : 0).empty() ? 1 : 0;
+}
+
+extern "C" int gp_canvas_get_module_capsule(GP_CanvasContext* ctx, int module_idx, void* policy) {
+    const ITool* tool = canvas_row_tool(reinterpret_cast<GP_CanvasContextImpl*>(ctx), module_idx, 0);
+    return tool && policy && nodus::row_capsule_policy(tool, *static_cast<nodus::instance_policy::CapsulePolicy*>(policy)) ? 1 : 0;
+}
+
 // The plugin row at a place that is the row alone: no canvas in it, no process of its own.
 static std::unique_ptr<ITool, std::function<void(ITool*)>>* canvas_lone_plugin_row(GP_CanvasContext* ctx_, int module_idx, int row) {
     auto* ctx = reinterpret_cast<GP_CanvasContextImpl*>(ctx_);
     ITool* tool = canvas_row_tool(ctx, module_idx, row);
-    if (!tool || tool->nested_canvas() || nodus::is_row_apart(tool)) return nullptr;
+    if (!tool || tool->nested_canvas() || nodus::is_row_apart(tool) || nodus::is_row_capsule(tool)) return nullptr;
     const auto& rows = ctx->module_io_rows[static_cast<size_t>(module_idx)];
     if (row >= static_cast<int>(rows.size()) || rows[static_cast<size_t>(row)].tool_origin != ModuleToolOrigin::Plugin) return nullptr;
     return &ctx->module_plugin_instances[static_cast<size_t>(module_idx)][static_cast<size_t>(row)];

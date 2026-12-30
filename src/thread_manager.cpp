@@ -31,6 +31,7 @@
 #include <string>
 #include <unordered_map>
 #include "console_logger.h"
+#include "row_capsule.h"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -801,8 +802,34 @@ bool ThreadManager::free_tables_have_pending_ops(const TickRequest& req) const {
     return false;
 }
 
-bool gp_table_watch_fifo(GP_TableContext*, int, bool, const std::shared_ptr<std::atomic<uint64_t>>&);
 bool gp_table_fifo_written(GP_TableContext*, int, uint64_t&);
+bool gp_table_watch_fifo(GP_TableContext*, int, bool, const std::shared_ptr<std::atomic<uint64_t>>&);
+
+nodus::RowPortTraffic nodus::row_port_traffic(const ToolRowPortAccess& ports, int32_t count) {
+    RowPortTraffic out;
+    const auto* b = ports.publish == &row_port_publish ? static_cast<const RowPortBinding*>(ports.host) : nullptr;
+    if (!b || !b->req || !b->fifo_table) return out;
+    auto* canvas = tick_canvas(*b->req);
+    const auto in = [&](GP_TableContext* table, int edge, int contact) {
+        const uint64_t reader = canvas_contact_key(canvas, b->mod_idx, contact);
+        gp_table_edge_subscribe_ex(table, edge, reader, /*start_at_head=*/1);
+        int32_t unread = 0;
+        if (gp_table_edge_unread(table, edge, reader, &unread)) out.waiting += unread;
+    };
+    const auto wrote = [&](GP_TableContext* table, int edge) { uint64_t n = 0; if (gp_table_fifo_written(table, edge, n)) out.written += n; };
+    const int first = row_port_contact(b->row, 0), end = first + count;
+    for (const auto& e : b->req->edges) {
+        if (e.b_module == b->mod_idx && e.b_contact_idx >= first && e.b_contact_idx < end) in(b->fifo_table, e.edge_idx, e.b_contact_idx);
+        if (e.a_module == b->mod_idx && e.a_contact_idx >= first && e.a_contact_idx < end) wrote(b->fifo_table, e.edge_idx);
+    }
+    GP_TableContext* wire = nullptr;
+    int edge = -1;
+    for (int contact = first; contact < end; ++contact) {
+        for (int n = 0; gp_canvas_tree_wire_at(canvas, b->mod_idx, contact, 0, n, &wire, &edge); ++n) in(wire, edge, contact);
+        for (int n = 0; gp_canvas_tree_wire_at(canvas, b->mod_idx, contact, 1, n, &wire, &edge); ++n) wrote(wire, edge);
+    }
+    return out;
+}
 
 void ThreadManager::stop_free_workers() {
     free_running_.store(false, std::memory_order_release);
@@ -997,9 +1024,15 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
             if (source.ticks) source.ticks->follow(wake);
             else subscribed &= gp_table_watch_fifo(source.table, source.edge, false, wake);
         }
-        if (clock > 1 && !free_period_stop_) free_period_stop_ = std::make_shared<FreePeriodStop>();
+        // An encapsidated table is looked at also when nothing comes, or it would never be found idle.
+        ITool* capsule = nullptr;
+        if (clock == 0 && graph_runtime_ && set.module < static_cast<int>(graph_runtime_->module_plugin_instances.size())) {
+            const auto& rows = graph_runtime_->module_plugin_instances[static_cast<size_t>(set.module)];
+            if (rows.size() == 1 && nodus::is_row_capsule(rows[0].get())) capsule = rows[0].get();
+        }
+        if ((clock > 1 || capsule) && !free_period_stop_) free_period_stop_ = std::make_shared<FreePeriodStop>();
         const void* lane = req.modules[static_cast<size_t>(set.module)].table;
-        free_workers_.emplace_back(this, lane, [this, wake, subscribed, clock, period_stop = free_period_stop_, set = std::move(set), snapshot = free_request_]() {
+        free_workers_.emplace_back(this, lane, [this, wake, subscribed, clock, capsule, period_stop = free_period_stop_, set = std::move(set), snapshot = free_request_]() {
             tl_table_worker = true;
             TickRequest local = *snapshot;
             // A Free table runs when every input it waits on holds what it takes, at least one of its any inputs
@@ -1077,6 +1110,23 @@ void ThreadManager::start_free_workers(const TickRequest& req) {
                     }
                     // Late, it goes on from now: the time passed is in the next dt, not in extra runs.
                     next = std::max(next + period, FreePeriodStop::Clock::now());
+                }
+                return;
+            }
+            if (capsule) {
+                FreePeriodStop::Timer timer;
+                while (free_running_.load(std::memory_order_acquire)) {
+                    const auto observed = wake->load(std::memory_order_acquire);
+                    const bool ready = channels_ready();
+                    if (ready) {
+                        local.dt = free_dt_.load(std::memory_order_acquire);
+                        ++local.tick_id;
+                        execute_module_iteration(local, set.module, true);
+                    }
+                    const int32_t again = nodus::row_capsule_look(capsule, ready);
+                    if (again >= 0 || !subscribed) {
+                        if (!timer.sleep_until(*period_stop, FreePeriodStop::Clock::now() + std::chrono::milliseconds(again < 0 ? 10 : again))) return;
+                    } else wake->wait(observed, std::memory_order_acquire);
                 }
                 return;
             }

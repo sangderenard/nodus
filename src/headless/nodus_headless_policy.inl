@@ -12,7 +12,7 @@ std::string one_line(std::string s) {
     return s;
 }
 
-struct PolicyCapsule { NodusHeadlessGraph* canvas; int32_t ordinal, module, row; nodus::instance_policy::CapsulePolicy policy; };
+struct PolicyCapsule { NodusHeadlessGraph* canvas; int32_t ordinal, module, row; nodus::instance_policy::CapsulePolicy policy; bool made = false; };   // made: by "capsules on"
 std::vector<PolicyCapsule> capsules_of(const std::vector<NodusHeadlessGraph*>& tree) {
     std::vector<PolicyCapsule> out;
     for (size_t c = 0; c < tree.size(); ++c)
@@ -21,6 +21,7 @@ std::vector<PolicyCapsule> capsules_of(const std::vector<NodusHeadlessGraph*>& t
                 const auto* tool = static_cast<const ITool*>(gp_canvas_module_row_tool(tree[c]->ctx, m, r));
                 if (!tool || (tool->caps() & ToolCaps::Capsule) == ToolCaps::None) continue;
                 PolicyCapsule is{tree[c], int32_t(c), m, r, {}};
+                if (gp_canvas_get_module_capsule(tree[c]->ctx, m, &is.policy)) { is.made = true; out.push_back(is); continue; }
                 size_t bytes = 0;
                 if (nodus_headless_get_row_state(tree[c], m, r, reinterpret_cast<uint8_t*>(&is.policy), sizeof(is.policy), &bytes) && bytes == sizeof(is.policy) && is.policy.ok())
                     out.push_back(is);
@@ -63,10 +64,21 @@ std::string policy_stands(NodusHeadlessGraph* top, const std::vector<NodusHeadle
             if (!still && read_fused(tree[c], m, false, was))
                 out += "fused " + std::to_string(c) + " " + std::to_string(m) + " " + std::to_string(was.places.size()) + " " + one_line(label_of(tree[c], m)) + "\n";
         }
+    const auto& next = top->capsule_periods;
+    out += "periods " + std::to_string(next.fast_ms) + " " + std::to_string(next.slow_ms) + " " + std::to_string(next.idle_ms) + "\n";
     static constexpr const char* kStates[] = {"dormant", "waking", "running", "failed"};
-    for (const auto& c : capsules_of(tree))
+    for (const auto& c : capsules_of(tree)) {
         out += "capsule " + std::to_string(c.ordinal) + " " + std::to_string(c.module) + " " + kStates[std::min(c.policy.state, 3u)] + (c.policy.awake ? " awake " : " auto ") +
                std::to_string(c.policy.fast_ms) + " " + std::to_string(c.policy.slow_ms) + " " + std::to_string(c.policy.idle_ms) + " " + one_line(label_of(c.canvas, c.module)) + "\n";
+        if (c.made) out += "made " + std::to_string(c.ordinal) + " " + std::to_string(c.module) + " " +
+                           one_line(nodus::row_capsule_says(static_cast<const ITool*>(gp_canvas_module_row_tool(c.canvas->ctx, c.module, c.row)))) + "\n";
+    }
+    for (size_t c = 0; c < tree.size(); ++c)
+        for (int32_t m = 0, n = nodus_headless_get_module_count(tree[c]); m < n; ++m) {
+            int32_t still = 0;
+            nodus_headless_get_module_paused(tree[c], m, &still);
+            if (!still && gp_canvas_module_may_be_capsule(tree[c]->ctx, m)) out += "could " + std::to_string(c) + " " + std::to_string(m) + " " + one_line(label_of(tree[c], m)) + "\n";
+        }
     return out;
 }
 
@@ -120,6 +132,8 @@ int32_t run_instance_policy(NodusHeadlessGraph* g, const std::string& text, std:
     std::map<std::string, int32_t> numbers;
     auto capsules = capsules_of(tree);
     std::vector<bool> told(capsules.size(), false);
+    auto periods = g->capsule_periods;
+    std::vector<std::pair<int32_t, int32_t>> engage, release;
     std::istringstream in(text);
     for (std::string l; std::getline(in, l);) {
         std::istringstream words(l);
@@ -146,9 +160,29 @@ int32_t run_instance_policy(NodusHeadlessGraph* g, const std::string& text, std:
                 if (!whole(w[w.size() - 2], canvas) || !whole(w.back(), table) || canvas < 0 || table < 0) return bad("no such table");
                 w.resize(w.size() - 3);
             }
+            if (w.size() == 2 && w[1] == "on") {
+                if (table >= 0) {
+                    if (size_t(canvas) >= tree.size() || table >= nodus_headless_get_module_count(tree[size_t(canvas)])) return bad("no such table");
+                    engage.push_back({canvas, table});
+                } else for (size_t c = 0; c < tree.size(); ++c) for (int32_t m = 0, n = nodus_headless_get_module_count(tree[c]); m < n; ++m) {
+                    FusedTable was;
+                    int32_t still = 0;
+                    nodus_headless_get_module_paused(tree[c], m, &still);
+                    if (!still && gp_canvas_module_may_be_capsule(tree[c]->ctx, m) && read_fused(tree[c], m, false, was)) engage.push_back({int32_t(c), m});
+                }
+                if (engage.empty()) return bad("no fused table here can be encapsidated");
+                continue;
+            }
+            if (w.size() == 2 && w[1] == "off") {
+                const size_t before = release.size();
+                for (const auto& c : capsules) if (c.made && (table < 0 || (c.ordinal == canvas && c.module == table))) release.push_back({c.ordinal, c.module});
+                if (release.size() == before) return bad(table >= 0 ? "that table was not encapsidated by an order" : "no table was encapsidated by an order");
+                continue;
+            }
             const bool timing = w.size() == 4 && w[1] == "set" && (w[2] == "fast" || w[2] == "slow" || w[2] == "idle") && whole(w[3], ms) && ms > 0;
             if (!timing && !(w.size() == 2 && (w[1] == "auto" || w[1] == "awake" || w[1] == "rest" || w[1] == "again"))) return bad("not an order for encapsidated tables");
             bool any = false;
+            if (timing && table < 0) { (w[2] == "fast" ? periods.fast_ms : w[2] == "slow" ? periods.slow_ms : periods.idle_ms) = uint32_t(ms); any = true; }
             for (size_t i = 0; i < capsules.size(); ++i) {
                 auto& c = capsules[i];
                 if (table >= 0 && (c.ordinal != canvas || c.module != table)) continue;
@@ -161,6 +195,7 @@ int32_t run_instance_policy(NodusHeadlessGraph* g, const std::string& text, std:
             if (!any) return bad(table >= 0 ? "that table is not encapsidated" : "nothing here is encapsidated");
         } else return bad("not an order");
     }
+    if (!periods.ok()) { said = "the periods must rise: fast, slow, idle, up to an hour for slow and a day for idle"; return -1; }
     for (size_t i = 0; i < capsules.size(); ++i)
         if (told[i] && !capsules[i].policy.ok()) { said = "the periods must rise: fast, slow, idle, up to an hour for slow and a day for idle"; return -1; }
     int32_t keeper = module_by_label(g, kKeeperTable);
@@ -199,10 +234,22 @@ int32_t run_instance_policy(NodusHeadlessGraph* g, const std::string& text, std:
     for (size_t i = 0; i < capsules.size(); ++i) if (told[i]) {
         const auto& c = capsules[i];
         WorkersStand still(c.canvas);
-        if (!nodus_headless_set_row_state(c.canvas, c.module, c.row, reinterpret_cast<const uint8_t*>(&c.policy), sizeof(c.policy)))
+        if (c.made ? !gp_canvas_set_module_capsule(c.canvas->ctx, c.module, &c.policy, nullptr, 0) :
+            !nodus_headless_set_row_state(c.canvas, c.module, c.row, reinterpret_cast<const uint8_t*>(&c.policy), sizeof(c.policy)))
             stuck += (stuck.empty() ? "" : ", ") + one_line(label_of(c.canvas, c.module));
     }
-    if (fusing >= 0 || !numbers.empty() || !apart_these.empty() || std::find(told.begin(), told.end(), true) != told.end()) {
+    const bool timed = periods.fast_ms != g->capsule_periods.fast_ms || periods.slow_ms != g->capsule_periods.slow_ms || periods.idle_ms != g->capsule_periods.idle_ms;
+    g->capsule_periods = periods;
+    auto made_now = periods;
+    made_now.now = nodus::instance_policy::CapsulePolicy::again;
+    for (const bool on : {false, true}) for (const auto& [c, m] : on ? engage : release) {
+        auto* canvas = tree[size_t(c)];
+        WorkersStand still(canvas);
+        char why[256] = {};
+        if (!gp_canvas_set_module_capsule(canvas->ctx, m, on ? &made_now : nullptr, why, int(sizeof(why)))) stuck += (stuck.empty() ? "" : ", ") + one_line(label_of(canvas, m)) + ": " + why;
+        else ++g->fuse_epoch;
+    }
+    if (timed || !engage.empty() || !release.empty() || fusing >= 0 || !numbers.empty() || !apart_these.empty() || std::find(told.begin(), told.end(), true) != told.end()) {
         ++g->policy_told;
         std::fprintf(stderr, "[policy] told: %s%s%s\n", one_line(text).c_str(), stuck.empty() ? "" : "; not done for ", stuck.c_str());
     }
