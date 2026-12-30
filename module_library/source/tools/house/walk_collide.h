@@ -570,11 +570,9 @@ public:
                     const PlayerCommand sent{swapped_?1u:0u,0u,*command};
                     if (ports->can_publish(ports->host,player_pin,1))
                         ports->publish(ports->host,player_pin,&sent,sizeof(sent));
-                    if (command==&look && (flags & signals::player_pickup) && !swapped_)
-                        queue_pickup(*world,*ports);
+                    if (command==&look && (flags & signals::player_pickup)) press_as_player(*world,*ports);
                 }
-                if (!look.parameters[0] && !look.parameters[1] && (flags & signals::player_pickup) && !swapped_)
-                    queue_pickup(*world,*ports);
+                if (!look.parameters[0] && !look.parameters[1] && (flags & signals::player_pickup)) press_as_player(*world,*ports);
             }
         }
         if (const auto* ports=context.row_ports; ports) {
@@ -642,8 +640,9 @@ public:
             AiMotion motion{};
             const auto* ports=context.row_ports;
             std::size_t used{};
-            if (ports && !(blocked=blocked||world->vertical_pending()) && (!controller_ || ports->can_publish(ports->host,2,1)) &&
-                ports->consume(ports->host,3,&motion,sizeof(motion),&used) && used==sizeof(motion)) {
+            // Every command waiting, up to a step that waits for the law: the next pass goes on from there.
+            while (ports && !(blocked=blocked||world->vertical_pending()) && (!controller_ || ports->can_publish(ports->host,2,1)) &&
+                   ports->consume(ports->host,3,&motion,sizeof(motion),&used) && used==sizeof(motion)) {
                 if (motion.resident && controller_) {
                     Order order{double(++ai_sequence_),static_cast<double>(motion.command.operation)};
                     std::copy(motion.command.parameters.begin(),motion.command.parameters.end(),order.begin()+2);
@@ -792,6 +791,12 @@ private:
             }
         }
         return ray;
+    }
+    // The player's use: by the player's own hand unless the receivers are swapped, and told with the other commands.
+    void press_as_player(WalkWorld& world,const ToolRowPortAccess& ports) {
+        if (!swapped_) queue_pickup(world,ports);
+        const PlayerCommand sent{swapped_?1u:0u,0u,{WalkOperation::use}};
+        if (ports.can_publish(ports.host,player_pin,1)) ports.publish(ports.host,player_pin,&sent,sizeof(sent));
     }
     void queue_pickup(WalkWorld& world,const ToolRowPortAccess& ports) {
         const auto ray=aim_ray(world);
@@ -998,12 +1003,18 @@ private:
             if (op==0.) result=0;   // Read the authoritative pose without advancing it.
             else if (op==static_cast<double>(WalkOperation::look) && std::abs(p[0])<=8192. && std::abs(p[1])<=8192.)
                 command.operation=WalkOperation::look;
+            else if (op==static_cast<double>(WalkOperation::use) && ports.connected && ports.connected(ports.host,actor_use_pin()+1) &&
+                     !ports.connected(ports.host,actor_use_pin())) {
+                // No map register admits uses here: the Resident's hand reaches the machines from the walker itself.
+                const studio::machines::ActorUseRay aimed{aim_ray(world,world.eye(actor),world.heading(actor)),studio::machines::ActorAccess(1)};
+                result=ports.can_publish(ports.host,actor_use_pin()+1,1) && ports.publish(ports.host,actor_use_pin()+1,&aimed,sizeof(aimed))?0:-2;
+            }
             else if (op==static_cast<double>(WalkOperation::use)) command.operation=WalkOperation::use;
             else if(op==static_cast<double>(WalkOperation::fire))result=queue_fire(world,actor,"Resident",ports)?0:-2;
             else if (op==static_cast<double>(WalkOperation::dial) && p[0]>=0. && p[0]==std::floor(p[0]) &&
                      p[1]>=0. && p[1]<=1.) command.operation=WalkOperation::dial;
             else if (op==static_cast<double>(WalkOperation::stop)) command.operation=WalkOperation::stop;
-            else if (op==static_cast<double>(WalkOperation::walk) && p[0]>0. && p[0]<=1./30. &&
+            else if (op==static_cast<double>(WalkOperation::walk) && p[0]>0. && p[0]<=.1 &&
                      std::hypot(p[1],p[2])<=1.000001 && p[3]>=0. && p[3]<=15. && p[3]==std::floor(p[3]))
                 command.operation=WalkOperation::walk;
             if (command.operation!=WalkOperation{}) {

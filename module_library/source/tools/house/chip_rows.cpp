@@ -76,7 +76,7 @@ public:
     ToolRowPort row_port(std::int32_t pin) const override {
         if (pin<0 || pin>=row_port_count()) return {};
         return {s_.out?ToolPortKind::Return:ToolPortKind::Argument,s_.out?1.f:0.f,(pin+1.f)/(row_port_count()+1.f),
-                s_.fields[std::size_t(pin)].c_str(),8};
+                s_.fields[std::size_t(pin)].c_str(),s_.packet?s_.packet:8};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded=true;
@@ -86,7 +86,13 @@ public:
         for (std::int32_t pin=0;pin<row_port_count();++pin) {
             const auto field=doubles_of(context,s_.fields[std::size_t(pin)]);
             if (!field.count) continue;
-            if (s_.out) send(port,pin,NODUS_DTYPE_F64,std::vector<double>(field.data,field.data+field.count));
+            if (s_.packet) {
+                std::vector<std::uint8_t> message(s_.packet);
+                if (field.count==s_.packet) for (std::size_t k=0;k<message.size();++k) message[k]=field.data[k]!=0.;
+                else if (field.count*sizeof(double)==s_.packet) std::memcpy(message.data(),field.data,message.size());
+                else continue;
+                if (port.can_publish(port.host,pin,1)) port.publish(port.host,pin,message.data(),message.size());
+            } else if (s_.out) send(port,pin,NODUS_DTYPE_F64,std::vector<double>(field.data,field.data+field.count));
             else {
                 const auto values=newest(port,pin);
                 const bool came=values && values->size()==field.count;

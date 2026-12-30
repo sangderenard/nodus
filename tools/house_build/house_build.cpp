@@ -804,6 +804,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_compute_cable_kernel", "map_compute_cable_meter",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
+        "map_resident_rack", "map_walk_ai", "resident",
         "map_chip_machine", "map_chip_cable", "map_chip_control", "map_chip_timing", "timing_crystal",
         "map_occupancy", "map_occupant", "map_place", "map_surface", "map_edge", "map_chip",
         "map_spawn", "map_seed", "map_read", "map_placement_bounds",

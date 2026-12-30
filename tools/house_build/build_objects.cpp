@@ -1639,7 +1639,9 @@ void lay_control_desk(HouseBuild& h) {
     const auto from_walker="@"+walker+".walk_collide:pickup ray";
     const auto to_inventory="@"+inventory+".inventory:aimed pickup";
     const auto to_walker="@"+walker+".walk_collide:unclaimed use";
-    const bool actor_uses = ((h.pather_installed() && h.has("map_video_lab_vcr")) ||
+    // Without a map register the walker itself sends the Resident's uses (map_walk_ai).
+    const bool resident_uses = h.has("map_walk_ai") && !h.has("map_occupancy") && !walker.empty();
+    const bool actor_uses = resident_uses || ((h.pather_installed() && h.has("map_video_lab_vcr")) ||
         h.has("map_avatar_learning") || h.has("map_player_journeys")) && h.has("map_occupancy") && !walker.empty();
     const auto actor_contract="bytes "+std::to_string(sizeof(studio::machines::ActorUseRay))+" slots 8 empty skip";
     const auto actor_from="@"+walker+".walk_collide:actor use ray";

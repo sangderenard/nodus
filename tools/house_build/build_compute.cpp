@@ -3167,11 +3167,12 @@ void lay_resident(HouseBuild& h) {
         bridge_card = q(s);
         if (!(s >> bridge_ip >> bridge_port)) throw std::runtime_error("Invalid placed Resident rack");
     }
-    if (resident_board.empty()) return;
+    if (resident_board.empty() && projector_board.empty()) return;
     using Order = std::array<double, 6>;
     using Receipt = std::array<double, 8>;
     int resident_table = -1, resident_row = -1;
-    auto* resident = h.machine(h.house, resident_board, &resident_table, &resident_row);
+    // A level may have the body without the Resident's own mind: whoever holds the receivers walks it.
+    auto* resident = resident_board.empty() ? nullptr : h.machine(h.house, resident_board, &resident_table, &resident_row);
     auto* avatar = h.machine(h.house, projector_board);
 
     // The Avatar Projector: each Resident receipt in, the Resident's body pose out to Walk / Collide.
@@ -3216,6 +3217,7 @@ void lay_resident(HouseBuild& h) {
         const int t = board(h, avatar, "Avatar Projector board", cls("AvatarProjector"), spec, &first);
         port_in(avatar, "pose", t, pin(first, 0), bytes_fifo(sizeof(Receipt), 4));
     }
+    if (!resident) return;
     // The Resident's own boundary: an order out to Walk / Collide and its receipt back, each past its local pair.
     {
         const int local_order = declare(resident, "local_order", true), order = declare(resident, "order", false);

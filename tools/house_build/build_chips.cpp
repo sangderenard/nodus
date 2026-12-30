@@ -151,6 +151,12 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
             for (std::size_t p = 0; p < s.fields.size(); ++p)
                 if (!out.ports.emplace((s.out ? "out " : "in ") + s.fields[p], Port{row, int(p)}).second)
                     throw std::runtime_error(board + ": two ports of " + s.fields[p]);
+        } else if (key == "packet") {
+            FieldTensorsSettings s;
+            s.out = true;
+            s.fields.emplace_back();
+            if (!(words >> s.fields[0] >> s.packet)) throw std::runtime_error(board + ": invalid packet");
+            out.ports["out " + s.fields[0] + "_packet"] = {h.row(canvas, table, "field_tensors", saved(s)), 0};
         } else if (key == "if") {
             words >> name;
             h.flow(canvas, table, "flow_if", name, 1);
@@ -232,6 +238,11 @@ void build_chip_machines(HouseBuild& h) {
     }
     // An end's place, row and port. The renderer's ports are numbers: what holds the picture, the floor's mesh, a panel's picture.
     const auto end = [&](const std::string& board, const std::string& port, bool out) -> std::array<std::string, 3> {
+        if (board == "receivers") {        // the Game I/O's, whose plugs decide whom the player's commands walk
+            std::string who, io;
+            for (auto& line : h.lines_of("map_walk_ai")) line >> std::quoted(who) >> std::quoted(io);
+            return {io, "signal_relay", port};
+        }
         if (board == "walker") return {walker, "walk_collide", port};
         if (board == "raster")
             return {raster, "phong_raster", port == "claim" ? std::to_string(raster_claim_pin) : port == "mesh" ? "28" :
@@ -247,7 +258,8 @@ void build_chip_machines(HouseBuild& h) {
         if (readers[{c.from, c.out}] > 1) h.split(from[0], from[1], {from[2]}, 8, true, c.kind == "newest");
         const std::string contract = c.kind == "poses" ? "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 256 empty skip"
                                    : c.kind == "newest" ? "bytes 8 slots 1 keep 1 type abstract-tensor empty skip"
-                                   : c.kind == "every" ? "bytes 8 slots 8 type abstract-tensor empty skip" : "";
+                                   : c.kind == "every" ? "bytes 8 slots 8 type abstract-tensor empty skip"
+                                   : c.kind.starts_with("packet:") ? "bytes " + c.kind.substr(7) + " slots 1 keep 1 empty skip" : "";
         if (contract.empty()) throw std::runtime_error("A chip cable is newest, every or poses, not " + c.kind);
         h.cable("@" + from[0] + "." + from[1] + ":" + from[2] + " > @" + to[0] + "." + to[1] + ":" + to[2], contract);
     }

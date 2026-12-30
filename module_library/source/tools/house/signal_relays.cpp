@@ -29,14 +29,14 @@ public:
         SignalRelay c;
         if (!house::open_settings(r, house::magic("HSRL"), 1) ||
             !r(c.kind)(c.in_bytes)(c.out_bytes)(c.header_bytes)(c.popup_kind)(c.popup_none)(c.resident_capable).ok ||
-            c.kind > SignalRelay::ai_route || c.in_bytes > (1u<<20) || c.out_bytes > (1u<<20) ||
+            c.kind > SignalRelay::player_route || c.in_bytes > (1u<<20) || c.out_bytes > (1u<<20) ||
             c.popup_none >= 32 || (c.kind != SignalRelay::pass && c.in_bytes == 0))
             return false;
         c_ = c;
         pending_.clear();
         return true;
     }
-    int32_t row_port_count() const override { return c_.kind==SignalRelay::ai_route ? 3 : 2; }
+    int32_t row_port_count() const override { return c_.kind>=SignalRelay::ai_route ? 3 : 2; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin==2) return {ToolPortKind::Argument,0.f,.9f,"receivers swapped",1};
         return {pin?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,pin?"event out":"event in",
@@ -47,12 +47,17 @@ public:
         if (!context.row_ports) return;
         const auto& port=*context.row_ports;
         std::size_t used{};
-        for (std::uint8_t swap{}; c_.kind==SignalRelay::ai_route && port.consume(port.host,2,&swap,1,&used);)
+        for (std::uint8_t swap{}; c_.kind>=SignalRelay::ai_route && port.consume(port.host,2,&swap,1,&used);)
             if (used==1) swapped_=swap!=0;
-        if (!port.can_publish(port.host,1,1)) return;
+        // Every waiting signal, in order: a tick's look, use and step go on together.
+        while (port.can_publish(port.host,1,1)) {
         if (pending_.empty()) {
             std::vector<unsigned char> in(c_.in_bytes);
             if (!port.consume(port.host,0,in.data(),in.size(),&used) || used!=in.size()) return;
+            if (c_.kind==SignalRelay::player_route) {
+                if (!swapped_ || in.size()<=c_.header_bytes) continue;
+                in.erase(in.begin(),in.begin()+std::ptrdiff_t(c_.header_bytes));
+            }
             pending_.assign(c_.out_bytes,0);
             std::memcpy(pending_.data(),in.data(),std::min<std::size_t>(in.size(),pending_.size()));
             if (c_.kind==SignalRelay::dispatch && in[0]==c_.popup_kind &&
@@ -63,12 +68,14 @@ public:
                 const std::uint32_t chosen=eligible?std::uint32_t(std::countr_zero(eligible)):c_.popup_none;
                 std::memcpy(pending_.data()+c_.header_bytes,&chosen,sizeof(chosen));
             }
-            if (c_.kind==SignalRelay::ai_route && pending_.size()>=in.size()+sizeof(std::int64_t)) {
-                const std::int64_t resident=c_.resident_capable && !swapped_;
+            if (c_.kind>=SignalRelay::ai_route && pending_.size()>=in.size()+sizeof(std::int64_t)) {
+                const std::int64_t resident=c_.kind==SignalRelay::player_route || (c_.resident_capable && !swapped_);
                 std::memcpy(pending_.data()+in.size(),&resident,sizeof(resident));
             }
         }
-        if (port.publish(port.host,1,pending_.data(),pending_.size())) pending_.clear();
+        if (!port.publish(port.host,1,pending_.data(),pending_.size())) return;
+        pending_.clear();
+        }
     }
 private:
     SignalRelay c_{};

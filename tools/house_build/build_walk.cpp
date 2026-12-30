@@ -923,6 +923,10 @@ void lay_walk_ai(HouseBuild& h) {
     if (!record.eof() && !(record >> std::quoted(receiver))) throw std::runtime_error("Invalid Game I/O AI receiver board");
     if (ai.empty()) return;
     const bool split = !receiver.empty();
+    std::string walk_board;
+    h.lines_of("map_walk_board").front() >> std::quoted(walk_board);
+    const bool player = ai == walk_board;   // no AI: the Resident is walked by the player, while the receivers are swapped
+    if (player && !split) throw std::runtime_error("The player's commands reach the Resident through the Game I/O receiver");
     if (split && !h.has("map_resident_rack")) throw std::runtime_error("The Game I/O AI receiver needs the independent Resident rack");
 
     using studio::machines::SignalRelay;
@@ -944,6 +948,15 @@ void lay_walk_ai(HouseBuild& h) {
     };
 
     bool made = false;
+    if (player) {
+        constexpr auto told = std::uint32_t(sizeof(WalkCollideTool::PlayerCommand));
+        static_assert(told == 8 + motion);
+        const int io = table_of_board(receiver, "GameIo", &made);
+        const int relay = h.row(canvas, io, "signal_relay", saved(SignalRelay{SignalRelay::player_route, told, routed, 8, 3, 0, true}));
+        edge(canvas, walker.table, port(walker.row, WalkCollideTool::player_pin), io, port(relay, 0), fifo(told, 16), "the player's commands to the receiver");
+        edge(canvas, io, port(relay, 1), walker.table, port(walker.row, 3), fifo(routed, 16), "the player's commands to the Resident");
+        return;
+    }
     const int sender = table_of_board(ai, "AiControl", &made);
     const SignalRelay transmit{split ? SignalRelay::pass : SignalRelay::ai_route, motion, split ? motion : routed};
     const int transmitter = h.row(canvas, sender, "signal_relay", saved(transmit));
