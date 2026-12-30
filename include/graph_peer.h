@@ -7,14 +7,18 @@
 //   nodus.graph.share   in the send table of the instance looked at: a Look in, the snapshot out. No other request can
 //                       be made through it: it writes the hook requests itself and never passes on a peer's bytes.
 //                       An instance without this row shares nothing
+//                       Started with --share-control it also takes one order: how the instance fuses and encapsidates
+//                       itself (instance_policy.h). Only the order's text is taken, into a request this row writes
 //                       After its own snapshot it passes on those of the instances this one looks at over links of its
 //                       own, one step and no further, so no graph goes round
 //   nodus.graph.view    in the send table of the instance that looks: sends the Looks, hands the answers to its report
 #include "canvas_timing_snapshot.h"
+#include "instance_policy.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <cstdint>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -24,6 +28,7 @@ namespace nodus::graph_peer {
 inline constexpr uint32_t kLookMagic = 0x314C474Eu;   // "NGL1"
 inline constexpr uint32_t kVersion = 1;
 inline constexpr uint32_t kMostSeconds = 600;
+inline constexpr size_t kMostOrder = instance_policy::kMostOrder;
 // Legacy Look readers echo the tag unchanged. Only a viewer setting this capability receives
 // the optional connection records, which legacy TimingSnapshot readers cannot decode.
 inline constexpr uint64_t kLookLinkTopology = uint64_t{1} << 63;
@@ -45,7 +50,7 @@ struct Look {
 };
 static_assert(sizeof(Look) == 24);
 
-enum class Kind { other, look, answer, passed, samples };
+enum class Kind { other, look, answer, passed, samples, order, ordered };
 
 // What an arrived tensor is, by its first bytes. Its contents are checked by whoever reads it.
 inline Kind kind_of(uint64_t handle) {
@@ -55,9 +60,15 @@ inline Kind kind_of(uint64_t handle) {
         d.total_bytes < sizeof(Look) || nodus_tensor_read(handle, 0, head, sizeof(head)) != int64_t(sizeof(head)))
         return Kind::other;
     if (head[0] == kLookMagic && d.total_bytes == sizeof(Look)) return Kind::look;
+    if (head[0] == canvas_hook::kRequestMagic && d.total_bytes >= sizeof(canvas_hook::RequestHead) && d.total_bytes <= sizeof(canvas_hook::RequestHead) + kMostOrder) {
+        uint32_t op = 0;
+        return nodus_tensor_read(handle, offsetof(canvas_hook::RequestHead, op), &op, sizeof(op)) == int64_t(sizeof(op)) &&
+               op == uint32_t(canvas_hook::Op::InstancePolicy) ? Kind::order : Kind::other;
+    }
     if (head[0] != canvas_hook::kResultMagic) return Kind::other;
     return head[1] == uint32_t(canvas_hook::Op::TimingSnapshot) ? Kind::answer : head[1] == uint32_t(canvas_hook::Op::PeerGraph) ? Kind::passed :
-           head[1] == uint32_t(canvas_hook::Op::EdgeSamples) ? Kind::samples : Kind::other;
+           head[1] == uint32_t(canvas_hook::Op::EdgeSamples) ? Kind::samples :
+           head[1] == uint32_t(canvas_hook::Op::InstancePolicy) ? Kind::ordered : Kind::other;
 }
 
 inline bool read_look(uint64_t handle, Look& look) {

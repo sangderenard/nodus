@@ -175,6 +175,13 @@ enum class Op : uint32_t {
     // Root hook. a selects the run-profile operation (graph_policy.h). It uses the same table settings,
     // path settings, topology guard, and trial machinery as SetGraphPolicy.
     RunProfile = 31,
+    // Root hook. How this instance fuses and encapsidates itself. text = an order, lines (instance_policy.h). value 1; after the
+    // result, UTF-8 lines: how it stands now, or after a refusal why.
+    InstancePolicy = 32,
+    // Root hook. The orders that wait here for a linked instance, for the row that looks at it (graph_view_peer.cpp). text = the
+    // name this instance gives that one. b = 0: value = the number of an order not sent yet and the text after it, or 0.
+    // b = 1: tag = the order's number, data = that one's whole answer. value 1.
+    PeerPolicy = 33,
 };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.

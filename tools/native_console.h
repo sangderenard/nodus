@@ -1442,6 +1442,17 @@ private:
 
     // run_canvas ConsoleServer._apply_action, on the stepping thread.
     Json apply_action(const Json& request) {
+        // How this instance, or one it looks at, fuses and encapsidates itself (instance_policy.h). It names no part of the
+        // canvas by its place in it, so it does not go by the revision.
+        if (const Json* op = request.t == Json::T::Obj ? request.get("op") : nullptr; op && op->t == Json::T::Str && op->s == "instance_policy") {
+            const Json* order = request.get("order");
+            if (!order || order->t != Json::T::Str || order->s.empty() || order->s.size() > 4096 || order->s.find('\0') != std::string::npos || request.keys().size() != 2)
+                throw ValueError("instance_policy takes op and order, 1 to 4096 bytes");
+            std::vector<char> said(256 * 1024);
+            const bool done = nodus_headless_instance_policy(c_.g, order->s.c_str(), said.data(), int32_t(said.size())) != 0;
+            return Json::object().set("handled", Json::boolean(done)).set("revision", Json::integer(revision_))
+                .set("canvas", Json::string(c_.canvas_name)).set("said", Json::string(said.data()));
+        }
         const Json* expected = request.t == Json::T::Obj ? request.get("expected_revision") : nullptr;
         if (!expected || !expected->is_int()) throw ValueError("expected_revision is required");
         if (expected->big || expected->t != Json::T::Int || expected->i != revision_)

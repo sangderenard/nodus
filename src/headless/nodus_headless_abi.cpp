@@ -59,6 +59,7 @@
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -106,6 +107,12 @@ struct EdgeBinding {
 
 struct InstanceCopy;                                                // nodus_headless_copy.inl
 struct InstanceKit;                                                 // nodus_headless_tuning.inl
+// Orders for one linked instance, the oldest first; the answered ones stay a while to be asked for (nodus_headless_policy.inl).
+struct PeerOrder {
+    uint64_t number = 0, left_ns = 0, given_ns = 0;
+    std::string text, answer;
+    bool answered = false, good = false;
+};
 struct CanvasLook;                                                  // what a canvas last said of itself, below
 static void copy_seen(struct NodusHeadlessGraph* top, const std::string& name);
 
@@ -282,6 +289,11 @@ struct NodusHeadlessGraph {
     uint64_t watched_ns = 0, watched_here_ns = 0, watched_all_ns = 0;
     std::map<std::string, uint64_t> watched_feeds;
     std::atomic<bool> resting{false};        // tables of this one rest because nobody looks
+    // What it may fuse with when an administrator switches that on (nodus_headless_may_fuse), how often it was told how to fuse and
+    // encapsidate itself, and the orders for the instances it looks at, by their names here (nodus_headless_policy.inl).
+    std::string fuse_checkout, fuse_builder;
+    uint64_t policy_told = 0, order_number = 0;
+    std::map<std::string, std::deque<PeerOrder>> peer_orders;
     uint64_t watched_last() const { uint64_t at = std::max({watched_ns, watched_here_ns, watched_all_ns}); for (const auto& [n, t] : watched_feeds) at = std::max(at, t); return at; }
     std::string meter_name;
     double meter_tensor_ns = 0.;     // what sizing one tensor at a publish costs here, timed when the meter begins
@@ -1498,10 +1510,28 @@ extern "C" int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char*
     return graph_peer_row(g, link_id, "nodus.graph.share", 0, {});
 }
 
-extern "C" int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on) {
-    const uint32_t state[2] = {0x3153474Eu, on ? 1u : 0u};      // graph_share.cpp
+// One of the things the row that shares this graph on that link may allow (graph_share.cpp): the others stay as they are.
+static int32_t share_allows(NodusHeadlessGraph* g, const char* link_id, uint32_t what, int32_t on) {
+    if (!g || !g->ctx || g->parent || !link_id) return 0;
+    constexpr uint32_t kMagic = 0x3153474Eu;
+    uint32_t state[2] = {kMagic, 0};
+    if (const int32_t send = module_by_label(g, std::string("link ") + link_id + " bulk send"); send >= 0)
+        if (const int32_t row = row_of(g, send, "nodus.graph.share"); row >= 0) {
+            size_t size = 0;
+            if (!nodus_headless_get_row_state(g, send, row, reinterpret_cast<uint8_t*>(state), sizeof(state), &size) || size != sizeof(state) || state[0] != kMagic) state[1] = 0;
+        }
+    state[0] = kMagic;
+    state[1] = on ? state[1] | what : state[1] & ~what;
     const auto* bytes = reinterpret_cast<const uint8_t*>(state);
     return graph_peer_row(g, link_id, "nodus.graph.share", 0, std::vector<uint8_t>(bytes, bytes + sizeof(state)));
+}
+
+extern "C" int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on) {
+    return share_allows(g, link_id, 1, on);
+}
+
+extern "C" int32_t nodus_headless_share_control(NodusHeadlessGraph* g, const char* link_id, int32_t on) {
+    return share_allows(g, link_id, 2, on);
 }
 
 extern "C" int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms) {
@@ -6247,6 +6277,7 @@ extern "C" int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g, int32_t
 #include "nodus_headless_kits.inl"
 #include "nodus_headless_copy.inl"
 #include "nodus_headless_tuning.inl"
+#include "nodus_headless_policy.inl"
 namespace {
 
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
@@ -6364,6 +6395,8 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::GraphPage:
         return -1;   // answered with the reading by answer_hook_request
     case Op::Watched:
+    case Op::InstancePolicy:
+    case Op::PeerPolicy:
         return -1;   // answered with what it found by answer_hook_request
     case Op::MeterEdges: {
         const int32_t paths = h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
@@ -6517,9 +6550,12 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
             payload.resize(sizeof(result) + said.size());
             std::memcpy(payload.data(), &result, sizeof(result));
             if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
-        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Watched)) {
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Watched) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::InstancePolicy) ||
+                   h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::PeerPolicy)) {
             std::string said;
-            result.value = run_watched(g, h, text, data, said);
+            result.value = h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Watched) ? run_watched(g, h, text, data, said) :
+                           h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::PeerPolicy) ? run_peer_policy(g, h, text, data, said) :
+                           h.data_bytes ? -1 : run_instance_policy(g, text, said);
             result.status = result.value >= 0 ? 1 : 0;
             payload.resize(sizeof(result) + said.size());
             std::memcpy(payload.data(), &result, sizeof(result));
@@ -6690,6 +6726,8 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::GraphPage) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::EdgeSamples) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::Watched) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::InstancePolicy) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::PeerPolicy) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) &&

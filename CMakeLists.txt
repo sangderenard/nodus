@@ -853,6 +853,16 @@ target_link_libraries(link_canvas_test PRIVATE nodus_headless nodus_tensor_core 
 target_compile_features(link_canvas_test PUBLIC cxx_std_20)
 
 # Two plain graphs joined by a link, one looking at the other's graph (include/graph_peer.h). Run it with a work folder.
+# encapsidation_test PROGRAM REQUEST REPLY: a console table and one turn of it (tools/compile_table_console.py)
+add_executable(encapsidation_test tests/encapsidation_test.cpp)
+target_include_directories(encapsidation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(encapsidation_test PRIVATE ${NODUS_LINK_LIBS})
+target_compile_features(encapsidation_test PUBLIC cxx_std_20)
+add_executable(instance_policy_test tests/instance_policy_test.cpp)
+target_include_directories(instance_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(instance_policy_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(instance_policy_test PUBLIC cxx_std_20)
+add_test(NAME instance_policy_test COMMAND instance_policy_test .)
 add_executable(graph_peer_test tests/graph_peer_test.cpp)
 target_include_directories(graph_peer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(graph_peer_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})

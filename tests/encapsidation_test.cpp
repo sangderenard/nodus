@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
 
     using Capsule = nodus::exec::Encapsidation;
     Capsule capsule;
-    const Capsule::Timing timing{20, 180, 650};
+    Capsule::Timing timing{20, 180, 650};
     const auto path = std::filesystem::absolute(argv[1]);
     nodus::exec::Program program{path.string(), {}, path.parent_path().string(), {}, {}};
     const auto poll = [&] { capsule.poll(program, input.size(), timing, Capsule::Clock::now()); };
@@ -67,5 +67,23 @@ int main(int argc, char** argv) {
     if (capsule.state() != Capsule::State::Waking || !wait(reply) || *reply() != expected) return 10;
     capsule.delivered();
     if (!wait([&] { return capsule.state() == Capsule::State::Dormant; })) return 11;
-    std::cout << "Four matching turns; rate limit, output hold, process exit, and wake passed\n";
+
+    // Kept awake: it starts without input and stays past its idle time, then answers from there. Let go, it can be put
+    // to sleep at once however long its idle time is, and an input still wakes it.
+    timing.awake = true;
+    if (!wait([&] { return capsule.state() == Capsule::State::Running; })) return 12;
+    const auto kept = Capsule::Clock::now();
+    while (Capsule::Clock::now() - kept < 900ms) { poll(); std::this_thread::sleep_for(2ms); }
+    if (capsule.state() != Capsule::State::Running) return 13;
+    capsule.accept(input, Capsule::Clock::now(), timing);
+    if (!wait(reply) || *reply() != expected) return 14;
+    capsule.delivered();
+    timing.awake = false; timing.idle_ms = 60000;
+    poll();
+    if (capsule.state() != Capsule::State::Running) return 15;
+    capsule.rest();
+    if (!wait([&] { return capsule.state() == Capsule::State::Dormant; })) return 16;
+    capsule.accept(input, Capsule::Clock::now(), timing);
+    if (!wait(reply) || *reply() != expected) return 17;
+    std::cout << "Six matching turns; rate limit, output hold, process exit, wake, kept awake and put to sleep passed\n";
 }

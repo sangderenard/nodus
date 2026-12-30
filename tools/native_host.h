@@ -48,6 +48,8 @@
 //   --serve-graph PORT      serves this graph's page, and those of the instances it looks at, on 127.0.0.1 (nodus_headless_serve_graph)
 //   --offer-tuning ID:HOLD:KEEP:SECONDS:FOLDER   lets the peer of link ID tune this graph (nodus_headless_offer_tuning). HOLD: never,
 //   asked or program; KEEP: keep or report; SECONDS: the longest it stands still; FOLDER: for its state on the way there
+//   --share-control ID   the same as --share-graph, and lets it say how this one fuses and encapsidates itself (include/instance_policy.h)
+//   --may-fuse CHECKOUT     what it would fuse itself with once an administrator switches that on; it starts nothing by itself
 //   --share-samples ID   the same as --share-graph, and lets it see what the cables carry, which slows this graph while it looks
 //   --share-graph ID   lets the peer of link ID look at this graph   --view-graph ID:PERIOD_MS:NAME   shows that peer's
 //   graph in this one's report under NAME (include/graph_peer.h); both are saved with the canvas
@@ -142,7 +144,8 @@ struct Options {
     std::string tune_folder;            // --tune-first
     int tune_minutes = 0, tune_port = 0;
     std::vector<Tuning> offer_tunings;
-    std::vector<std::string> share_graphs, share_samples;
+    std::vector<std::string> share_graphs, share_samples, share_control;
+    std::string may_fuse;
     std::string fuse_itself, fuse_hold;
     int serve_graph = 0;
     std::string rest_unwatched, watched_by;      // tables, a line each
@@ -246,7 +249,7 @@ inline std::string json_string(const std::string& s) {
 // with run_canvas's message; the caller prints it and exits 2.
 inline bool parse(int argc, char** argv, Options& o) {
     static const std::set<std::string> kValued = {"--canvas", "--rate", "--ticks", "--acquire", "--compile-host", "--cron",
-        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--offer-tuning", "--tune-first", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
+        "--link-host", "--open-link", "--open-routed-link", "--keep-link", "--hub-offer", "--hub-cable", "--link-options", "--offer-worker", "--offer-rows", "--offer-tuning", "--tune-first", "--fuse-itself", "--fuse-hold", "--rest-unwatched", "--watched-by", "--watched-display", "--serve-graph", "--share-graph", "--share-samples", "--share-control", "--may-fuse", "--view-graph", "--compile-python", "--turing-root", "--module-library-root", "--console-port", "--console-token-file",
         "--nodus-root", "--link-route-map", "--prebuilt-tools", "--row-library", "--port-shift", "--photo-command",
         "--photo-dim", "--photo-delay-ticks", "--supercanvas", "--canvas-copies", "--copy-run-mode", "--supercanvas-routes"};
     static const std::set<std::string> kFlags = {"--compile-adopt", "--offscreen","--save-state-on-exit", "--new-canvas"};
@@ -370,6 +373,8 @@ inline bool parse(int argc, char** argv, Options& o) {
         else if (name == "--fuse-hold") o.fuse_hold += value + "\n";
         else if (name == "--share-graph") o.share_graphs.push_back(value);
         else if (name == "--share-samples") o.share_samples.push_back(value);
+        else if (name == "--share-control") o.share_control.push_back(value);
+        else if (name == "--may-fuse") o.may_fuse = value;
         else if (name == "--view-graph") {
             const size_t a = value.find(':'), b = a == std::string::npos ? a : value.find(':', a + 1);
             if (b == std::string::npos || !a || b + 1 == value.size()) throw std::invalid_argument("--view-graph expects ID:PERIOD_MS:NAME, got '" + value + "'");
@@ -604,6 +609,14 @@ public:
                 if (!nodus_headless_offer_rows(g_, link.c_str(), folder.c_str(), builder.string().c_str(), 0))
                     throw std::runtime_error("rows could not be offered on link " + link + " (is " + builder.string() + " there?)");
             }
+            if (!o_.may_fuse.empty()) {
+#if defined(_WIN32)
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build.exe";
+#else
+                const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build";
+#endif
+                if (!nodus_headless_may_fuse(g_, o_.may_fuse.c_str(), builder.generic_string().c_str())) throw std::runtime_error("--may-fuse expects a Nodus checkout");
+            }
             if (!o_.fuse_itself.empty()) {
 #if defined(_WIN32)
                 const auto builder = std::filesystem::path(o_.beside) / "nodus_row_build.exe";
@@ -638,6 +651,8 @@ public:
             }
             for (const auto& id : o_.share_samples)
                 if (!nodus_headless_share_samples(g_, id.c_str(), 1)) throw std::runtime_error("graph could not be shared on link " + id);
+            for (const auto& id : o_.share_control)
+                if (!nodus_headless_share_control(g_, id.c_str(), 1)) throw std::runtime_error("the graph could not be shared on link " + id);
             for (const auto& id : o_.share_graphs)
                 if (!nodus_headless_share_graph(g_, id.c_str())) throw std::runtime_error("the graph could not be shared on link " + id);
             for (const auto& v : o_.view_graphs)
@@ -733,6 +748,7 @@ public:
             if (tuner_) see_tuner();
             if (console_) console_->service();   // the console's views and ACTIONs, between steps
             const auto now = std::chrono::steady_clock::now();
+            if (const uint64_t told = nodus_headless_policy_told(g_); told != policy_told_) { policy_told_ = told; canvas_changed().store(true); }
             if (canvas_changed().load() && now >= save_after) { save(); save_after = now + std::chrono::seconds(2); }
             next += nodus_headless_resting(g_) ? std::max<decltype(period)>(period, std::chrono::milliseconds(50)) : period;   // nobody looks: 20 a second at most
             if (next > now) std::this_thread::sleep_until(next);
@@ -893,6 +909,7 @@ private:
     }
 
     Options o_;
+    uint64_t policy_told_ = 0;         // orders about fusing and encapsidation that are saved already
     std::unique_ptr<nodus::console::Server> console_;
     uint16_t console_port_ = 0;
     NodusHeadlessGraph* g_ = nullptr;

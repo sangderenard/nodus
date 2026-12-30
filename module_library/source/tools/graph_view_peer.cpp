@@ -2,7 +2,8 @@
 // link's bulk send row. Ports: "answers" in, "report" out to the canvas's hook port, "receipts" in from it. It
 // sends one Look a period; each snapshot goes, unread, to the report under this row's
 // name for the peer. While nobody has the peer on the page here (canvas_hook.h Watched) a Look asks for no readings, so
-// what rests over there until it is watched (graph_rest.cpp) goes on resting. Saved state: the name and the period.
+// what rests over there until it is watched (graph_rest.cpp) goes on resting. An order this instance has for that one
+// (canvas_hook.h PeerPolicy) goes over between two Looks, and its answer comes back the same way. Saved state: the name and the period.
 #include "graph_peer.h"
 #include "tool_api.h"
 #include "value_types.h"
@@ -66,6 +67,13 @@ public:
         while (ports->consume(ports->host, 2, &h, sizeof(h), &got) && got == sizeof(h)) {
             hook::Result r;     // whether somebody here wants to see what that one's cables carry
             if (nodus_tensor_read(h, 0, &r, sizeof(r)) == int64_t(sizeof(r)) && r.op == uint32_t(hook::Op::EdgeSamples)) columns_ = r.status == 1 ? r.value : 0;
+            else if (r.magic == hook::kResultMagic && r.op == uint32_t(hook::Op::PeerPolicy)) {
+                NodusTensorDesc d{};
+                if (r.status == 1 && r.value > 0 && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes > sizeof(r) && d.total_bytes <= sizeof(r) + peer::kMostOrder) {
+                    std::string text(size_t(d.total_bytes) - sizeof(r), '\0');
+                    if (nodus_tensor_read(h, sizeof(r), text.data(), text.size()) == int64_t(text.size())) { order_ = std::move(text); order_number_ = uint64_t(r.value); }
+                }
+            }
             else if (nodus_tensor_read(h, 0, &r, sizeof(r)) == int64_t(sizeof(r)) && r.op == uint32_t(hook::Op::Watched)) {
                 const bool was = watched_;
                 watched_ = r.status == 1 && r.value > 0;
@@ -76,10 +84,14 @@ public:
         while (ports->can_publish(ports->host, 1, 2) && ports->consume(ports->host, 0, &h, sizeof(h), &got) && got == sizeof(h)) {
             NodusTensorDesc d{};
             const auto kind = peer::kind_of(h);
-            if ((kind == peer::Kind::answer || kind == peer::Kind::passed || kind == peer::Kind::samples) && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes <= kMostBytes) {
+            if ((kind == peer::Kind::answer || kind == peer::Kind::passed || kind == peer::Kind::samples || kind == peer::Kind::ordered) && nodus_tensor_describe(h, &d) == NODUS_OK && d.total_bytes <= kMostBytes) {
                 std::vector<uint8_t> bytes(size_t(d.total_bytes));
                 if (nodus_tensor_read(h, 0, bytes.data(), bytes.size()) == int64_t(bytes.size())) {
-                    if (kind == peer::Kind::samples) {
+                    if (kind == peer::Kind::ordered) {
+                        hook::Result r;
+                        std::memcpy(&r, bytes.data(), sizeof(r));
+                        tell(ports, hook::request(hook::Op::PeerPolicy, r.tag, -1, -1, -1, 1, name_, bytes.data(), bytes.size()));
+                    } else if (kind == peer::Kind::samples) {
                         sampled_ = {};
                         tell(ports, hook::request(hook::Op::EdgeSamples, 0, -1, -1, 0, 2, name_, bytes.data() + sizeof(hook::Result), bytes.size() - sizeof(hook::Result)));
                     } else {
@@ -94,15 +106,23 @@ public:
         if (now >= wondered_ + kWonder && ports->can_publish(ports->host, 1, 3)) {
             wondered_ = now;
             tell(ports, hook::request(hook::Op::Watched, 0, -1, -1, 0, 1, "feed " + name_, nullptr, 0));
+            tell(ports, hook::request(hook::Op::PeerPolicy, 0, -1, -1, -1, 0, name_, nullptr, 0));     // an order that waits for it
         }
         // One look at the samples at a time, some time apart; one that is not answered is given up after a while.
         const bool samples = columns_ >= 16 && now - looked_ >= kApart && (sampled_ == Clock::time_point{} || now - sampled_ >= kGivenUp);
-        if (now < next_ && !samples) return;
+        if (now < next_ && !samples && order_.empty()) return;
         auto& stack = *ctx.stack.raw;
         ValueTypeId top = kInvalidValueTypeId;
         nodus::tensors::AbstractTensorHandle waiting{};
         if (raw_stack_peek_type(stack, top) && top == ValueTypeRegistry::global().builtin(VT_ABSTRACT_TENSOR) &&
             raw_stack_peek_abstract_tensor(stack, waiting) && waiting.id) return;   // the link has not taken the last one
+        if (!order_.empty()) {
+            const auto bytes = hook::request(hook::Op::InstancePolicy, order_number_, -1, -1, -1, -1, order_, nullptr, 0);
+            const uint64_t t = peer::tensor_of(bytes.data(), bytes.size());
+            if (t && raw_stack_push_abstract_tensor(stack, {t})) order_.clear();
+            else if (t) nodus_tensor_destroy(t);
+            return;
+        }
         peer::Look look;
         look.tag = ++tag_;
         if (now < next_) {
@@ -126,6 +146,8 @@ private:
     static constexpr auto kApart = std::chrono::milliseconds(200), kGivenUp = std::chrono::milliseconds(3000), kWonder = std::chrono::milliseconds(500);
     bool watched_ = false;                                     // whether somebody has it on the page here
     Clock::time_point wondered_{};
+    std::string order_;                                        // how that one is to fuse and encapsidate itself, not sent yet
+    uint64_t order_number_ = 0;
     int32_t columns_ = 0;                                      // wanted of that one's cables; 0: nobody here is looking
     Clock::time_point looked_{}, sampled_{};                   // the last look at them, and the one still unanswered
     static constexpr uint32_t kMagic = 0x3156474Eu;            // "NGV1"

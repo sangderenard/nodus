@@ -28,6 +28,7 @@
 // Settings are the tool's own saved state (exec_row.h), read from ToolInitContext::serialized_path.
 #include "exec_row.h"
 #include "encapsidation.h"
+#include "instance_policy.h"
 
 #include "common/tensors/abstraction/abstract_tensor_handle.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -99,12 +100,32 @@ public:
     }
 
     bool serialize(OutputArchive& out) const override {
-        // The host declaration is the authority for which executable may run.
-        return settings_.capsule_bytes ? true : nodus::exec::write_settings(out, settings_);
+        // The host declaration is the authority for which executable may run. A capsule saves how it sleeps, and nothing else.
+        if (!settings_.capsule_bytes) return nodus::exec::write_settings(out, settings_);
+        using Policy = nodus::instance_policy::CapsulePolicy;
+        Policy p;
+        p.changed = policy_changed_; p.awake = awake_;
+        p.fast_ms = settings_.capsule_fast_ms; p.slow_ms = settings_.capsule_slow_ms; p.idle_ms = settings_.capsule_idle_ms;
+        const auto caps = capsule_caps_.load(std::memory_order_relaxed);
+        const auto has = [&](ToolCaps c) { return (caps & c) != ToolCaps::None; };
+        p.state = has(ToolCaps::CapsuleFailed) ? Policy::failed : has(ToolCaps::CapsuleWaking) ? Policy::waking : has(ToolCaps::CapsuleDormant) ? Policy::dormant : Policy::running;
+        return out.write(&p, sizeof(p));
     }
 
     bool deserialize(InputArchive& in) override {
-        if (settings_.capsule_bytes) return false;
+        if (settings_.capsule_bytes) {
+            nodus::instance_policy::CapsulePolicy p;
+            if (!in.read(&p, sizeof(p)) || !p.ok()) return false;
+            if (!p.changed) return true;                         // as the host declares it, whatever that was when it was saved
+            policy_changed_ = true; awake_ = p.awake != 0;
+            settings_.capsule_fast_ms = p.fast_ms; settings_.capsule_slow_ms = p.slow_ms; settings_.capsule_idle_ms = p.idle_ms;
+            if (p.now == p.rest && capsule_) capsule_->rest();
+            if (p.now == p.again && capsule_ && capsule_->state() == nodus::exec::Encapsidation::State::Failed) {
+                capsule_ = std::make_unique<nodus::exec::Encapsidation>();
+                capsule_caps_.store(ToolCaps::Capsule | ToolCaps::CapsuleDormant, std::memory_order_relaxed);
+            }
+            return true;
+        }
         nodus::exec::RowSettings read;
         if (!nodus::exec::read_settings(in, read)) return false;
         configure(std::move(read));
@@ -173,7 +194,7 @@ private:
         const size_t size = settings_.capsule_bytes;
         using Capsule = nodus::exec::Encapsidation;
         const auto now = Capsule::Clock::now();
-        const Capsule::Timing timing{settings_.capsule_fast_ms, settings_.capsule_slow_ms, settings_.capsule_idle_ms};
+        const Capsule::Timing timing{settings_.capsule_fast_ms, settings_.capsule_slow_ms, settings_.capsule_idle_ms, awake_};
         if (const auto* answer = capsule_->reply(size); answer && ports->publish(ports->host, 1, answer->data(), answer->size()))
             capsule_->delivered();
         if (capsule_->wants_input()) {
@@ -318,6 +339,7 @@ private:
     nodus::exec::RowSettings settings_;
     nodus::exec::Program capsule_program_;
     std::unique_ptr<nodus::exec::Encapsidation> capsule_;
+    bool policy_changed_ = false, awake_ = false;     // an administrator's (instance_policy.h), over the host's declaration
     std::atomic<ToolCaps> capsule_caps_{ToolCaps::None};
     std::string input_;
     std::unique_ptr<nodus::exec::Child> waiting_;

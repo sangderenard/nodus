@@ -18,6 +18,7 @@ public:
 
     struct Timing {
         uint32_t fast_ms, slow_ms, idle_ms;
+        bool awake = false;     // started without waiting for input, and never put to sleep
     };
 
     State state() const { return state_; }
@@ -62,7 +63,7 @@ public:
             }
         }
         if (state_ == State::Draining) return;
-        if (!request_.empty() && !child_) {
+        if ((!request_.empty() || timing.awake) && !child_) {
             state_ = State::Waking;
             try {
                 starting_ = std::async(std::launch::async, [program, frame_bytes] {
@@ -86,11 +87,14 @@ public:
             request_.clear();
             inflight_ = true;
             next_ = now + std::chrono::milliseconds(period_ms_);
-        } else if (wants_input() && now - arrived_ >= std::chrono::milliseconds(timing.idle_ms)) {
+        } else if (!timing.awake && wants_input() && now - arrived_ >= std::chrono::milliseconds(timing.idle_ms)) {
             child_->finish_input();
             state_ = State::Draining;
         }
     }
+
+    // As if nothing had come for long: it sleeps as soon as its turn is delivered, and wakes on the next input.
+    void rest() { arrived_ = {}; }
 
     const std::string* reply(size_t frame_bytes) const {
         return state_ != State::Failed && inflight_ && result_.size() == frame_bytes ? &result_ : nullptr;

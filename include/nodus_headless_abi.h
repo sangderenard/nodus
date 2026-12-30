@@ -476,6 +476,17 @@ NODUS_HEADLESS_API int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, con
 // The same, and whether that peer may also see what this graph's cables carry (edge_samples.h): the start of their newest packets,
 // copied while it looks. That slows this graph and shows its data, so sharing alone does not allow it.
 NODUS_HEADLESS_API int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on);
+// The same, and whether that peer may also say how this instance fuses and encapsidates itself (include/instance_policy.h).
+// That is all it may change, and no order names a file or a program. Sharing alone does not allow it.
+NODUS_HEADLESS_API int32_t nodus_headless_share_control(NodusHeadlessGraph* g, const char* link_id, int32_t on);
+// An order to this instance, between two ticks, and in `out` the answer or why not (instance_policy.h). "at NAME" on the first line:
+// the rest is for the linked instance this one calls NAME; the answer then says "asked N", and "at NAME", "answer N" asks later how
+// that one stands. Nothing waits. 1, or 0 refused.
+NODUS_HEADLESS_API int32_t nodus_headless_instance_policy(NodusHeadlessGraph* g, const char* order, char* out, int32_t capacity);
+// How many orders changed something so far: for a host, which then saves its canvas.
+NODUS_HEADLESS_API uint64_t nodus_headless_policy_told(NodusHeadlessGraph* g);
+// The Nodus checkout and the nodus_row_build it would fuse itself with, once told to. It starts nothing.
+NODUS_HEADLESS_API int32_t nodus_headless_may_fuse(NodusHeadlessGraph* g, const char* repo, const char* builder);
 NODUS_HEADLESS_API int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms);
 // Lets the peer of that link tune this graph (include/graph_tuning.h), on a link that is for this alone: one row on a table of its
 // own, "link <id> tuning", which hands on only what tuning needs. folder: where this instance writes its state on the way to the

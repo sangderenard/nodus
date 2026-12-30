@@ -20,6 +20,7 @@
 #include "edge_samples.h"
 #include "graph_peer.h"
 #include "nodus_graph_dump.h"
+#include "nodus_graph_policy_page.h"
 #include "nodus_graph_samples_page.h"
 #include "nodus_link.h"
 #include "nodus_work_records.h"
@@ -38,10 +39,10 @@
 
 namespace nodus::work {
 
-// The page's end with the samples' script (nodus_graph_samples_page.h) as the last of it.
+// The page's end with the samples' script (nodus_graph_samples_page.h) and the administrator's (nodus_graph_policy_page.h) as the last of it.
 inline std::string with_samples(std::string tail) {
     const auto end = tail.rfind("</script>");
-    return end == std::string::npos ? tail : tail.insert(end, house_load::graph_samples_page);
+    return end == std::string::npos ? tail : tail.insert(end, std::string(house_load::graph_samples_page) + house_load::graph_policy_page);
 }
 
 class GraphPageTool final : public ITool {
