@@ -36,8 +36,10 @@ if(typeof LIVE!=='undefined') (async()=>{
   const head=text=>make('div','font-weight:600;margin:10px 0 4px;color:#fff',body,text), row=()=>make('div','display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:4px 0',body);
   const act=(into,text,order,sure)=>{ const b=make('button',LOOK,into,text); b.onclick=()=>{ if(sure&&!confirm(sure)) return; tell(order); }; return b; };
   const count=(into,value,least)=>{ const i=make('input',LOOK+';width:86px',into); i.type='number'; i.min=least; i.value=value; return i; };
-  const draw=s=>{ body.replaceChildren(); head('Fusing');
-    let r=row(); make('span','flex:1;min-width:140px',r,s.fusing==='on'?'On: '+(s.now||'at work'):s.fusing==='off'?'Off. What is fused stays fused.':'This graph has never fused itself.');
+  const draw=s=>{ body.replaceChildren(); let r;
+    if(which.value!=='[]'){ const name=which.selectedOptions[0].text; r=row(); make('span','flex:1;color:#aaa',r,'Running'); act(r,'Stop it','stop','Stop '+name+'? The program ends and stays off until somebody starts it again.').style.color='#ff8a8a'; }
+    head('Fusing');
+    r=row(); make('span','flex:1;min-width:140px',r,s.fusing==='on'?'On: '+(s.now||'at work'):s.fusing==='off'?'Off. What is fused stays fused.':'This graph has never fused itself.');
     if(s.fusing==='on') act(r,'Switch off','fusing off'); else { const b=act(r,'Switch on','fusing on'); b.disabled=!s.able; if(b.disabled) b.style.opacity=.4; }
     if(!s.able) make('div','color:#aaa',body,'It was started without a Nodus checkout to compile with, so it cannot fuse itself.');
     r=row(); make('span','flex:1;min-width:140px',r,s.fused.length?s.fused.length+' fused rows, made of '+s.fused.reduce((a,f)=>a+f.tables,0)+' tables':'Nothing is fused.');
@@ -54,6 +56,7 @@ if(typeof LIVE!=='undefined') (async()=>{
   const tell=async order=>{ const mine=++turn, way=JSON.parse(which.value||'[]'), asks=order==='say'; note.textContent=asks?'Asking it...':'Telling it...'; body.style.opacity=.5; body.style.pointerEvents='none';
     let got; try{ got=await ask(way,order); }catch(e){ got={done:false,said:e.message}; } if(mine!==turn) return; body.style.opacity=1; body.style.pointerEvents='';
     if(!got.done){ note.textContent='Not done: '+got.said; if(asks) body.replaceChildren(); return; }
+    if(order==='stop'){ note.textContent='It is stopping. It leaves this page in a few seconds.'; body.replaceChildren(); return; }
     note.textContent=asks?'':'Done.'; draw(read(got.said)); if(!asks&&/^capsules/.test(order)){ await rest(1500); if(mine===turn) tell('say'); } };
   open.onclick=()=>{ box.hidden=!box.hidden; if(box.hidden) return; fill(); const f=[selA.value,selB.value].find(k=>/^peer:/.test(k)); if(f){ const [via,name]=JSON.parse(f.slice(5)), w=JSON.stringify(via?[via,name]:[name]); if([...which.options].some(o=>o.value===w)) which.value=w; } tell('say'); };
   shut.onclick=()=>{ box.hidden=true; ++turn; }; again.onclick=()=>{ fill(); tell('say'); }; which.onfocus=fill; which.onchange=()=>tell('say');

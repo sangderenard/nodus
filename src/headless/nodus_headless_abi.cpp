@@ -293,6 +293,7 @@ struct NodusHeadlessGraph {
     // encapsidate itself, and the orders for the instances it looks at, by their names here (nodus_headless_policy.inl).
     std::string fuse_checkout, fuse_builder;
     uint64_t policy_told = 0, order_number = 0;
+    bool stop_asked = false;           // an order said so; the host that runs this graph looks
     std::map<std::string, std::deque<PeerOrder>> peer_orders;
     uint64_t watched_last() const { uint64_t at = std::max({watched_ns, watched_here_ns, watched_all_ns}); for (const auto& [n, t] : watched_feeds) at = std::max(at, t); return at; }
     std::string meter_name;

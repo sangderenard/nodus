@@ -119,6 +119,10 @@ int main(int argc, char** argv) {
     got = ask(g[0], {"Second"}, "fusing on\nfusing set quiet 88", 15);
     std::printf("an order over the link took %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
     CHECK(got.rfind("1", 0) == 0 && has(got.substr(1), "fusing on") && has(got.substr(1), "number quiet 88"));
+    // Told to stop over the link: the answer comes back, and only that one is told.
+    got = ask(g[0], {"Second"}, "stop", 15);
+    CHECK(got.rfind("1", 0) == 0 && nodus_headless_stop_asked(g[1]) && !nodus_headless_stop_asked(g[0]));
+    CHECK(!order(g[0], "stop\nfusing on") && !nodus_headless_stop_asked(g[0]));      // only by itself
     CHECK(order(g[1], "say") && has(said, "fusing on") && order(g[0], "say") && has(said, "fusing off"));     // that one, not this one
     got = ask(g[0], {"Second"}, "fusing sideways", 15);
     CHECK(got.rfind("0", 0) == 0 && got.find("sideways") != std::string::npos);

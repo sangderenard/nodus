@@ -485,6 +485,8 @@ NODUS_HEADLESS_API int32_t nodus_headless_share_control(NodusHeadlessGraph* g, c
 NODUS_HEADLESS_API int32_t nodus_headless_instance_policy(NodusHeadlessGraph* g, const char* order, char* out, int32_t capacity);
 // How many orders changed something so far: for a host, which then saves its canvas.
 NODUS_HEADLESS_API uint64_t nodus_headless_policy_told(NodusHeadlessGraph* g);
+// 1 once an order said "stop". Whoever steps this graph ends when it sees that, after a moment in which the answer leaves.
+NODUS_HEADLESS_API int32_t nodus_headless_stop_asked(NodusHeadlessGraph* g);
 // The Nodus checkout and the nodus_row_build it would fuse itself with, once told to. It starts nothing.
 NODUS_HEADLESS_API int32_t nodus_headless_may_fuse(NodusHeadlessGraph* g, const char* repo, const char* builder);
 NODUS_HEADLESS_API int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms);

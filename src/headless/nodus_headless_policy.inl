@@ -109,6 +109,7 @@ int32_t run_instance_policy(NodusHeadlessGraph* g, const std::string& text, std:
         if (end == std::string::npos || end + 1 >= text.size() || end == 3) { said = "which instance, and on the next lines what for"; return -1; }
         return order_peer(g, text.substr(3, end - 3), text.substr(end + 1), said);
     }
+    if (text == "stop") { g->stop_asked = true; said = "stopping\n"; return 1; }
     std::vector<NodusHeadlessGraph*> tree;
     { PolicySuspension held; tree = PolicyTopology(g, held).canvases; if (!held.ok) { said = "its tables did not stand still for it"; return -1; } }
 
@@ -249,6 +250,7 @@ extern "C" int32_t nodus_headless_instance_policy(NodusHeadlessGraph* g, const c
     std::snprintf(out, size_t(capacity), "%s", said.c_str());
     return done > 0 ? 1 : 0;
 }
+extern "C" int32_t nodus_headless_stop_asked(NodusHeadlessGraph* g) { return g && g->stop_asked ? 1 : 0; }
 extern "C" uint64_t nodus_headless_policy_told(NodusHeadlessGraph* g) { return g ? g->policy_told : 0; }
 extern "C" int32_t nodus_headless_may_fuse(NodusHeadlessGraph* g, const char* repo, const char* builder) {
     if (!g || g->parent || !repo || !*repo || !builder || !*builder || std::strpbrk(repo, "\r\n") || std::strpbrk(builder, "\r\n")) return 0;

@@ -33,7 +33,7 @@
 //   --new-canvas   starts from an empty canvas when the --canvas file does not exist yet
 //   --fuse-itself CHECKOUT  gets the table that compiles it, from its first seconds on (nodus_headless_fuse_itself)
 //   --fuse-hold NAME        a table whose name begins so stands still while a group is timed; may be repeated
-//   --tune-first MINUTES:PORT:FOLDER   the start-up's order: the tuner beside this program (nodus_graph_solve, docs/GRAPH_TUNER.md)
+//   --tune-first MINUTES:PORT:FOLDER   deprecated, do not use (docs/GRAPH_TUNER.md); the start-up's order: the tuner beside this program (nodus_graph_solve, docs/GRAPH_TUNER.md)
 //   is called in as the graph starts, links over PORT, searches that long and keeps what is better; what fuses and compiles the
 //   graph (--fuse-itself) stands still until the tuner has ended, with an answer or without one
 //   --rest-unwatched TABLE   that table of the top canvas rests while nobody looks at this graph, on its page or over a link,
@@ -749,6 +749,10 @@ public:
             if (console_) console_->service();   // the console's views and ACTIONs, between steps
             const auto now = std::chrono::steady_clock::now();
             if (const uint64_t told = nodus_headless_policy_told(g_); told != policy_told_) { policy_told_ = told; canvas_changed().store(true); }
+            if (nodus_headless_stop_asked(g_)) {       // an administrator's order; its answer still has to leave over the link
+                if (stop_at_ == std::chrono::steady_clock::time_point{}) { stop_at_ = now + std::chrono::seconds(2); std::fprintf(stderr, "nodus: told to stop\n"); }
+                else if (now >= stop_at_) request_stop();
+            }
             if (canvas_changed().load() && now >= save_after) { save(); save_after = now + std::chrono::seconds(2); }
             next += nodus_headless_resting(g_) ? std::max<decltype(period)>(period, std::chrono::milliseconds(50)) : period;   // nobody looks: 20 a second at most
             if (next > now) std::this_thread::sleep_until(next);
@@ -909,6 +913,7 @@ private:
     }
 
     Options o_;
+    std::chrono::steady_clock::time_point stop_at_{};
     uint64_t policy_told_ = 0;         // orders about fusing and encapsidation that are saved already
     std::unique_ptr<nodus::console::Server> console_;
     uint16_t console_port_ = 0;

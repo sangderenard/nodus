@@ -11,6 +11,8 @@
 //   capsules again                   one that failed may start again
 //   capsules set fast|slow|idle MS   its periods, and how long nothing has to come before it sleeps
 //     each may end in "at CANVAS TABLE" for that one only
+//   stop                             by itself: the program that runs this graph ends as it does by its own Stop, a moment after it
+//                                    has answered, and saves what it would save then
 //
 //   at NAME                          first line: the lines after it are for the linked instance this one calls NAME, and the answer
 //                                    is "asked N"; "at NAME", "answer N" asks how that stands: "answered N 1|0" and what it said
