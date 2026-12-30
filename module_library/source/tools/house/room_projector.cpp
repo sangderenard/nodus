@@ -37,7 +37,7 @@ using GLsizeiptr=std::ptrdiff_t; using GLchar=char;
     X(void,Viewport,(GLint,GLint,GLsizei,GLsizei)) X(void,ClearColor,(GLfloat,GLfloat,GLfloat,GLfloat)) X(void,Clear,(unsigned)) \
     X(void,Enable,(GLenum)) X(void,Disable,(GLenum)) X(void,DrawArrays,(GLenum,GLint,GLsizei)) X(void,DrawArraysInstanced,(GLenum,GLint,GLsizei,GLsizei)) \
     X(void,Uniform4fv,(GLint,GLsizei,const GLfloat*)) X(void,Uniform3fv,(GLint,GLsizei,const GLfloat*)) \
-    X(void,Uniform1fv,(GLint,GLsizei,const GLfloat*)) X(void,Uniform2iv,(GLint,GLsizei,const GLint*)) X(void,PixelStorei,(GLenum,GLint)) \
+    X(void,Uniform2iv,(GLint,GLsizei,const GLint*)) X(void,PixelStorei,(GLenum,GLint)) \
     X(void,ReadPixels,(GLint,GLint,GLsizei,GLsizei,GLenum,GLenum,void*))
 struct RoomGl {
 #define RP_DECLARE(R,N,A) R (*N) A=nullptr;
@@ -67,7 +67,7 @@ uniform vec3 uCorner[16];
 uniform vec3 uAcross[16];
 uniform vec3 uDown[16];
 uniform vec3 uToward[16];
-uniform float uLevels[16];
+uniform vec4 uSkins[16];
 out vec2 vUV;
 flat out int vMode;
 flat out int vSurface;
@@ -76,13 +76,13 @@ flat out vec3 vCorner;
 flat out vec3 vAcross;
 flat out vec3 vDown;
 flat out vec3 vInto;
-flat out float vLevel;
+flat out vec4 vSkin;
 void main() {
     int k=gl_InstanceID;
     vec2 at=vec2(float(gl_VertexID&1),float(gl_VertexID>>1));
     vUV=vec2(at.x,1.0-at.y);        // the first row read back is the picture's top row
     vMode=uShows[k].x; vSurface=uShows[k].y; vResolution=uRect[k].zw;
-    vCorner=uCorner[k]; vAcross=uAcross[k]; vDown=uDown[k]; vInto=uToward[k]; vLevel=uLevels[k];
+    vCorner=uCorner[k]; vAcross=uAcross[k]; vDown=uDown[k]; vInto=uToward[k]; vSkin=uSkins[k];
     gl_Position=vec4((uRect[k].xy+at*uRect[k].zw)/uPictureSize*2.0-1.0,0.0,1.0);
 })";
 
@@ -149,7 +149,7 @@ public:
     }
 private:
     std::size_t wanted(std::int32_t pin) const {
-        return pin==0 ? 5 : pin==1 ? 5 : pin==2 ? std::size_t(s_.rows)*s_.columns*4 : s_.pictures.size();
+        return pin==0 ? 5 : pin==1 ? 5 : pin==2 ? std::size_t(s_.rows)*s_.columns*4 : s_.pictures.size()*4;
     }
     // One slice into the world as it is drawn: ten numbers a vertex, its place, normal, colour and shine.
     bool hold(const std::vector<double>& in) {
@@ -343,9 +343,9 @@ private:
         gl_.BindVertexArray(none_);
         gl_.BindFramebuffer(rp_frame,frame_);
         const auto count=GLsizei(s_.pictures.size());
-        std::vector<float> levels(s_.pictures.size(),1.f);
-        for (std::size_t k=0;k<in_[3].size();++k) levels[k]=float(std::clamp(in_[3][k],0.,1.));
-        gl_.Uniform1fv(gl_.GetUniformLocation(screen_,"uLevels"),count,levels.data());
+        std::vector<float> skins(s_.pictures.size()*4,0.f);
+        for (std::size_t k=0;k<in_[3].size();++k) skins[k]=float(std::clamp(in_[3][k],0.,8.));
+        gl_.Uniform4fv(gl_.GetUniformLocation(screen_,"uSkins"),count,skins.data());
         gl_.Viewport(0,0,GLsizei(s_.width),GLsizei(s_.height_pixels));
         gl_.DrawArraysInstanced(rp_strip,0,4,count);
         const std::uint64_t shape[3]{s_.height_pixels,s_.width,4};

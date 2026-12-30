@@ -9,7 +9,7 @@
 //   0 occupant   the eye x y z in the room (its middle, the pit's bottom), yaw, pitch
 //   1 world      where the room stands in the world x z, the belt's speed x z, and the world's height at the pit's bottom
 //   2 floor      rows*columns*4: height, stretch, 0, solid; rows along +x, columns along +z
-//   3 levels     one brightness a picture (absent: all 1)
+//   3 levels     four numbers a picture: how much of it is there, its core's glow in the middle and at the rim, its glass's own white
 //   4 geometry   one slice of the world's triangles: a row of its number, how many slices there are and what it all is a copy
 //                of, then for each triangle its three corners, its colour and 1 where it shines
 // The table's fields backface, fresnel, seam and shadow, where it has them, are the picture's settings: how far the wall's back
