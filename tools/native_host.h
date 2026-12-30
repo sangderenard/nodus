@@ -46,7 +46,7 @@
 //      or trunk "id" slots member "send" "receive" local-address remote-address (one line per lobe).
 //      Both ends of a trunk declare reciprocal addresses. Empty port strings disable that direction.
 //   --serve-graph PORT      serves this graph's page, and those of the instances it looks at, on 127.0.0.1 (nodus_headless_serve_graph)
-//   --offer-tuning ID:HOLD:KEEP:SECONDS:FOLDER   lets the peer of link ID tune this graph (nodus_headless_offer_tuning). HOLD: never,
+//   --offer-tuning ID:HOLD:KEEP:SECONDS:FOLDER   deprecated, do not use (docs/GRAPH_TUNER.md); lets the peer of link ID tune this graph (nodus_headless_offer_tuning). HOLD: never,
 //   asked or program; KEEP: keep or report; SECONDS: the longest it stands still; FOLDER: for its state on the way there
 //   --share-control ID   the same as --share-graph, and lets it say how this one fuses and encapsidates itself (include/instance_policy.h)
 //   --may-fuse CHECKOUT     what it would fuse itself with once an administrator switches that on; it starts nothing by itself
