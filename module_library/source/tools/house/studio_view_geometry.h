@@ -30,7 +30,8 @@ inline StudioViewMatrix studio_view_look(const double eye[3],const double dir[3]
     const StudioViewVector f=n>1e-12?StudioViewVector{dir[0]/n,dir[1]/n,dir[2]/n}:StudioViewVector{0.,0.,-1.};
     const auto side=std::sqrt(f[2]*f[2]+f[0]*f[0]);
     StudioViewVector s=side>1e-12?StudioViewVector{-f[2]/side,0.,f[0]/side}:StudioViewVector{0.,0.,-1.};
-    if(std::abs(f[1])>.9999)s={1.,0.,0.};
+    // straight up or down: +X, made square to the view
+    if(std::abs(f[1])>.9999)s=studio_view_unit({1.-f[0]*f[0],-f[0]*f[1],-f[0]*f[2]});
     const auto u=studio_view_cross(s,f);
     StudioViewMatrix m{};
     const double rows[3][3]{{s[0],s[1],s[2]},{u[0],u[1],u[2]},{-f[0],-f[1],-f[2]}};

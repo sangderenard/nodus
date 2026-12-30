@@ -325,10 +325,13 @@ GLuint link_program(Gl& gl, const char* vertex, const char* fragment) {
 }
 
 V3 cross_of(const V3& a, const V3& b) { return V3{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}; }
-// A view's right axis. Looking along its own up (a camera straight down on a table), it is +X, as studio_view_look has it.
+// A view's right axis. Looking along its own up (a camera straight down on a table), it is +X made square to the view,
+// or +Z where the view runs along X.
 V3 view_right(const V3& forward, const V3& up) {
-    if (std::abs(forward[0]*up[0]+forward[1]*up[1]+forward[2]*up[2]) > .9999) return V3{1.,0.,0.};
-    return unit(cross_of(forward,up));
+    if (std::abs(forward[0]*up[0]+forward[1]*up[1]+forward[2]*up[2]) <= .9999) return unit(cross_of(forward,up));
+    const V3 across = std::abs(forward[0]) < .9 ? V3{1.,0.,0.} : V3{0.,0.,1.};
+    const double along = across[0]*forward[0]+across[1]*forward[1]+across[2]*forward[2];
+    return unit(V3{across[0]-along*forward[0],across[1]-along*forward[1],across[2]-along*forward[2]});
 }
 // The Studio's matrices, as the old view built them (eye_view, camera_projection, orthographic_light).
 M4 eye_view(const V3& eye, const V3& forward, const V3& up = {0.,1.,0.}) {
