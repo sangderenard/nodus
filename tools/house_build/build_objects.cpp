@@ -1813,7 +1813,12 @@ void lay_control_desk(HouseBuild& h) {
         } else if (machine=="nodus.studio.camera.head" && !camera.empty()) {
             const int code=action_index(camera_heads,owner);
             if(code<0)continue;
-            route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
+            if ((action=="direct_mis" || action=="manifold_nee") && h.has("map_studio_spectral_photo"))
+                route(face,"@"+owner+".camera_head:"+(action=="direct_mis" ? "direct MIS" : "manifold NEE"),
+                      std::int32_t(1));
+            else if (action=="view" || action=="finder")
+                route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
+            else continue;
         } else if (machine=="nodus.studio.video.matrix" && !matrix.empty()) {
             const std::string pin=action=="shell_source"?"shell_selector":action=="projector_source"?"projector_selector":action=="tv_source"?"tv_selector":"";
             if(pin.empty())continue;
