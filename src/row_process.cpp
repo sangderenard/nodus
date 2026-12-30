@@ -641,6 +641,7 @@ struct Host {
     RawStackFrame frame{};
     std::unordered_map<uint64_t, uint64_t> mine, theirs;   // the house's handle -> the copy here, and back
     std::vector<uint64_t> arrived;                          // copies filled this run and not handed on since
+    std::vector<uint64_t> let_go;                           // the house's handles whose copy's number went to another tensor
     bool only_reads = false;
     std::unique_ptr<TableObject> fields;   // the table's shared fields here; where they are stays the same between runs
 
@@ -668,6 +669,8 @@ struct Host {
         if (!here) {
             here = nodus_tensor_create(d.dtype, d.rank, d.shape);
             if (!here) throw std::runtime_error("no memory for a tensor in its process");
+            // The library gives a number again: the copy that had it ended in this very run, and so did the house's own.
+            if (const auto was = theirs.find(here); was != theirs.end()) { let_go.push_back(was->second); mine.erase(was->second); }
             mine[theirs_id] = here;
             theirs[here] = theirs_id;
         }
@@ -829,6 +832,7 @@ struct Host {
     }
     void ended(Out& out, uint32_t& count) {   // the house's handles whose copy here the row has destroyed
         NodusTensorDesc d{};
+        for (const uint64_t id : std::exchange(let_go, {})) { out.value(id); ++count; }
         for (auto it = theirs.begin(); it != theirs.end();) {
             if (nodus_tensor_describe(it->first, &d) == NODUS_OK) { ++it; continue; }
             out.value(it->second);

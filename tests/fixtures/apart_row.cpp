@@ -1,6 +1,6 @@
 // A row for tests/row_process_test.cpp: takes a byte tensor, adds one to its first byte where it is and hands it on, and
 // makes another of its own that says which process made it and the level and budget its table is set to. A first byte of 250 touches bad memory, 251 never returns,
-// and 240 takes as many more as its table may in one run (row_batch.h).
+// 252 ends the tensor and takes the next one, until none waits, and 240 takes as many more as its table may in one run (row_batch.h).
 #include "row_batch.h"
 #include "tool_api.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -27,7 +27,9 @@ public:
     }
     void execute_stack(ToolStackContext& c) override {
         if (!c.row_ports) return;
-        if (one(c) == 240)
+        const int first = one(c);
+        if (first == 252) while (one(c) == 252) {}
+        if (first == 240)
             for (int32_t n = 1, most = nodus::row_batch(*c.row_ports, 1); n < most && one(c) >= 0; ++n) {}
     }
     int one(ToolStackContext& c) {   // the first byte of the tensor it took, -1 with none
@@ -40,6 +42,7 @@ public:
         if (nodus_tensor_map(id, &data, &bytes) != NODUS_OK || !bytes) return -1;
         const int first = *static_cast<uint8_t*>(data);
         if (first == 250) *static_cast<volatile int*>(nullptr) = 1;
+        if (first == 252) { nodus_tensor_unmap(id); nodus_tensor_destroy(id); return first; }
         if (first == 251) for (volatile bool forever = true; forever;) {}
         *static_cast<uint8_t*>(data) = uint8_t(first + 1);
         nodus_tensor_unmap(id);
