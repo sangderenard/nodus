@@ -14,7 +14,6 @@
 #include <cstring>
 #include <map>
 #include <stdexcept>
-#include <utility>
 
 namespace studio::machines {
 namespace {
@@ -94,12 +93,12 @@ public:
     bool serialize(OutputArchive& out) const override { return s_.serialize(out); }
     bool deserialize(InputArchive& in) override { return s_.deserialize(in); }
     void initialize(const ToolInitContext&) override {}
-    void shutdown() override { if (seen_) nodus_tensor_destroy(std::exchange(seen_,0)); context_.close(); ready_=false; }
+    void shutdown() override { context_.close(); ready_=false; }
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
     std::int32_t row_port_count() const override { return room_projector_inputs+1; }
     ToolRowPort row_port(std::int32_t pin) const override {
-        static constexpr const char* names[]{"occupant","world","floor","levels","geometry","camera"};
+        static constexpr const char* names[]{"occupant","world","floor","levels","geometry","seat","level"};
         if (pin<0 || pin>=row_port_count()) return {};
         const float along=(pin+1.f)/(row_port_count()+1.f);
         if (pin<room_projector_inputs) return {ToolPortKind::Argument,0.f,along,names[pin],8};
@@ -110,7 +109,8 @@ public:
         if (!context.row_ports || failed_ || !s_.valid()) return;
         const auto& port=*context.row_ports;
         bool news=false;
-        for (std::int32_t pin=0;pin<geometry_pin;++pin) {
+        for (std::int32_t pin=0;pin<room_projector_inputs;++pin) {
+            if (pin==geometry_pin || pin==level_pin) continue;
             std::uint64_t last{};
             std::size_t bytes{};
             for (std::uint64_t handle{};port.consume(port.host,pin,&handle,sizeof(handle),&bytes);) {
@@ -127,22 +127,16 @@ public:
         }
         // Every slice counts, and one already held changes nothing.
         std::size_t bytes{};
-        for (std::uint64_t handle{};port.consume(port.host,geometry_pin,&handle,sizeof(handle),&bytes);)
-            if (bytes==sizeof(handle) && handle && hold(claim_numbers(handle))) news=true;
-        // The camera's newest frame; it is news only while some screen shows a picture.
-        for (std::uint64_t handle{};port.consume(port.host,camera_pin,&handle,sizeof(handle),&bytes);) {
-            if (bytes!=sizeof(handle) || !handle) continue;
-            if (seen_) nodus_tensor_destroy(seen_);
-            seen_=handle;
-            for (std::size_t k=0;k<in_[3].size();k+=4) news=news || in_[3][k]>0.;
-        }
+        for (const auto pin:{geometry_pin,level_pin})
+            for (std::uint64_t handle{};port.consume(port.host,pin,&handle,sizeof(handle),&bytes);)
+                if (bytes==sizeof(handle) && handle && hold(pin==geometry_pin ? place_ : level_,claim_numbers(handle))) news=true;
         if (context.object && context.object->field) for (std::size_t k=0;k<look_.size();++k) {
             std::uint64_t count{};
             const char* storage{};
             const auto* value=static_cast<const double*>(context.object->field(context.object->host,look_names[k],&count,&storage));
             if (value && count && storage && std::string_view(storage)=="float64" && std::isfinite(*value) && look_[k]!=std::clamp(*value,0.,look_most[k])) { look_[k]=std::clamp(*value,0.,look_most[k]); news=true; }
         }
-        if (!news || !held_ || in_[0].empty() || in_[1].empty() || in_[2].empty()) return;
+        if (!news || !place_.held || in_[0].empty() || in_[1].empty() || in_[2].empty()) return;
         const nodus::gpu::gl_context::Current before;
         try {
             if (!ready_) prepare();
@@ -157,19 +151,27 @@ public:
     }
 private:
     std::size_t wanted(std::int32_t pin) const {
-        return pin==0 ? 5 : pin==1 ? 5 : pin==2 ? std::size_t(s_.rows)*s_.columns*4 : s_.pictures.size()*4;
+        return pin==0 ? 5 : pin==1 ? 5 : pin==2 ? std::size_t(s_.rows)*s_.columns*4 : pin==seat_pin ? 6 : s_.pictures.size()*4;
     }
-    // One slice into the world as it is drawn: ten numbers a vertex, its place, normal, colour and shine.
-    bool hold(const std::vector<double>& in) {
+    // A place in slices, as it comes and as it is drawn.
+    struct Place {
+        std::vector<std::vector<double>> slices;
+        std::vector<float> vertices;
+        std::size_t held{};
+        bool changed{};
+        GLuint buffer{},mesh{};
+    };
+    // One slice into a place as it is drawn: ten numbers a vertex, its place, normal, colour and shine.
+    bool hold(Place& to,const std::vector<double>& in) {
         constexpr std::size_t row=13;
         if (in.size()!=row*(std::size_t(s_.slice)+1)) return false;
         const auto number=std::size_t(std::max(0.,in[0])),of=std::size_t(std::max(0.,in[1]));
         if (number>=of || of>s_.slices) return false;
-        if (slices_.size()!=of) { slices_.assign(of,{}); world_vertices_.assign(of*s_.slice*30,0.f); held_=0; }
-        if (slices_[number]==in) return false;
-        if (slices_[number].empty()) ++held_;
-        slices_[number]=in;
-        auto* out=world_vertices_.data()+number*s_.slice*30;
+        if (to.slices.size()!=of) { to.slices.assign(of,{}); to.vertices.assign(of*s_.slice*30,0.f); to.held=0; }
+        if (to.slices[number]==in) return false;
+        if (to.slices[number].empty()) ++to.held;
+        to.slices[number]=in;
+        auto* out=to.vertices.data()+number*s_.slice*30;
         for (std::size_t t=0;t<s_.slice;++t) {
             const double* p=in.data()+row*(t+1);
             const double u[3]{p[3]-p[0],p[4]-p[1],p[5]-p[2]},v[3]{p[6]-p[0],p[7]-p[1],p[8]-p[2]};
@@ -181,7 +183,7 @@ private:
                 for (int k=9;k<13;++k) *out++=float(p[k]);
             }
         }
-        changed_=true;
+        to.changed=true;
         return true;
     }
     GLuint program(const char* vertex,const char* fragment) {
@@ -217,13 +219,15 @@ private:
         world_=program(s_.world_vertex.c_str(),s_.world_fragment.c_str());
         screen_=program(region_vertex,s_.screen_fragment.c_str());
         gl_.GenVertexArrays(1,&none_);
-        gl_.GenVertexArrays(1,&mesh_);
-        gl_.BindVertexArray(mesh_);
-        gl_.GenBuffers(1,&buffer_);
-        gl_.BindBuffer(rp_array,buffer_);
-        for (GLuint slot=0;slot<4;++slot) {
-            gl_.EnableVertexAttribArray(slot);
-            gl_.VertexAttribPointer(slot,slot==3?1:3,rp_float,0,10*sizeof(float),reinterpret_cast<const void*>(slot*3*sizeof(float)));
+        for (auto* p:{&place_,&level_}) {
+            gl_.GenVertexArrays(1,&p->mesh);
+            gl_.BindVertexArray(p->mesh);
+            gl_.GenBuffers(1,&p->buffer);
+            gl_.BindBuffer(rp_array,p->buffer);
+            for (GLuint slot=0;slot<4;++slot) {
+                gl_.EnableVertexAttribArray(slot);
+                gl_.VertexAttribPointer(slot,slot==3?1:3,rp_float,0,10*sizeof(float),reinterpret_cast<const void*>(slot*3*sizeof(float)));
+            }
         }
         const auto side=GLsizei(s_.face);
         cube_=texture(rp_cube);
@@ -232,9 +236,12 @@ private:
         gl_.TexImage2D(rp_2d,0,GLint(rp_depth24),side,side,0,rp_depth,rp_uint,nullptr);
         ground_=texture(rp_2d);
         gl_.TexImage2D(rp_2d,0,GLint(rp_rgba16f),side,side,0,rp_rgba,rp_half,nullptr);
+        seen_=texture(rp_2d);
+        gl_.TexImage2D(rp_2d,0,GLint(rp_rgba16f),seen_wide,seen_high,0,rp_rgba,rp_half,nullptr);
+        seen_depth_=texture(rp_2d);
+        gl_.TexImage2D(rp_2d,0,GLint(rp_depth24),seen_wide,seen_high,0,rp_depth,rp_uint,nullptr);
         floor_=texture(rp_2d);
         gl_.TexImage2D(rp_2d,0,GLint(rp_rgba32f),GLsizei(s_.rows),GLsizei(s_.columns),0,rp_rgba,rp_float,nullptr);
-        camera_=texture(rp_2d);
         target_=texture(rp_2d);
         gl_.TexImage2D(rp_2d,0,GLint(rp_rgba8),GLsizei(s_.width),GLsizei(s_.height_pixels),0,rp_rgba,rp_byte,nullptr);
         gl_.GenFramebuffers(1,&cube_frame_);
@@ -278,14 +285,10 @@ private:
         const auto& eye=in_[0];
         const double pit=in_[1][4];
         const std::array<double,3> from{eye[0]+in_[1][0],eye[1]+pit,eye[2]+in_[1][1]};
-        if (changed_) {
-            gl_.BindBuffer(rp_array,buffer_);
-            gl_.BufferData(rp_array,GLsizeiptr(world_vertices_.size()*sizeof(float)),world_vertices_.data(),rp_static);
-            changed_=false;
-        }
+        load(place_);
         gl_.UseProgram(world_);
         at(world_,"uEyeWorld",from);
-        gl_.BindVertexArray(mesh_);
+        gl_.BindVertexArray(place_.mesh);
         gl_.BindFramebuffer(rp_frame,cube_frame_);
         gl_.FramebufferTexture2D(rp_frame,rp_depth_at,rp_2d,depth_,0);
         gl_.Viewport(0,0,GLsizei(s_.face),GLsizei(s_.face));
@@ -312,7 +315,7 @@ private:
             row(3,a[2],1.,0.);
             gl_.UniformMatrix4fv(gl_.GetUniformLocation(world_,"uFace"),1,0,m.data());
             gl_.Clear(0x4100);                                  // colour and depth
-            gl_.DrawArrays(rp_triangles,0,GLsizei(world_vertices_.size()/10));
+            gl_.DrawArrays(rp_triangles,0,GLsizei(place_.vertices.size()/10));
         }
         gl_.FramebufferTexture2D(rp_frame,rp_color,rp_2d,ground_,0);
         const double top=pit+s_.height,deep=pit-ground_depth,x=in_[1][0],z=in_[1][1];
@@ -321,33 +324,54 @@ private:
         at(world_,"uEyeWorld",{x,pit+1.6,z});
         gl_.UniformMatrix4fv(gl_.GetUniformLocation(world_,"uFace"),1,0,down.data());
         gl_.Clear(0x4100);
-        gl_.DrawArrays(rp_triangles,0,GLsizei(world_vertices_.size()/10));
+        gl_.DrawArrays(rp_triangles,0,GLsizei(place_.vertices.size()/10));
         gl_.Disable(rp_depth_test);
     }
-    // The held frame into its texture: U8 [height, width, 4], top row first.
-    void take_frame() {
-        const auto handle=std::exchange(seen_,0);
-        if (!handle) return;
-        NodusTensorDesc d{};
-        void* data{};
-        std::uint64_t bytes{};
-        if (nodus_tensor_describe(handle,&d)==NODUS_OK && d.dtype==NODUS_DTYPE_U8 && d.rank==3 && d.shape[2]==4 && d.shape[0] && d.shape[1] &&
-            nodus_tensor_map(handle,&data,&bytes)==NODUS_OK) {
-            if (bytes>=d.shape[0]*d.shape[1]*4) {
-                gl_.BindTexture(rp_2d,camera_);
-                if (camera_wide_!=d.shape[1] || camera_high_!=d.shape[0])
-                    gl_.TexImage2D(rp_2d,0,GLint(rp_rgba8),GLsizei(d.shape[1]),GLsizei(d.shape[0]),0,rp_rgba,rp_byte,data);
-                else gl_.TexSubImage2D(rp_2d,0,0,0,GLsizei(d.shape[1]),GLsizei(d.shape[0]),rp_rgba,rp_byte,data);
-                camera_wide_=d.shape[1]; camera_high_=d.shape[0];
-            }
-            nodus_tensor_unmap(handle);
-        }
-        nodus_tensor_destroy(handle);
+    void load(Place& p) {
+        if (!p.changed) return;
+        gl_.BindBuffer(rp_array,p.buffer);
+        gl_.BufferData(rp_array,GLsizeiptr(p.vertices.size()*sizeof(float)),p.vertices.data(),rp_static);
+        p.changed=false;
+    }
+    // The level from the eye of somebody in it. False while it has not all come.
+    bool draw_seat() {
+        const auto& seat=in_[std::size_t(seat_pin)];
+        if (seat.empty() || !level_.held || level_.held!=level_.slices.size()) return false;
+        load(level_);
+        const std::array<double,3> eye{seat[0],seat[1],seat[2]};
+        const double far_out=std::max(1e-6,std::hypot(seat[3],seat[5]));
+        const double ahead[3]{seat[3],seat[4],seat[5]},right[3]{-seat[5]/far_out,0.,seat[3]/far_out};
+        const double up[3]{right[1]*ahead[2]-right[2]*ahead[1],right[2]*ahead[0]-right[0]*ahead[2],right[0]*ahead[1]-right[1]*ahead[0]};
+        constexpr double near_plane=.05,far_plane=80.;
+        std::array<float,16> m{};
+        const auto row=[&](int r,const double* axis,double gain,double shift) {
+            double offset=shift;
+            for (int c=0;c<3;++c) { m[std::size_t(4*c+r)]=float(gain*axis[c]); offset-=gain*axis[c]*eye[std::size_t(c)]; }
+            m[std::size_t(12+r)]=float(offset);
+        };
+        row(0,right,1.,0.);
+        row(1,up,double(seen_wide)/seen_high,0.);
+        row(2,ahead,(far_plane+near_plane)/(far_plane-near_plane),-2.*far_plane*near_plane/(far_plane-near_plane));
+        row(3,ahead,1.,0.);
+        gl_.UseProgram(world_);
+        at(world_,"uEyeWorld",eye);
+        gl_.BindVertexArray(level_.mesh);
+        gl_.BindFramebuffer(rp_frame,cube_frame_);
+        gl_.FramebufferTexture2D(rp_frame,rp_depth_at,rp_2d,seen_depth_,0);
+        gl_.FramebufferTexture2D(rp_frame,rp_color,rp_2d,seen_,0);
+        gl_.Viewport(0,0,seen_wide,seen_high);
+        gl_.Enable(rp_depth_test);
+        gl_.UniformMatrix4fv(gl_.GetUniformLocation(world_,"uFace"),1,0,m.data());
+        gl_.Clear(0x4100);
+        gl_.DrawArrays(rp_triangles,0,GLsizei(level_.vertices.size()/10));
+        gl_.Disable(rp_depth_test);
+        return true;
     }
     void draw(const ToolRowPortAccess& port) {
         if (!port.can_publish(port.host,room_projector_inputs,1)) return;
         const auto start=std::chrono::steady_clock::now();
         draw_world();
+        const bool sees=draw_seat();
         // The floor's texture runs along +x in u and +z in v; the samples come row by row along +x.
         const auto rows=std::size_t(s_.rows),columns=std::size_t(s_.columns);
         cells_.resize(rows*columns*4);
@@ -361,12 +385,10 @@ private:
         gl_.ActiveTexture(rp_unit+2);
         gl_.BindTexture(rp_2d,ground_);
         gl_.ActiveTexture(rp_unit+3);
-        take_frame();
-        gl_.BindTexture(rp_2d,camera_);
+        gl_.BindTexture(rp_2d,seen_);
         gl_.UseProgram(screen_);
-        gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uCamera"),3);
-        gl_.Uniform2f(gl_.GetUniformLocation(screen_,"uCameraHalf"),camera_wide_ ? float(camera_half) : 0.f,
-                      camera_wide_ ? float(camera_half*double(camera_high_)/double(camera_wide_)) : 0.f);
+        gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uSeat"),3);
+        gl_.Uniform2f(gl_.GetUniformLocation(screen_,"uSeatHalf"),sees ? seen_half : 0.f,seen_half*float(seen_high)/float(seen_wide));
         gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uFloorStateTex"),0);
         gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uGround"),2);
         gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uWorld"),1);
@@ -398,8 +420,9 @@ private:
         if (tell && ++passes_%60==0) std::fprintf(stderr,"[room projector] %.2f ms\n",
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     }
-    static constexpr std::int32_t geometry_pin=4,camera_pin=5;
-    static constexpr double camera_half=.95;    // m: half the width the camera's picture hangs at
+    static constexpr std::int32_t geometry_pin=4,seat_pin=5,level_pin=6;
+    static constexpr GLsizei seen_wide=960,seen_high=540;
+    static constexpr float seen_half=.95f;     // m: half the width it hangs at
     static constexpr double ground_depth=5.;   // how far under the room its ground is still seen
     static constexpr std::array<const char*,4> look_names{"backface","fresnel","seam","shadow"};
     static constexpr std::array<double,4> look_most{1.,1.,2.,2.};      // a knob turns on without end; the picture does not
@@ -408,13 +431,9 @@ private:
     std::array<std::vector<double>,room_projector_inputs> in_;
     nodus::gpu::gl_context::Offscreen context_;
     RoomGl gl_;
-    GLuint world_{},screen_{},none_{},mesh_{},cube_{},depth_{},floor_{},ground_{},cube_frame_{},frame_{},target_{};
-    GLuint buffer_{},camera_{};
-    std::uint64_t seen_{},camera_wide_{},camera_high_{};
-    std::vector<float> cells_,world_vertices_;
-    std::vector<std::vector<double>> slices_;
-    std::size_t held_{};
-    bool changed_{};
+    GLuint world_{},screen_{},none_{},seen_{},seen_depth_{},cube_{},depth_{},floor_{},ground_{},cube_frame_{},frame_{},target_{};
+    std::vector<float> cells_;
+    Place place_,level_;
     std::uint64_t passes_{};
     bool ready_{},failed_{};
 };

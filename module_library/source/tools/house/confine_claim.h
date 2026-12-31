@@ -9,9 +9,11 @@
 // camera's exposure; to an eye outside as light its faces give off. While it is not held the faces that look into the space
 // show their own glass, as the machine draws it, and the others show nothing.
 //
-// The contact it solves goes to the walker too, twelve numbers a pass: machine, the foot's x z it was solved for, the height
-// there, the ground's slope along x and z, its speed along x and z, and how far the foot may go along +x, -x, +z and -z before
-// a face too high to step on.
+// The walker sends it ten: the eye's place, its yaw and pitch, the speed of its own steps along x and z, where its foot is, and
+// how far it has gone over the machine's ground along x and z.
+// The contact the machine solves goes to the walker, fourteen numbers a pass: machine, the foot's x z it was solved for, the
+// height there, the ground's slope along x and z, its speed along x and z, how far the foot may go along +x, -x, +z and -z
+// before a face too high to step on, and how far the walker had gone when it was solved.
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <array>

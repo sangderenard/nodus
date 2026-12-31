@@ -32,7 +32,8 @@ struct SignalRelay {
 };
 // The row "signal_relay", made with no arguments; its setting is the SignalRelay config (default: pass, no bytes).
 // Pins: 0 in, 1 out; ai_route and player_seat also 2 swapped (one byte, latest);
-// player_seat also 3, the seat's receipts.
+// player_seat also 3, the seat's receipts, and 4 its reins (six float64: what it has to walk with 0-1, how taut the lead it hangs
+// on is 0-1 and which way x z, and where it faces x z).
 ITool* make_signal_relay();
 // The terrain geometry fibers. A sender (receiver == false) fans the newest region out on pins 1-3; a receiver takes
 // the newest on pin 0, sends it to the machine it serves on pin 1 (when `forward`) and reports it on pin 2.

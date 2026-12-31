@@ -49,8 +49,18 @@ struct Confine {
     Point2 foot{}, slope{}, belt{};     // where the contact was solved, how the ground leans there and how it runs
     double height{};
     std::array<double,4> free{};        // how far from that place to a face too high to step on: +x, -x, +z, -z
-    double at(double x, double z) const {
-        return height + slope[0]*std::clamp(x-foot[0],-.1,.1) + slope[1]*std::clamp(z-foot[1],-.1,.1);
+    // How far the walker has gone over this ground, and how far they had when it was solved, a pass or more ago: it may carry
+    // them as they go, so where they are does not tell how old the answer is.
+    Point2 gone{}, solved_gone{};
+    Point2 since() const { return {gone[0]-solved_gone[0], gone[1]-solved_gone[1]}; }
+    double here() const {
+        const auto by=since();
+        return height + slope[0]*std::clamp(by[0],-.1,.1) + slope[1]*std::clamp(by[1],-.1,.1);
+    }
+    // The room left that way, along +x, -x, +z and -z as `free` has it.
+    double room(std::size_t way) const {
+        const auto by=since()[way/2];
+        return free[way]-(way%2 ? -by : by);
     }
     bool holds(const Vec& at) const {
         return contact && at[0]>=low[0] && at[0]<=high[0] && at[1]>=low[1] && at[1]<=high[1] && at[2]>=low[2] && at[2]<=high[2];
@@ -164,6 +174,7 @@ struct WalkState : WalkActor {
         for (const auto& c : confines) if (c.holds(at)) return &c;
         return nullptr;
     }
+    Confine* confine_at(const Vec& at) { return const_cast<Confine*>(std::as_const(*this).confine_at(at)); }
     std::map<std::string, std::size_t> physics_in, physics_out;
     std::vector<double> inputs, outputs;
     // The weather vane's cross and arrow: one pose turned about the mast from the heading they were built at.

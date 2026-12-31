@@ -410,9 +410,10 @@ public:
                         if (const auto claim=machines::ConfineClaim::of(g)) {
                             confine->contact=claim->contact;confine->low=claim->low;confine->high=claim->high;
                         }
-                    } else if (g.size()==12 && std::ranges::all_of(g,[](double v){return std::isfinite(v);})) {
+                    } else if (g.size()==14 && std::ranges::all_of(g,[](double v){return std::isfinite(v);})) {
                         confine->foot={g[1],g[2]};confine->height=g[3];confine->slope={g[4],g[5]};confine->belt={g[6],g[7]};
-                        std::copy(g.begin()+8,g.end(),confine->free.begin());
+                        std::copy(g.begin()+8,g.begin()+12,confine->free.begin());
+                        confine->solved_gone={g[12],g[13]};
                         confine->solved=true;
                     }
                 }
@@ -617,8 +618,10 @@ public:
                 ports->publish(ports->host,12,&place,sizeof(place))) place_=place;
             if (settings_.confines && ports->can_publish(ports->host,row_port_count()-1,1)) {
                 const auto eye=world->eye();
+                const auto* in=world->confine_at(world->position);
+                const Point2 gone=in ? in->gone : Point2{};
                 auto signal=walk_tensor(NODUS_DTYPE_F64,std::vector<double>{eye[0],eye[1],eye[2],world->yaw,world->pitch,
-                    world->velocity[0],world->velocity[1],world->grounded?1.:0.});
+                    world->velocity[0],world->velocity[1],world->position[1]-world->height(),gone[0],gone[1]});
                 if (!ports->publish(ports->host,row_port_count()-1,&signal,sizeof(signal))) nodus_tensor_destroy(signal);
             }
             std::vector<double> openings;

@@ -1,12 +1,15 @@
 // Game I/O relays and terrain fibers. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "signal_relays.h"
+#include "confine_claim.h"
 
 #include "row_settings.h"
 #include "tool_api.h"
 #include "walk_world.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -40,8 +43,9 @@ public:
         use_=false;
         return true;
     }
-    int32_t row_port_count() const override { return c_.kind==SignalRelay::player_seat ? 4 : c_.kind==SignalRelay::ai_route ? 3 : 2; }
+    int32_t row_port_count() const override { return c_.kind==SignalRelay::player_seat ? 5 : c_.kind==SignalRelay::ai_route ? 3 : 2; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==4) return {ToolPortKind::Argument,0.f,.3f,"reins",8};
         if (pin==3) return {ToolPortKind::Argument,0.f,.1f,"seat receipts",sizeof(WalkReceipt)};
         if (pin==2) return {ToolPortKind::Argument,0.f,.9f,"receivers swapped",1};
         return {pin?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,pin?"event out":"event in",
@@ -84,6 +88,11 @@ private:
     void seat(const ToolRowPortAccess& port) {
         std::size_t used{};
         for (WalkReceipt told{}; port.consume(port.host,3,&told,sizeof(told),&used);) {}
+        // What the body has to walk with, 0 to 1; how taut the lead it hangs on is, and which way it is taut; where the body faces.
+        for (std::uint64_t handle{}; port.consume(port.host,4,&handle,sizeof(handle),&used);)
+            if (used==sizeof(handle) && handle)
+                if (const auto told=claim_numbers(handle); told.size()==reins_.size() &&
+                    std::ranges::all_of(told,[](double v) { return std::isfinite(v); })) std::ranges::copy(told,reins_.begin());
         for (PlayerCommand told{}; port.consume(port.host,0,&told,sizeof(told),&used);) {
             if (used!=sizeof(told) || !swapped_) continue;
             const auto& p=told.command.parameters;
@@ -110,9 +119,22 @@ private:
         };
         if (look_.operation==WalkOperation::look && send(look_)) look_={};
         if (use_ && look_.operation!=WalkOperation::look && send({WalkOperation::use})) use_=false;
-        if (walk_.operation==WalkOperation::walk && send(walk_)) walk_={};
+        if (walk_.operation==WalkOperation::walk && send(held(walk_))) walk_={};
+    }
+    // A step as the reins let it be taken.
+    WalkCommand held(WalkCommand step) const {
+        const auto& [power,taut,out_x,out_z,face_x,face_z]=reins_;
+        auto& p=step.parameters;
+        const double outward=(p[1]*face_x-p[2]*face_z)*out_x+(p[1]*face_z+p[2]*face_x)*out_z;
+        if (outward>0. && taut>0.) {
+            p[1]-=taut*outward*(face_x*out_x+face_z*out_z);
+            p[2]-=taut*outward*(face_x*out_z-face_z*out_x);
+        }
+        p[0]*=std::clamp(power,0.,1.);
+        return step;
     }
     SignalRelay c_{};
+    std::array<double,6> reins_{1.,0.,0.,0.,1.,0.};
     std::vector<unsigned char> pending_;
     bool swapped_{}, use_{};
     WalkCommand look_{}, walk_{};
