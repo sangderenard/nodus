@@ -111,6 +111,7 @@ struct WalkCommand {
     WalkOperation operation;
     std::array<double, 4> parameters{};
 };
+struct PlayerCommand { std::uint32_t routed{}, reserved{}; WalkCommand command{}; };   // one the player's walker applied
 struct WalkOrder { std::int64_t ticket{}; WalkCommand command{}; };
 struct WalkReceipt { std::int64_t ticket{}, result{}; };
 // Exact actuator observation for an independently controlled actor, sampled after its accepted command.

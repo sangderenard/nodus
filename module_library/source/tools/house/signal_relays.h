@@ -14,7 +14,8 @@ struct SignalRelay {
         pass,       // the signal as it came
         dispatch,   // Game events: a popup offer (signal kind `popup_kind`) answered with the first offered panel
         ai_route,   // the AI's walk command, marked for the Resident unless the receivers are swapped (pin 2)
-        player_route, // the player's commands as the walker applied them (8 bytes, then the command), to the Resident too while swapped
+        player_seat,  // the player's commands as the walker applied them, while the receivers are swapped, as WalkOrders for a seat of
+                      // the map's register: whoever holds the controls also walks that seat's body
     };
     Kind kind{pass};
     std::uint32_t in_bytes{}, out_bytes{};
@@ -30,7 +31,8 @@ struct SignalRelay {
     }
 };
 // The row "signal_relay", made with no arguments; its setting is the SignalRelay config (default: pass, no bytes).
-// Pins: 0 in, 1 out; ai_route and player_route also 2 swapped (one byte, latest).
+// Pins: 0 in, 1 out; ai_route and player_seat also 2 swapped (one byte, latest);
+// player_seat also 3, the seat's receipts.
 ITool* make_signal_relay();
 // The terrain geometry fibers. A sender (receiver == false) fans the newest region out on pins 1-3; a receiver takes
 // the newest on pin 0, sends it to the machine it serves on pin 1 (when `forward`) and reports it on pin 2.

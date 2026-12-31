@@ -10,6 +10,7 @@
 // (the old boot's way); a machine another subsystem laid is found by its identity and used, never made twice.
 #include "house_build.h"
 #include "port_empty.h"
+#include "port_split.h"
 #include "ring_clock.h"
 
 #include "house/blueprint_display.h"
@@ -32,6 +33,7 @@
 #include "house/heavens_ephemeris.h"
 #include "house/phong_board.h"
 #include "house/photo_order.h"
+#include "house/face_photo.h"
 #include "house/vcr_capture.h"
 #include "house/playback_signals.h"
 #include "house/data_dish.h"
@@ -130,7 +132,7 @@ Bytes always_on() { return latch_settings(3, 85., 60., 1); }
 struct Machine {
     NodusHeadlessGraph* canvas{};
     NodusHeadlessGraph* parent{};
-    int holder{-1};
+    int holder{-1}, holder_row{-1};
 };
 int place_table(HouseBuild& h, const std::string& identity, NodusHeadlessGraph** canvas) {
     NodusHeadlessGraph* where = nullptr;
@@ -140,16 +142,11 @@ int place_table(HouseBuild& h, const std::string& identity, NodusHeadlessGraph**
 }
 Machine machine_of(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& name) {
     NodusHeadlessGraph* where = nullptr;
-    const int t = place_table(h, name, &where);
-    if (t >= 0) {
-        auto* child = nodus_headless_row_canvas(where, t, 0);
-        if (!child) throw std::runtime_error(name + " is a table, not a machine");
-        return {child, where, t};
-    }
-    int holder = -1;
-    if (parent==h.house) parent=h.place_parent(name);
-    auto* child = h.machine(parent, name, &holder);
-    return {child, parent, holder};
+    if (place_table(h, name, &where) >= 0) parent = where;
+    else if (parent == h.house) parent = h.place_parent(name);
+    int holder = -1, holder_row = -1;
+    auto* child = h.machine(parent, name, &holder, &holder_row);
+    return {child, parent, holder, holder_row};
 }
 // A table of a canvas by its identity: the one already there (another subsystem laid it), else a new one.
 // `existing` is set when it was already there.
@@ -163,7 +160,8 @@ int table_of(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& ident
 }
 // The canvas row takes up the canvas ports declared since its canvas was last handed out.
 void refresh(const Machine& m) {
-    if (m.parent && m.holder >= 0) nodus_headless_row_canvas(m.parent, m.holder, 0);
+    if (m.parent && m.holder >= 0 && m.holder_row >= 0)
+        nodus_headless_row_canvas(m.parent, m.holder, m.holder_row);
 }
 
 // The mains of `board`'s machine to the power board of the table `name`: to its switch when it has one, and from there to
@@ -1186,11 +1184,25 @@ void lay_game_events(HouseBuild& h) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
-// The Joystick Reader, the Game I/O controller chip, the Antenna Driver's receiver and transmitter, on the walker's canvas.
+std::string wired_head_input(HouseBuild& h) {
+    auto readers = h.lines_of("map_joystick_reader");
+    if (readers.size() != 1) throw std::runtime_error("A wired head needs one Game I/O board");
+    word(readers.front(), "Joystick Reader board");
+    return word(readers.front(), "Game I/O board");
+}
+
+std::string wired_head_display(HouseBuild& h) {
+    auto matrices = h.lines_of("map_video_matrix");
+    if (matrices.size() != 1) throw std::runtime_error("A wired head needs one Video Mixer");
+    return word(matrices.front(), "Video Mixer");
+}
+
+// The player input chips and, where fitted, the radio path.
 void lay_player_controls(HouseBuild& h) {
     auto readers = h.lines_of("map_joystick_reader");
     auto antennas = h.lines_of("map_antenna_driver");
     auto dishes = h.lines_of("map_av_dish");
+    const bool wired = h.has("map_wired_head");
     if (readers.empty() && antennas.empty() && dishes.empty()) return;
     if (dishes.size()>1 || antennas.size()>1) throw std::runtime_error("Expected one A/V dish and radio mast");
     auto machines = h.lines_of("map_walk_board");
@@ -1234,18 +1246,24 @@ void lay_player_controls(HouseBuild& h) {
         auto walk = h.lines_of("map_walk_board");
         if (walk.empty()) throw std::runtime_error("The Joystick Reader needs the Walk / Collide board");
         const auto walk_board = word(walk[0], "Walk / Collide board");
-        const int reader = h.table(canvas, reader_board);
-        h.table_class(canvas, reader, with_power(studio::machines::joystick_schema));
+        const auto reader_machine = wired ? machine_of(h,h.place_parent(reader_board),owner_of(reader_board)) : walker;
+        const auto io_machine = wired ? machine_of(h,h.place_parent(io_board),owner_of(io_board)) : walker;
+        auto* io_canvas = io_machine.canvas;
+        const int reader = h.table(reader_machine.canvas, reader_board);
+        h.table_class(reader_machine.canvas, reader, with_power(studio::machines::joystick_schema));
         FieldInitSettings select;
         select.set_one<std::int64_t>("select", 1);
-        h.power_board(canvas, reader, always_on(), {{"field_init", saved(select)}});
-        h.row(canvas, reader, "joystick_reader");
+        h.power_board(reader_machine.canvas, reader, always_on(), {{"field_init", saved(select)}});
+        const int reader_row=h.row(reader_machine.canvas, reader, "joystick_reader");
+        if (!nodus_headless_set_port_empty(reader_machine.canvas, reader,
+                contact(reader_row, studio::machines::joystick_selector_port), nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot set the PAD selector's optional input");
         // The controller chip shares the Game I/O AI receiver's board when it names the same one.
         bool shared = false;
-        const int io = table_of(h, canvas, io_board, &shared);
+        const int io = table_of(h, io_canvas, io_board, &shared);
         if (!shared) {
-            h.table_class(canvas, io, classed("GameIo"));
-            h.power_board(canvas, io, always_on(), {});
+            h.table_class(io_canvas, io, classed("GameIo"));
+            h.power_board(io_canvas, io, always_on(), {});
         }
         studio::machines::GameControllerSettings controller;
         std::uint64_t occupant{};
@@ -1255,11 +1273,11 @@ void lay_player_controls(HouseBuild& h) {
             if(line>>std::quoted(identity)>>std::quoted(room)>>local&&local)controller.player=occupant;
             ++occupant;
         }
-        const int controller_row=h.row(canvas, io, "game_controller", saved(controller));
+        const int controller_row=h.row(io_canvas, io, "game_controller", saved(controller));
         auto camera=h.lines_of("map_view_rack");
         if(!camera.empty()) {
-            if(!h.has("map_native_head_peer"))port_in(canvas,nodus_shell_wheel,io,contact(controller_row,5),fifo(sizeof(double),8));
-            if(!nodus_headless_set_port_empty(canvas,io,contact(controller_row,5),nodus::kPortEmptySkip))
+            if(!h.has("map_native_head_peer"))port_in(io_canvas,nodus_shell_wheel,io,contact(controller_row,5),fifo(sizeof(double),8));
+            if(!nodus_headless_set_port_empty(io_canvas,io,contact(controller_row,5),nodus::kPortEmptySkip))
                 throw std::runtime_error("Cannot set optional wheel input");
             h.cable("@"+io_board+".game_controller:player lens > @"+word(camera.front(),"camera")+".rack_camera:player lens",
                     cable_text(sizeof(studio::signals::LensAdjustment),4)+" empty skip");
@@ -1272,10 +1290,11 @@ void lay_player_controls(HouseBuild& h) {
 
         // The Antenna Driver's receiver: its own table, Free, so it runs whenever a dump reaches it. Its one input is the
         // shell contract's input port; its four wires go to the boards that plug into them.
-        const std::string sdl_name = antenna.empty() ? std::string("SDL Input") : antenna + "/receiver";
-        auto* canvas=radio.canvas;
+        const std::string sdl_name = wired ? io_board + "/wired input" :
+            antenna.empty() ? std::string("SDL Input") : antenna + "/receiver";
+        auto* canvas=wired ? io_canvas : radio.canvas;
         const int sdl = h.table(canvas, sdl_name);
-        h.table_class(canvas, sdl, classed(dishes.empty()?"AntennaReceiver":"AvDishReceiver"));
+        h.table_class(canvas, sdl, classed(wired?"WiredHeadInput":dishes.empty()?"AntennaReceiver":"AvDishReceiver"));
         h.power_board(canvas, sdl, always_on(), {});
         const int sdl_row = h.row(canvas, sdl, "sdl_input");
         if(!h.has("map_native_head_peer"))
@@ -1293,6 +1312,10 @@ void lay_player_controls(HouseBuild& h) {
         h.cable("@" + sdl_name + ".*:pad 2 > @" + reader_board + ".*:pad 2", pad);
         h.cable("@" + reader_board + ".*:control > @" + io_board + ".*:input B", control);
         h.cable("@" + io_board + ".*:control > @" + walk_board + ".*:player control", control);
+        if (wired) {
+            refresh(reader_machine);
+            refresh(io_machine);
+        }
     }
 
     if (!antenna.empty()) {
@@ -1336,9 +1359,13 @@ static_assert(distinct_ports({head_input_port,head_display_info_port,head_displa
               "two of the head's streams share a port");
 constexpr std::uint64_t head_packet_limit=64u*1024u*1024u;
 constexpr std::uint16_t head_carried_port=18819;
+constexpr std::uint16_t head_work_readout_port=18824;
+constexpr std::uint16_t head_photo_control_port=18822;
+constexpr std::uint16_t head_photo_pose_port=18823;
 constexpr std::uint16_t head_camera_menu_port=18820;
 constexpr std::uint16_t head_go_to_port=18821;
-static_assert(distinct_ports({head_go_to_port,head_carried_port,head_camera_menu_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
+static_assert(distinct_ports({head_go_to_port,head_work_readout_port,head_photo_control_port,head_photo_pose_port,
+                              head_carried_port,head_camera_menu_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
               "two of the native head device streams share a port");
 
@@ -1346,18 +1373,19 @@ std::uint16_t device_port(HouseBuild& h, std::uint16_t port) {
     auto lines = h.lines_of("map_native_head_peer");
     if (lines.empty() || !more(lines.front())) return port;
     const int first = number<int>(lines.front(), "native device base port");
-    if (first < 1024 || first > 65535 - (head_go_to_port - head_input_port) || more(lines.front()))
+    if (first < 1024 || first > 65535 - (head_work_readout_port - head_input_port) || more(lines.front()))
         throw std::runtime_error("Invalid native device base port");
     return static_cast<std::uint16_t>(first + (port - head_input_port));
 }
 
 struct HeadRow {int table, row;};
 HeadRow head_stream(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& name,std::uint16_t port,
-                    int bytes,bool outgoing,bool dial,bool broadcast=false,bool release=false,int back=0) {   // back: bytes of a record the other way
+                    int bytes,bool outgoing,bool dial,bool broadcast=false,bool release=false,int back=0,   // back: bytes of a record the other way
+                    std::uint32_t waiting=0) {   // records that may wait to go out; 0 is the usual
     nodus::net::TcpByteStreamConfig config;
     config.id="tcp_byte_stream";config.port=port;config.dial=dial;config.reconnectable=true;
     config.maximum_frame_bytes=bytes<0?head_packet_limit:std::uint64_t(bytes);
-    config.pending_frames=!outgoing&&bytes>0?16:2;   // small records from the head: a late tick catches up at once
+    config.pending_frames=waiting?waiting:!outgoing&&bytes>0?16:2;   // small records from the head: a late tick catches up at once
     config.broadcast_readers=broadcast?4:0;
     config.zero_on_disconnect=release;
     config.send_bytes=outgoing?bytes:back;config.receive_bytes=outgoing?back:bytes;
@@ -1377,6 +1405,262 @@ HeadRow head_codec(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& n
     const int row=h.row(canvas,table,"frame_tensor_packet",saved(Codec(video?2:0,0,head_packet_limit,
                                                                  decode?Codec::Mode::decode:Codec::Mode::encode)));
     return {table,row};
+}
+
+std::vector<studio::machines::WorkControl> read_work_controls(HouseBuild& h) {
+    using namespace studio::machines;
+    std::vector<WorkControl> controls;
+    for(auto& line:h.lines_of("face_control")) {
+        WorkControl c;
+        std::string identity,machine,action;
+        bool drag{};
+        std::array<double,6> plane{};
+        if(!(line>>std::quoted(c.machine)>>std::quoted(identity)>>std::quoted(c.label)>>std::quoted(machine)>>std::quoted(action)>>drag))continue;
+        for(auto& v:c.center)line>>v;
+        for(auto& v:plane)line>>v;
+        for(auto& v:c.normal)line>>v;
+        for(auto& v:c.half)line>>v;
+        if(!line)continue;
+        if(c.label.empty())c.label=identity;
+        c.drag=drag;
+        c.identity=identity;
+        controls.push_back(std::move(c));
+    }
+    return controls;
+}
+
+struct WorkStation {
+    studio::machines::WorkControl glass;
+    std::string side, screen_source;
+};
+std::optional<WorkStation> work_station(HouseBuild& h) {
+    auto records = h.lines_of("map_face_photo");
+    if (records.empty()) return {};
+    WorkStation station;
+    std::string screen;
+    if (records.size() != 1 || !(records.front() >> std::quoted(station.glass.machine) >>
+                                 std::quoted(station.side) >> std::quoted(screen)))
+        throw std::runtime_error("Invalid rack photograph");
+    if (screen.empty()) return station;      // a rack with no screen on its face
+    for (auto& line : h.lines_of("panel_screen")) {
+        std::string identity;
+        line >> std::quoted(identity);
+        if (identity != screen) continue;
+        std::array<double, 3> right{}, up{};
+        for (auto& v : station.glass.center) line >> v;
+        for (auto& v : right) line >> v;
+        for (auto& v : up) line >> v;
+        for (auto& v : station.glass.half) line >> v;
+        int width{}, height{};
+        if (!(line >> width >> height >> std::quoted(station.screen_source)) || !station.screen_source.starts_with('@'))
+            throw std::runtime_error("The rack photograph has no live screen");
+        station.glass.normal = {right[1]*up[2]-right[2]*up[1], right[2]*up[0]-right[0]*up[2], right[0]*up[1]-right[1]*up[0]};
+        return station;
+    }
+    throw std::runtime_error("Cannot find rack photograph screen " + screen);
+}
+
+void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
+    using namespace studio::machines;
+    const auto station = work_station(h);
+    if (!station) return;
+    std::ifstream scene(h.packaged("studio-property.sdl.txt"));
+    FacePhotoSettings photo;
+    const auto stacks = h.lines_of("map_rack_photo");
+    std::string stack;
+    std::set<std::string> members;           // the faces of the stack, when its record names them; otherwise every chassis in it
+    if (!stacks.empty()) {
+        std::istringstream record(stacks.front().str());
+        if (stacks.size() != 1 || !(record >> std::quoted(stack)) ||
+            stack.empty() || !station->glass.machine.starts_with(stack + "/"))
+            throw std::runtime_error("Invalid assembly for the rack photograph");
+        for (std::string face; record >> std::quoted(face);) members.insert(face);
+    }
+    struct Face {
+        std::string name, title;
+        Spot middle{}, low{}, high{};
+        std::array<double, 2> half{};
+        double yaw{};
+    };
+    std::optional<Face> subject_face;
+    std::vector<Face> faces;
+    std::string line;
+    while (std::getline(scene, line)) {
+        if (!line.starts_with("photo_subject ")) continue;
+        std::istringstream subject(line.substr(14));
+        Face face;
+        std::string side;
+        if (!(subject >> std::quoted(face.name) >> std::quoted(face.title) >> std::quoted(side)) ||
+            side != station->side) continue;
+        const bool primary = face.name == station->glass.machine;
+        if (!primary && (stack.empty() || !face.name.starts_with(stack + "/") ||
+                         !(members.empty() ? face.name.ends_with("/chassis") : members.contains(face.name))))
+            continue;
+        if (!(subject >> face.yaw >> face.middle[0] >> face.middle[1] >> face.middle[2] >>
+                        face.half[0] >> face.half[1]) || face.half[0] <= 0 || face.half[1] <= 0)
+            throw std::runtime_error("Invalid rack photograph framing");
+        if (!stack.empty()) {
+            for (auto& v : face.low) subject >> v;
+            for (auto& v : face.high) subject >> v;
+            if (!subject) throw std::runtime_error("Missing bounds for " + face.name);
+        }
+        if (primary) subject_face = face;
+        else faces.push_back(std::move(face));
+    }
+    if (!subject_face) throw std::runtime_error("No authored faceplate for " + station->glass.machine);
+    auto& frame = *subject_face;
+    const auto right = face_right(frame.yaw), facing = face_out(frame.yaw);
+    if (!stack.empty()) {
+        const auto touches = [](const Face& a, const Face& b) {
+            constexpr double contact_tolerance = .001;
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                if (a.high[axis] + contact_tolerance < b.low[axis] ||
+                    b.high[axis] + contact_tolerance < a.low[axis]) return false;
+            return true;
+        };
+        std::vector<Face> touching{frame};
+        for (std::size_t i = 0; i < touching.size(); ++i) {
+            for (auto it = faces.begin(); it != faces.end();) {
+                if (dot(facing, face_out(it->yaw)) > .98 && touches(touching[i], *it)) {
+                    touching.push_back(std::move(*it));
+                    it = faces.erase(it);
+                } else ++it;
+            }
+        }
+        if (touching.size() > 1) {
+            double left = dot(right, frame.middle) - frame.half[0], rightmost = left + 2 * frame.half[0];
+            double bottom = frame.middle[1] - frame.half[1], top = bottom + 2 * frame.half[1];
+            double front = dot(facing, frame.middle);
+            for (const auto& face : touching) {
+                const double x = dot(right, face.middle);
+                left = std::min(left, x - face.half[0]);
+                rightmost = std::max(rightmost, x + face.half[0]);
+                bottom = std::min(bottom, face.middle[1] - face.half[1]);
+                top = std::max(top, face.middle[1] + face.half[1]);
+                front = std::max(front, dot(facing, face.middle));
+            }
+            const double x = (left + rightmost) * .5;
+            frame.middle = {right[0] * x + facing[0] * front, (bottom + top) * .5,
+                            right[2] * x + facing[2] * front};
+            frame.half = {(rightmost - left) * .5, (top - bottom) * .5};
+            frame.name = frame.title = stack;
+        }
+    }
+    FacePhotoShot shot;
+    const auto copy = [](auto& destination, const std::string& in) {
+        std::copy_n(in.begin(), std::min(in.size(), destination.size() - 1), destination.begin());
+    };
+    copy(shot.print.name, frame.name);
+    copy(shot.print.title, frame.title);
+    copy(shot.print.side, station->side);
+    shot.print.yaw = frame.yaw;
+    shot.print.middle = frame.middle;
+    const auto wide = 2.2 * frame.half[0], tall = 2.2 * frame.half[1];
+    const auto density = std::min(8000., 8192. / std::max(wide, tall));
+    PhotoOrder order;
+    order.width = std::max(16, int(std::lround(wide * density)));
+    order.height = std::max(16, int(std::lround(tall * density)));
+    shot.print.distance = std::max(wide, tall);
+    shot.print.scale = tall / order.height;
+    order.vertical_fov = 2. * std::atan(.5 * tall / shot.print.distance) * 180. / std::numbers::pi;
+    order.ticket = 1;
+    for (std::size_t i = 0; i < 3; ++i) {
+        order.eye[i] = frame.middle[i] + facing[i] * shot.print.distance;
+        order.direction[i] = -facing[i];
+    }
+    std::map<int,std::array<double,16>> base;
+    for (auto& line : h.lines_of("map_photo_base"))
+        for (int pose{}; line >> pose;) {
+            auto& transform=base[pose];
+            transform[15]=1.;
+        }
+    order.stands.assign(base.begin(),base.end());
+    for (auto& line : h.lines_of("map_photo_key")) {
+        FacePhotoShot layer;
+        WorkControl footprint;
+        footprint.machine=frame.name;
+        footprint.normal=facing;
+        std::string identity;
+        int count{};
+        if (!(line >> std::quoted(identity) >> layer.patch.key)) throw std::runtime_error("Invalid photo key");
+        for (auto& v : footprint.center) line >> v;
+        for (auto& v : footprint.half) line >> v;
+        if (!(line >> count) || count<1 || count>100) throw std::runtime_error("Invalid photo key poses for "+identity);
+        auto transforms=base;
+        while (count--) {
+            int pose{};
+            if (!(line >> pose) || pose<=0) throw std::runtime_error("Invalid photo key pose for "+identity);
+            for (auto& v : transforms[pose]) line >> v;
+        }
+        if (!line) throw std::runtime_error("Incomplete photo key for "+identity);
+        const auto box=work_box(shot.print,order.width,order.height,footprint);
+        if (!box) throw std::runtime_error("Photo key is outside the sensor: "+identity);
+        // Keep every exposure in the original sensor coordinates. The LCD slots
+        // already have disjoint extents, so round their boundaries consistently.
+        const auto [x,y,hw,hh]=*box;
+        const auto bound=[](double v,int size) { return std::clamp(int(std::lround(v*size)),0,size); };
+        const int left=bound(x-hw,order.width), top=bound(y-hh,order.height);
+        const int right=bound(x+hw,order.width), bottom=bound(y+hh,order.height);
+        if (right<=left || bottom<=top) throw std::runtime_error("Empty photo key crop for "+identity);
+        auto exposure=order;
+        exposure.ticket=2+photo.shots.size();
+        exposure.window=PhotoWindow{left,top,right-left,bottom-top};
+        exposure.stands.assign(transforms.begin(),transforms.end());
+        layer.patch.photo=shot.print.name;
+        layer.patch.side=shot.print.side;
+        copy(layer.patch.layer,identity);
+        layer.patch.sequence=exposure.ticket;
+        layer.patch.x=left; layer.patch.y=top;
+        layer.request=encode_photo_order(exposure);
+        photo.shots.push_back(std::move(layer));
+    }
+    shot.request = encode_photo_order(order);
+    photo.shots.push_back(std::move(shot));
+
+    const auto raster = h.raster_board();
+    const auto make = [&](const std::string& name, const std::string& tool, const Bytes& settings) {
+        const int table = h.table(canvas, name);
+        h.power_board(canvas, table, always_on(), {});
+        h.row(canvas, table, tool, settings);
+        return table;
+    };
+    const auto folder = (h.home / "photos").u8string();
+    if (photo.shots.size()>1) {
+        photo.album.assign(folder.begin(),folder.end());
+        const auto version=fs::last_write_time(h.packaged("studio-property.sdl.txt")).time_since_epoch();
+        photo.revision=std::to_string(version.count())+"-"+std::to_string(photo.shots.size());
+    }
+    make("Rack face camera", "face_photo", saved(photo));
+    const int album=make("Rack photo album", "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}, read_work_controls(h),photo.revision}));
+    if (!nodus_headless_set_module_exec_mode(canvas,album,3))
+        throw std::runtime_error("Cannot run the rack photo album on its own");
+    constexpr auto image = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
+    // Skipped when empty: an "any" port here would hold back the renderer's own work until a photograph is ordered.
+    h.cable("@Rack face camera.face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin), image);
+    h.cable("@" + raster + ".phong_raster:" + std::to_string(raster_photo_pin) + " > @Rack face camera.face_photo:photo",
+            "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 2 empty skip");
+    h.cable("@Rack face camera.face_photo:print > @Rack photo album.photo_album:prints",
+            "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty any");
+    if (photo.shots.size()>1)
+        h.cable("@Rack face camera.face_photo:pose patch > @Rack photo album.photo_album:pose patch",
+                "bytes " + std::to_string(sizeof(PhotoPatch)) + " slots 4 empty any");
+
+    if (!station->screen_source.empty()) {
+        const auto colon = station->screen_source.rfind(':');
+        const auto dot = station->screen_source.rfind('.', colon);
+        if (colon == std::string::npos || dot == std::string::npos)
+            throw std::runtime_error("Invalid rack readout source");
+        h.split(station->screen_source.substr(1, dot - 1), station->screen_source.substr(dot + 1, colon - dot - 1),
+                {station->screen_source.substr(colon + 1)}, 8, true, true);
+        head_codec(h, canvas, "Native readout packet", false, false);
+        head_stream(h, canvas, "Native readout", device_port(h, head_work_readout_port), -1, true, false, true);
+        h.cable(station->screen_source + " > @Native readout packet.frame_tensor_packet:tensor in", image);
+        h.cable("@Native readout packet.frame_tensor_packet:tensor out > @Native readout.tcp_byte_stream:send", image);
+    }
+    if (h.has("map_photo_state")) {
+        // Each board says one layer's state a turn. Every one of them counts, so they queue: a broadcast keeps only the last.
+        head_stream(h,canvas,"Native equipment pose",device_port(h,head_photo_pose_port),sizeof(PhotoVisualState),true,false,false,false,0,64);
+    }
 }
 
 std::string go_to_board(HouseBuild& h) {
@@ -1434,14 +1718,23 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if (const auto board=go_to_board(h); !board.empty()) lay_go_to(h,canvas,board);
     auto dishes=h.lines_of("map_av_dish");
     auto masts=h.lines_of("map_antenna_driver");
-    if(dishes.empty() && masts.empty())throw std::runtime_error("Native device peer needs an A/V antenna");
-    const auto av=word(dishes.empty()?masts.front():dishes.front(),"A/V antenna");
-    head_stream(h,canvas,"Native head input",device_port(h,head_input_port),sizeof(NodusShellInputV2),false,false,false,true);
+    const bool wired = h.has("map_wired_head");
+    if (!wired && dishes.empty() && masts.empty()) throw std::runtime_error("Native device peer needs an A/V antenna");
+    const auto av = wired ? std::string{} : word(dishes.empty() ? masts.front() : dishes.front(), "A/V antenna");
+    const auto io = wired ? wired_head_input(h) : std::string{};
+    const auto input = wired ? machine_of(h, h.place_parent(io), owner_of(io)) : Machine{};
+    head_stream(h, wired ? input.canvas : canvas, "Native head input", device_port(h, head_input_port),
+                sizeof(NodusShellInputV2), false, false, false, true);
     if (h.has("map_inventory_camera") && h.has("map_studio_spectral_photo"))
         head_stream(h,canvas,"Native head camera menu",device_port(h,head_camera_menu_port),
                     sizeof(studio::machines::PlayerCameraMenu),true,false,false);
-    h.cable("@Native head input.tcp_byte_stream:receive > @"+av+"/receiver.sdl_input:shell input v2",
+    const auto receiver = wired ? io + "/wired input" : av + "/receiver";
+    if (!wired)
+        h.cable("@Native head input.tcp_byte_stream:receive > @"+receiver+".sdl_input:shell input v2",
             cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
+    if (h.has("map_walk_board"))
+        head_stream(h,canvas,"Native head photo controls",device_port(h,head_photo_control_port),
+                    sizeof(studio::machines::PhotoControlUse),false,false);
     head_stream(h,canvas,"Native head display info",device_port(h,head_display_info_port),sizeof(NodusShellDisplayInfo),false,false,false,true);
     auto cameras=h.lines_of("map_view_rack");
     if(cameras.empty())throw std::runtime_error("Native device peer needs a camera");
@@ -1451,10 +1744,13 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if(!readers.empty()) {
         word(readers.front(),"Joystick Reader board");
         const auto io=word(readers.front(),"Game I/O board");
-        head_stream(h,canvas,"Native head wheel",device_port(h,head_wheel_port),sizeof(double),false,false);
-        h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
+        head_stream(h,wired ? input.canvas : canvas,"Native head wheel",device_port(h,head_wheel_port),
+                    sizeof(double),false,false);
+        if (!wired)
+            h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
     }
     head_stream(h,canvas,"Native head pointer",device_port(h,head_pointer_port),sizeof(NodusShellPointer),true,false,true);
+    lay_work_station(h, canvas);
     // Where the player stands and looks, for the head's work view; the newest.
     if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
         const auto walker=word(walkers.front(),"walk board");
@@ -1475,9 +1771,13 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
                 "bytes 8 slots 1 keep 1 type abstract-tensor empty skip");
     }
     const char* tensor="bytes 8 slots 2 type abstract-tensor";
-    head_codec(h,canvas,"Native head display packet",false,true);
-    head_stream(h,canvas,"Native head display",device_port(h,head_display_port),-1,true,false,true);
-    h.cable("@"+av+"/transmitter.sdl_transmitter:sdl video > @Native head display packet.frame_tensor_packet:tensor in",tensor);
+    const auto mixer = wired ? wired_head_display(h) : std::string{};
+    const auto display = wired ? machine_of(h,h.place_parent(mixer),mixer) : Machine{};
+    auto* display_canvas = wired ? display.canvas : canvas;
+    head_codec(h,display_canvas,"Native head display packet",false,true);
+    head_stream(h,display_canvas,"Native head display",device_port(h,head_display_port),-1,true,false,true);
+    const auto picture = wired ? "@"+mixer+".*:window_video" : "@"+av+"/transmitter.sdl_transmitter:sdl video";
+    h.cable(picture+" > @Native head display packet.frame_tensor_packet:tensor in",tensor);
     h.cable("@Native head display packet.frame_tensor_packet:tensor out > @Native head display.tcp_byte_stream:send",tensor);
     NodusHeadlessGraph* audio_canvas=nullptr;
     if(nodus_headless_find_place(h.top,"@Game audio out board",&audio_canvas)>=0) {
@@ -1485,6 +1785,10 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         head_stream(h,canvas,"Native head audio",device_port(h,head_audio_port),-1,true,false,true);
         h.cable("@Game audio out board.game_audio_out:shell audio > @Native head audio packet.frame_tensor_packet:tensor in",tensor);
         h.cable("@Native head audio packet.frame_tensor_packet:tensor out > @Native head audio.tcp_byte_stream:send",tensor);
+    }
+    if (wired) {
+        refresh(input);
+        refresh(display);
     }
 }
 
@@ -1696,7 +2000,10 @@ void lay_data_dish(HouseBuild& h) {
     }
     manifest<<"]}\n";
     if(!manifest)throw std::runtime_error("Cannot save native data dish port directory");
-    if(h.has("map_native_head_peer"))lay_head_transport(h,canvas);
+    if(h.has("map_native_head_peer")) {
+        lay_head_transport(h,canvas);
+        cable_equipment_poses(h);
+    }
     refresh(machine);
     for(const auto& link:{page_policy,head_policy,solver_policy}) {
         if(link.port==head_policy.port&&!h.has("map_native_head_peer"))continue;
@@ -1802,42 +2109,463 @@ void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas
     const auto tool=peer.tool_id("work_view"),shelf_tool=peer.tool_id("photo_shelf");
     if(tool.empty()||shelf_tool.empty()||!house.has("map_walk_board"))return;
     WorkViewSettings settings;
+    if (const auto station = work_station(house); station && !station->screen_source.empty()) settings.readout = station->glass;
     for(auto& line:house.lines_of("controls")) {
         double move{},run{},jump{},look{};
         if(line>>move>>run>>jump>>look&&look>0)settings.sensitivity=look;
     }
-    for(auto& line:house.lines_of("face_control")) {
-        WorkControl c;
-        std::string identity,machine,action;
-        bool drag{};
-        std::array<double,6> plane{};
-        if(!(line>>std::quoted(c.machine)>>std::quoted(identity)>>std::quoted(c.label)>>std::quoted(machine)>>std::quoted(action)>>drag))continue;
-        for(auto& v:c.center)line>>v;
-        for(auto& v:plane)line>>v;
-        for(auto& v:c.normal)line>>v;
-        for(auto& v:c.half)line>>v;
-        if(!line)continue;
-        if(c.label.empty())c.label=identity;
-        settings.controls.push_back(std::move(c));
-    }
+    settings.controls=read_work_controls(house);
     const auto aim=head_stream(peer,canvas,"Device aim",device_port(house,head_aim_port),sizeof(InventoryPickupRay),false,true);
     const auto [view,row]=lay_row(canvas,"Work view",tool.c_str(),saved(settings));
     const auto folder=(house.home/"photos").u8string();
     const auto [shelf,reader]=lay_row(canvas,"Photo shelf",shelf_tool.c_str(),saved(PhotoAlbumSettings{{folder.begin(),folder.end()}}));
     lay_view_between(canvas,view,row);
+    const auto action=head_stream(peer,canvas,"Device photo controls",device_port(house,head_photo_control_port),
+                                  sizeof(PhotoControlUse),true,true);
+    lay_cable(canvas,{view,row_contact(row,14),action.table,contact(action.row,0)},fifo(sizeof(PhotoControlUse),8));
     lay_cable(canvas,{aim.table,contact(aim.row,1),view,row_contact(row,5)},fifo(sizeof(InventoryPickupRay),2));
     lay_cable(canvas,{view,row_contact(row,11),shelf,row_contact(reader,0)},fifo(sizeof(PhotoAsk),2));
-    lay_cable(canvas,{shelf,row_contact(reader,1),view,row_contact(row,12)},fifo(sizeof(PhotoPrint),2));
+    lay_cable(canvas,{shelf,row_contact(reader,1),view,row_contact(row,12)},fifo(sizeof(PhotoWorkPrint),2));
+    lay_cable(canvas,{shelf,row_contact(reader,2),view,row_contact(row,15)},fifo(sizeof(PhotoPatch),32));
+    if (!nodus_headless_set_port_empty(canvas,view,row_contact(row,15),nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the pose patches");
+    if (settings.readout) {
+        const auto stream = head_stream(peer, canvas, "Device readout", device_port(house, head_work_readout_port), -1, false, true);
+        const auto unpack = head_codec(peer, canvas, "Device readout packet", true, false);
+        auto frames = tensors(2);
+        frames.top_k = 1;
+        edge(canvas, stream.table, contact(stream.row, 1), unpack.table, contact(unpack.row, 0), frames, "rack readout packet");
+        lay_cable(canvas, {unpack.table, contact(unpack.row, 1), view, row_contact(row, 13)}, frames);
+        if (!nodus_headless_set_port_empty(canvas, view, row_contact(row, 13), nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot clock the rack readout");
+    }
+    if (house.has("map_photo_state")) {
+        const auto state=head_stream(peer,canvas,"Device equipment pose",device_port(house,head_photo_pose_port),
+                                    sizeof(PhotoVisualState),false,true);
+        lay_cable(canvas,{state.table,contact(state.row,1),view,row_contact(row,16)},fifo(sizeof(PhotoVisualState),16));
+        if (!nodus_headless_set_port_empty(canvas,view,row_contact(row,16),nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot clock the equipment pose state");
+    }
     if(!nodus_headless_set_port_empty(canvas,view,row_contact(row,12),nodus::kPortEmptySkip)||
+       !nodus_headless_set_port_empty(canvas,shelf,row_contact(reader,0),nodus::kPortEmptyAny)||
        !nodus_headless_set_module_empty_input(canvas,shelf,1)||!nodus_headless_set_module_exec_mode(canvas,shelf,3))
         throw std::runtime_error("Cannot clock the work view");
 }
 
 }  // namespace
 
+void wire_native_head_hand(HouseBuild& h, const std::string& control_board) {
+    if (!h.has("map_native_head_peer") || !h.has("map_wired_head")) return;
+    auto dishes=h.lines_of("map_av_dish"), masts=h.lines_of("map_antenna_driver");
+    const bool wired = h.has("map_wired_head");
+    if (!wired && dishes.empty() && masts.empty()) throw std::runtime_error("Native device peer needs an A/V antenna");
+    const auto receiver = wired ? wired_head_input(h) + "/wired input" :
+        word(dishes.empty()?masts.front():dishes.front(),"A/V antenna") + "/receiver";
+    const bool through_desk = !control_board.empty();
+    auto leads=h.lines_of("map_wired_hand_lead");
+    if (!leads.empty()) {
+        if (!through_desk || leads.size()!=2)
+            throw std::runtime_error("Native hand ribbons require the fitted Automator and two leads");
+        const auto game=owner_of(wired_head_input(h))+"/";
+        const auto automator=owner_of(control_board)+"/";
+        std::set<std::string> directions;
+        for (auto& line : leads) {
+            const auto direction=word(line,"native hand lead");
+            const auto from=word(line,"native hand originating connector");
+            const auto to=word(line,"native hand receiving connector");
+            if (!directions.insert(direction).second ||
+                !((direction=="device" && from.starts_with(game) && to.starts_with(automator)) ||
+                  (direction=="admitted" && from.starts_with(automator) && to.starts_with(game))))
+                throw std::runtime_error("Native hand ribbon does not connect the fitted Game I/O and Automator");
+        }
+    }
+    const std::string desk = "@" + control_board + ".control_desk:";
+    std::string input="@Native head input.tcp_byte_stream:receive";
+    const auto input_wire=cable_text(sizeof(NodusShellInputV2),16);
+    if (through_desk) {
+        h.cable(input+" > "+desk+"device input",input_wire+" empty skip");
+        input=desk+"player input";
+        h.cable("@Native head photo controls.tcp_byte_stream:receive > "+desk+"photo controls",
+                cable_text(sizeof(studio::machines::PhotoControlUse),8)+" empty skip");
+    }
+    h.cable(input+" > @"+receiver+".sdl_input:shell input v2",input_wire+" empty wait");
+    auto readers=h.lines_of("map_joystick_reader");
+    if (readers.empty()) return;
+    word(readers.front(),"Joystick Reader board");
+    const auto io=word(readers.front(),"Game I/O board");
+    std::string wheel="@Native head wheel.tcp_byte_stream:receive";
+    const auto wheel_wire=cable_text(sizeof(double),8)+" empty skip";
+    if (through_desk) {
+        h.cable(wheel+" > "+desk+"device wheel",wheel_wire);
+        wheel=desk+"player wheel";
+    }
+    h.cable(wheel+" > @"+io+".game_controller:wheel",wheel_wire);
+}
+
+// Every board whose fields the rack's photograph follows, once those boards stand.
+void cable_equipment_poses(HouseBuild& h) {
+    std::set<std::string> machines;
+    for (auto& line : h.lines_of("map_photo_state")) machines.insert(word(line,"equipment pose machine"));
+    for (const auto& machine : machines)
+        h.cable("@"+machine+".board_controls:equipment pose > @Native equipment pose.tcp_byte_stream:send",
+                cable_text(sizeof(studio::machines::PhotoVisualState),16));
+}
+
 void build_play_boundary(HouseBuild& h) {
     lay_player_controls(h);
-    lay_head_transport(h,h.top);
+    auto racks = h.lines_of("map_blank_service_rack");
+    std::string server;
+    if (!racks.empty()) racks.front() >> std::quoted(server);
+    lay_head_transport(h, server.empty() ? h.top : h.place_parent(server));
+}
+
+static std::string blank_server_name(HouseBuild& h) {
+    auto racks = h.lines_of("map_blank_service_rack");
+    if (racks.empty()) return {};
+    std::string server_name;
+    if (racks.size() != 1 || !(racks.front() >> std::quoted(server_name)) || server_name.empty())
+        throw std::runtime_error("The graph board needs its rack server");
+    return server_name;
+}
+
+void build_blank_server_ring(HouseBuild& h) {
+    const auto server_name = blank_server_name(h);
+    if (server_name.empty()) return;
+    std::string ups_name;
+    for (auto& line : h.lines_of("map_blank_power")) {
+        std::string floor, ups, descriptor, manifest;
+        double rated{};
+        if (line >> std::quoted(floor) >> std::quoted(ups) >> std::quoted(descriptor) >> rated) {
+            if (descriptor.ends_with(".txt") || (line >> std::quoted(manifest))) ups_name = ups;
+        }
+    }
+    const auto unpack = h.tool_id("stack_unpack"), pack = h.tool_id("stack_pack");
+    const auto holder = h.tool_id("canvas_row");
+    if (unpack.empty() || pack.empty() || holder.empty() || h.tool_id("ring_controller").empty())
+        throw std::runtime_error("Cannot build the minimum rack IBM ring rows");
+    auto* region = h.place_parent(server_name);
+    if (!nodus_headless_set_scheduler_mode(h.top, 1) || !nodus_headless_set_scheduler_mode(region, 1))
+        throw std::runtime_error("Cannot schedule the IBM ring");
+    const int stations = ups_name.empty() ? 1 : 2;
+    const int rack = nodus_headless_add_rack(region, "minimum-rack-ring", stations, unpack.c_str(), holder.c_str(), pack.c_str());
+    if (rack < 0 || !nodus_headless_set_module_identity(region, rack, server_name.c_str()))
+        throw std::runtime_error("Cannot lay the IBM ring and its server station");
+    constexpr int station_row = 2, ups_row = 3;
+    const int controller_row = station_row + stations;
+    static constexpr char empty[] = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+    MemoryOutputArchive station;
+    const std::uint32_t canvas_header[]{0x3152434E, 1};
+    const std::uint64_t bytes = sizeof(empty) - 1;
+    station.write(canvas_header, sizeof(canvas_header));
+    station.write(&bytes, sizeof(bytes));
+    station.write(empty, bytes);
+    const std::uint64_t address = nodus_headless_row_address(region, rack, station_row);
+    MemoryOutputArchive controller;
+    const std::uint32_t controller_header[]{0x31544352, 2};
+    controller.write(controller_header, sizeof(controller_header));
+    controller.write(&rack, sizeof(rack));
+    controller.write(&address, sizeof(address));
+    if (!address || !nodus_headless_set_row_state(region, rack, station_row, station.bytes.data(), station.bytes.size()) ||
+        !nodus_headless_set_row_state(region, rack, controller_row, controller.bytes.data(), controller.bytes.size()) ||
+        !nodus_headless_row_canvas(region, rack, station_row) ||
+        !nodus_headless_set_module_empty_input(region, rack, 1) ||
+        !nodus_headless_set_port_empty(region, rack, contact(controller_row, 1), nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot start the IBM ring controller");
+    lay_cable(region, {rack, 1, rack, 0}, tensors(8));
+    if (ups_name.empty()) return;
+    if (!nodus_headless_set_row_state(region, rack, ups_row, station.bytes.data(), station.bytes.size()))
+        throw std::runtime_error("Cannot seat the UPS on the rack's IBM bus");
+    auto* device = nodus_headless_row_canvas(region, rack, ups_row);
+    if (!device) throw std::runtime_error("Cannot open the UPS IBM station");
+    const int table = h.table(device, ups_name + "/Stack card");
+    const auto card = h.tool_id("ring_card");
+    const GP_CanvasModuleRowDesc rows[] = {{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, unpack.c_str()},
+        {1, 0, 0, 1, card.c_str()}, {1, 0, 0, 1, pack.c_str()}, {2, 0, 1, 0, nullptr}};
+    if (card.empty() || !nodus_headless_set_module_rows(device, table, rows, std::size(rows)))
+        throw std::runtime_error("Cannot lay the UPS IBM circuit");
+    port_in(device, "ring_in", table, 0, tensors(8));
+    port_out(device, "ring_out", table, 1, tensors(8));
+}
+
+// The Map Server's ring controller asks the map's own canvas, which knows every cabinet and room, in place of the rack's:
+// the graph a head looks at is the whole map's. One table on the top canvas carries the requests, one the answers.
+static void ask_the_map(HouseBuild& h, const std::string& server_name) {
+    NodusHeadlessGraph* region = nullptr;
+    const int rack = nodus_headless_find_place(h.top, ("@" + server_name).c_str(), &region);
+    if (rack < 0 || !region) throw std::runtime_error("The map's graph requests need the rack's ring");
+    const int controller = nodus_headless_get_module_row_count(region, rack) - 3;
+    for (int e = nodus_headless_get_edge_count(region) - 1; e >= 0; --e) {
+        GP_CanvasEdgeDesc d{};
+        int type = 0;
+        if (!nodus_headless_get_edge(region, e, &d, &type)) continue;
+        const bool ask = d.a_module == rack && d.a_contact_idx == contact(controller, 0);
+        const bool answer = d.b_module == rack && d.b_contact_idx == contact(controller, 1);
+        if ((ask || answer) && !nodus_headless_remove_edge(region, e))
+            throw std::runtime_error("Cannot take the ring controller off the rack's canvas");
+    }
+    const std::string asks = "Map graph request", answers = "Map graph answer";
+    const std::string frames = "bytes 8 slots 8 type abstract-tensor dtype 16 empty skip";
+    for (const auto& name : {asks, answers}) h.split_table(h.top, name, sizeof(std::uint64_t), true, false);
+    h.cable("@" + server_name + ".ring_controller:hooks > @" + asks + ".port_split:0", frames);
+    h.cable("@" + answers + ".port_split:1 > @" + server_name + ".ring_controller:results", frames);
+    const int port = nodus_headless_declare_canvas_port(h.top, head_policy.hook, GP_CANVAS_PORT_HOOK, 0);
+    const int root = nodus_headless_canvas_root_module(h.top);
+    const int ask = nodus_headless_find_place(h.top, ("@" + asks).c_str(), nullptr);
+    const int answer = nodus_headless_find_place(h.top, ("@" + answers).c_str(), nullptr);
+    if (port < 0 || root < 0 || ask < 0 || answer < 0) throw std::runtime_error("The map has no hook for its graph");
+    lay_cable(h.top, {ask, contact(0, 1), root, port}, tensors(8));
+    lay_cable(h.top, {root, port, answer, contact(0, 0)}, tensors(8));
+    if (!nodus_headless_set_port_empty(h.top, answer, contact(0, 0), nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot clock the map's graph answers");
+}
+
+void build_blank_graph_board(HouseBuild& h) {
+    const auto server_name = blank_server_name(h);
+    if (server_name.empty()) return;
+    ask_the_map(h, server_name);
+    auto* region = h.place_parent(server_name);
+    int holder = -1, holder_row = -1;
+    auto* server = h.machine(region, server_name, &holder, &holder_row);
+    auto link = head_policy;
+    link.port = device_port(h, link.port);
+    const int table = h.table(server, server_name + "/Graph board");
+    h.table_class(server, table, classed("GraphBoard"));
+    h.power_board(server, table, always_on(), {});
+    const int stream = h.row(server, table, "tcp_byte_stream", saved(policy_stream_config(link)));
+    if (!nodus_headless_set_port_empty(server, table, contact(stream, 0), nodus::kPortEmptySkip) ||
+        !nodus_headless_set_module_empty_input(server, table, 1))
+        throw std::runtime_error("Cannot clock the graph board");
+    const int stack = h.table(server, server_name + "/Stack card");
+    const auto unpack = h.tool_id("stack_unpack"), card = h.tool_id("ring_card"), pack = h.tool_id("stack_pack");
+    const GP_CanvasModuleRowDesc rows[] = {{0, 0, 1, 0, nullptr}, {1, 0, 0, 1, unpack.c_str()},
+        {1, 0, 0, 1, card.c_str()}, {1, 0, 0, 1, pack.c_str()}, {2, 0, 1, 0, nullptr}};
+    const int controller_row = nodus_headless_get_module_row_count(region, holder) - 3;
+    const std::uint64_t controller = nodus_headless_row_address(region, holder, controller_row);
+    const std::uint32_t header[]{0x31444352, 2};
+    MemoryOutputArchive card_state;
+    card_state.write(header, sizeof(header));
+    card_state.write(&controller, sizeof(controller));
+    if (card.empty() || !controller || !nodus_headless_set_module_rows(server, stack, rows, std::size(rows)) ||
+        !nodus_headless_set_row_state(server, stack, 2, card_state.bytes.data(), card_state.bytes.size()) ||
+        !nodus_headless_set_module_empty_input(server, stack, 1) ||
+        !nodus_headless_set_port_empty(server, stack, 0, nodus::kPortEmptySkip) ||
+        !nodus_headless_set_port_empty(server, stack, contact(2, 0), nodus::kPortEmptySkip))
+        throw std::runtime_error("Cannot seat the graph board's IBM stack card");
+    const auto frames = tensors(8);
+    port_in(server, "ring_in", stack, 0, frames);
+    port_out(server, "ring_out", stack, 1, frames);
+    edge(server, table, contact(stream, 1), stack, contact(2, 0), frames, "Graph request to IBM stack card");
+    edge(server, stack, contact(2, 1), table, contact(stream, 0), frames, "Graph reply from IBM stack card");
+    nodus_headless_row_canvas(region, holder, holder_row);
+}
+
+static void lay_floor_ups(HouseBuild& h, const std::string& floor, const std::string& ups, const std::string& descriptor,
+                          const std::string& manifest, double rated_w) {
+    const bool compiled = descriptor.ends_with(".txt");
+    const bool installed_cards = compiled || !manifest.empty();
+
+    const auto clock = [](NodusHeadlessGraph* canvas, int table, const std::string& name) {
+        if (!nodus_headless_set_module_empty_input(canvas, table, 1))
+            throw std::runtime_error("Cannot clock " + name);
+    };
+    auto* cabinet = h.machine(h.top, ups);
+    auto* floor_region = h.place_parent(floor);
+    const int inlet = h.table(floor_region, floor);
+    h.row(floor_region, inlet, "power_switch", switch_settings(true, 120.));
+    clock(floor_region, inlet, floor);
+    h.split(floor, "power_switch", {"load"}, sizeof(double), false, true);      // more than the cabinet may hang on the outlet
+
+    const std::string board = ups + (installed_cards ? "/Simulation board" : "/Power board");
+    const std::string output = ups + "/Output switch";
+    const int power = h.table(cabinet, board);
+    h.table_class(cabinet, power, "nodus.table-class.v1\nclass BlankRackUPS\n"
+        "field line_v float64 1\nfield rack_v float64 1\nfield period_s float64 1\n"
+        "field rated_load_w float64 1\nfield output_v float64 1\n"
+        + std::string(compiled ? "field firmware_started int64 1\nfield firmware_state float64 128\n"
+                              : "field state uint8 8192\n")
+        + std::string(manifest.empty() ? "" : "field chip_manifest uint8 4096\n"));
+    FieldInitSettings rating;
+    rating.set_one("rated_load_w", rated_w);
+    if (!manifest.empty()) {
+        const auto path = utf8(h.packaged(manifest));
+        if (path.size() >= 4096 || !fs::is_regular_file(h.packaged(manifest)))
+            throw std::runtime_error("Cannot locate the UPS simulation board's native chip manifest");
+        rating.set_bytes("chip_manifest", path, 0, true);
+    }
+    h.row(cabinet, power, "field_init", saved(rating));
+    h.row(cabinet, power, "ups_power_ports");
+    if (compiled) {
+        const auto path = h.packaged(descriptor);
+        if (!fs::is_regular_file(path)) throw std::runtime_error("Missing compiled UPS simulation card");
+        MemoryOutputArchive settings;
+        const std::uint32_t header[]{0x43535055, 1}; // UPSC
+        settings.write(header, sizeof(header));
+        const auto text = utf8(path);
+        const std::uint64_t length = text.size();
+        settings.write(&length, sizeof(length));
+        settings.write(text.data(), text.size());
+        h.row(cabinet, power, "board_controls");               // its front buttons (build_objects.cpp, "ups")
+        h.row(cabinet, power, "ups_simulation", settings.bytes);
+    } else {
+        chip_row(cabinet, power, python_chip(h, descriptor));
+    }
+    clock(cabinet, power, board);
+    const int switch_table = h.table(cabinet, output);
+    h.row(cabinet, switch_table, "power_switch", switch_settings(true));
+    clock(cabinet, switch_table, output);
+
+    const std::string volts = "bytes 8 slots 2 keep 2 empty skip";
+    auto line = "@" + floor + ".power_switch:load";
+    if (installed_cards) {
+        const auto utility = ups + "/Utility rocker";
+        const int rocker = h.table(cabinet, utility);
+        h.row(cabinet, rocker, "power_switch", switch_settings(rear_rocker(h, ups).value_or(true)));
+        clock(cabinet, rocker, utility);
+        h.cable(line + " > @" + utility + ".power_switch:line", volts);
+        line = "@" + utility + ".power_switch:load";
+
+        const auto name = ups + "/Power board";
+        const int control = h.table(cabinet, name);
+        h.table_class(cabinet, control, classed("UpsPowerBoard", "field crystal_hz float64 1\n"));
+        FieldInitSettings bios;
+        bios.set_one("crystal_hz", 16'000'000.);
+        h.power_board(cabinet, control, on_mains(), {{"field_init", saved(bios)}});
+        clock(cabinet, control, name);
+        h.split(board, "ups_power_ports", {"output"}, sizeof(double), false, true);
+        h.cable("@" + board + ".ups_power_ports:output > @" + name + ".power_latch:supply", volts);
+    }
+    h.cable(line + " > @" + board + ".ups_power_ports:line", volts);
+    h.cable("@" + board + ".ups_power_ports:output > @" + output + ".power_switch:line", volts);
+    h.split(output, "power_switch", {"load"}, sizeof(double), false, true);
+    const auto backed = "@" + output + ".power_switch:load";
+    h.cable(backed + " > @" + board + ".ups_power_ports:load sense", volts);
+}
+
+void build_blank_power(HouseBuild& h) {
+    auto declarations = h.lines_of("map_blank_power");
+    if (declarations.empty()) return;
+    std::string floor, ups, descriptor, manifest;
+    double rated_w{};
+    if (declarations.size() != 1 ||
+        !(declarations.front() >> std::quoted(floor) >> std::quoted(ups) >> std::quoted(descriptor) >> rated_w) ||
+        floor.empty() || ups.empty() || !(rated_w > 0.))
+        throw std::runtime_error("The rack requires one floor outlet and its UPS");
+    declarations.front() >> std::quoted(manifest);
+    lay_floor_ups(h, floor, ups, descriptor, manifest, rated_w);
+    if (auto factories = h.lines_of("map_bench_factory_power"); !factories.empty()) {
+        std::string outlet, supply, winder;
+        double watts{};
+        if (factories.size() != 1 || !(factories.front() >> std::quoted(outlet) >> std::quoted(supply) >> std::quoted(winder) >> watts) ||
+            outlet.empty() || supply.empty() || winder.empty() || !(watts > 0.) || outlet == floor || supply == ups)
+            throw std::runtime_error("The Fabricator requires its own floor outlet and UPS");
+        lay_floor_ups(h, outlet, supply, descriptor, manifest, watts);
+        h.cable("@" + supply + "/Output switch.power_switch:load > @" + winder + "/Cable relaxer.power_switch:line",
+                "bytes 8 slots 2 keep 2 empty skip");
+        h.cable("@" + winder + "/Cable relaxer.power_switch:load > @" + winder + "/Cable relaxer.power_latch:supply",
+                "bytes 8 slots 2 keep 2 empty skip");
+    }
+}
+
+void distribute_volts(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& strip, const std::string& source,
+                      const std::vector<std::pair<std::string, std::string>>& loads, std::size_t first, std::size_t last) {
+    if (first == last) return;
+    if (last - first == 1) {
+        h.cable(source + " > " + loads[first].first, loads[first].second);
+        return;
+    }
+    const auto name = strip + std::to_string(first) + "-" + std::to_string(last);
+    h.split_table(canvas, name, sizeof(double), false, true);
+    const auto pin = "@" + name + ".port_split:";
+    h.cable(source + " > " + pin + "0", "bytes 8 slots 2 keep 2 empty skip");
+    const std::size_t size = (last - first + 7) / 8;
+    for (std::size_t next = first, n = 1; next < last; next += size, ++n)
+        distribute_volts(h, canvas, strip, pin + std::to_string(n), loads, next, std::min(last, next + size));
+}
+
+void wire_blank_power(HouseBuild& h) {
+    auto declarations = h.lines_of("map_blank_power");
+    if (declarations.empty()) return;
+    std::string floor, ups;
+    if (!(declarations.front() >> std::quoted(floor) >> std::quoted(ups)))
+        throw std::runtime_error("Cannot locate the Blank UPS distribution");
+    auto* cabinet = h.machine(h.top, ups);
+    const std::string backed = "@" + ups + "/Output switch.power_switch:load";
+    const std::string volts = "bytes 8 slots 2 keep 2 empty skip";
+    std::string factory_ups, wire_factory;
+    if (auto factories = h.lines_of("map_bench_factory_power"); !factories.empty()) {
+        std::string outlet;
+        factories.front() >> std::quoted(outlet) >> std::quoted(factory_ups) >> std::quoted(wire_factory);
+    }
+    struct Load { std::string identity, row; bool wakes; };
+    std::vector<Load> loads;
+    const auto collect = [&](auto&& scan, NodusHeadlessGraph* canvas) -> void {
+        for (int table = 0; table < nodus_headless_get_module_count(canvas); ++table) {
+            int latch = -1, rocker = -1, input = -1;
+            const int rows = nodus_headless_get_module_row_count(canvas, table);
+            for (int row = 0; row < rows; ++row) {
+                if (auto* child = nodus_headless_row_canvas(canvas, table, row)) scan(scan, child);
+                GP_CanvasModuleRowInfo info{};
+                char tool[512]{};
+                if (!nodus_headless_get_module_row(canvas, table, row, &info, tool, sizeof(tool))) continue;
+                if (info.kind == 0 && input < 0) input = row;
+                if (same_tool("power_latch", tool)) latch = row;
+                if (same_tool("power_switch", tool)) rocker = row;
+            }
+            if (latch < 0) continue;
+            const auto identity = h.identity(canvas, table);
+            if ((!factory_ups.empty() && identity.starts_with(factory_ups + "/")) ||
+                (!wire_factory.empty() && identity.starts_with(wire_factory + "/"))) continue;
+            std::uint8_t current[64]{};
+            std::size_t count{};
+            std::uint32_t mode{};
+            if (!nodus_headless_get_row_state(canvas, table, latch, current, sizeof(current), &count) || count < 12)
+                throw std::runtime_error("Cannot read a Blank machine's power latch");
+            std::memcpy(&mode, current + 8, sizeof(mode));
+            std::int32_t exec_mode{};
+            if (!nodus_headless_get_module_exec_mode(canvas, table, &exec_mode))
+                throw std::runtime_error("Cannot read a Blank machine's execution mode");
+            // Sample-clocked inputs already wake a Free board. Power comes
+            // only on a change, so it cannot be the only "any" port there.
+            bool sample_clocked = false;
+            if (exec_mode == 3 && input > latch) {
+                const auto count = nodus_headless_list_port_empty(canvas, table, nullptr, nullptr, 0);
+                if (count > 0) {
+                    std::vector<int> contacts(count), settings(count);
+                    const auto listed = nodus_headless_list_port_empty(canvas, table, contacts.data(), settings.data(), count);
+                    for (int i = 0; i < listed; ++i)
+                        sample_clocked |= contacts[i] < GP_CANVAS_ROW_PORT_CONTACT_BASE && settings[i] == nodus::kPortEmptyWait;
+                }
+            }
+            const bool wakes = exec_mode == 3 && input > latch && !sample_clocked;
+            if (mode == 3) {
+                // The latch counts its good readings in turns. A Free board that power cannot wake turns only when work
+                // comes, and drops what came while it was off: the one asking then waits for ever, and no second turn
+                // comes. Such a board closes on its first good reading.
+                const auto state = exec_mode == 3 && !wakes ? latch_settings(0, 85., 60., 1) : on_mains();
+                if (!nodus_headless_set_row_state(canvas, table, latch, state.data(), state.size()))
+                    throw std::runtime_error("Cannot connect a Blank latch to its rack supply");
+            }
+            if (identity == ups + "/Power board") continue;
+            if (h.strip_fed.contains(identity)) continue;      // its own rack's strip feeds it
+            loads.push_back({identity, rocker < 0 ? "power_latch:supply" : "power_switch:line", wakes});
+            // A chip machine's own switch already feeds its latch.
+            bool fed = false;
+            for (int e = 0; e < nodus_headless_get_edge_count(canvas); ++e) {
+                GP_CanvasEdgeDesc edge{};
+                int32_t type = 0;
+                fed |= nodus_headless_get_edge(canvas, e, &edge, &type) && edge.a_module == table && edge.b_module == table &&
+                       edge.b_contact_idx == GP_CANVAS_ROW_PORT_CONTACT_BASE + latch * GP_CANVAS_ROW_PORT_STRIDE;
+            }
+            if (rocker >= 0 && !fed)
+                h.cable("@" + identity + ".power_switch:load > @" + identity + ".power_latch:supply", volts);
+        }
+    };
+    collect(collect, h.top);
+
+    std::vector<std::pair<std::string, std::string>> plugs;
+    for (const auto& load : loads)
+        plugs.emplace_back("@" + load.identity + "." + load.row, load.wakes ? "bytes 8 slots 2 keep 2 empty any" : volts);
+    distribute_volts(h, cabinet, ups + "/PDU/", backed, plugs, 0, plugs.size());
 }
 
 void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
@@ -1872,8 +2600,13 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
         lay_work_view(house,peer,canvas);
         lay_carried_view(house,peer,canvas);
         lay_go_to_view(house,peer,canvas);
-        if(house.has("map_data_dish"))
-            if(const auto view=peer.tool_id("graph_view");!view.empty())lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str());
+        // The house answers the graph view from its data dish, a blank map from its Map Server's graph board.
+        if(house.has("map_data_dish")||house.has("map_blank_service_rack"))
+            if(const auto view=peer.tool_id("graph_view");!view.empty()) {
+                auto link=head_policy;
+                link.port=device_port(house,link.port);
+                lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str(),link);
+            }
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);
     } catch(...) {

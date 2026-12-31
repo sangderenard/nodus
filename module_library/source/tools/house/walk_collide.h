@@ -241,7 +241,7 @@ public:
     using Receipt = std::array<double,8>;
     using WalkOrder=studio::WalkOrder;
     // A player command Walk / Collide applied, or routed to the Resident when the receivers are swapped.
-    struct PlayerCommand { uint32_t routed{}; uint32_t reserved{}; WalkCommand command{}; };
+    using PlayerCommand=studio::PlayerCommand;
     using Edit = studio::machines::WalkEdit;
     // A curtain card fitted in or pulled from its slot: the hand's order to the walker, which drives the card.
     struct CurtainSeat { int32_t curtain{}, seated{}; };
@@ -640,9 +640,8 @@ public:
             AiMotion motion{};
             const auto* ports=context.row_ports;
             std::size_t used{};
-            // Every command waiting, up to a step that waits for the law: the next pass goes on from there.
-            while (ports && !(blocked=blocked||world->vertical_pending()) && (!controller_ || ports->can_publish(ports->host,2,1)) &&
-                   ports->consume(ports->host,3,&motion,sizeof(motion),&used) && used==sizeof(motion)) {
+            if (ports && !(blocked=blocked||world->vertical_pending()) && (!controller_ || ports->can_publish(ports->host,2,1)) &&
+                ports->consume(ports->host,3,&motion,sizeof(motion),&used) && used==sizeof(motion)) {
                 if (motion.resident && controller_) {
                     Order order{double(++ai_sequence_),static_cast<double>(motion.command.operation)};
                     std::copy(motion.command.parameters.begin(),motion.command.parameters.end(),order.begin()+2);
@@ -1003,18 +1002,12 @@ private:
             if (op==0.) result=0;   // Read the authoritative pose without advancing it.
             else if (op==static_cast<double>(WalkOperation::look) && std::abs(p[0])<=8192. && std::abs(p[1])<=8192.)
                 command.operation=WalkOperation::look;
-            else if (op==static_cast<double>(WalkOperation::use) && ports.connected && ports.connected(ports.host,actor_use_pin()+1) &&
-                     !ports.connected(ports.host,actor_use_pin())) {
-                // No map register admits uses here: the Resident's hand reaches the machines from the walker itself.
-                const studio::machines::ActorUseRay aimed{aim_ray(world,world.eye(actor),world.heading(actor)),studio::machines::ActorAccess(1)};
-                result=ports.can_publish(ports.host,actor_use_pin()+1,1) && ports.publish(ports.host,actor_use_pin()+1,&aimed,sizeof(aimed))?0:-2;
-            }
             else if (op==static_cast<double>(WalkOperation::use)) command.operation=WalkOperation::use;
             else if(op==static_cast<double>(WalkOperation::fire))result=queue_fire(world,actor,"Resident",ports)?0:-2;
             else if (op==static_cast<double>(WalkOperation::dial) && p[0]>=0. && p[0]==std::floor(p[0]) &&
                      p[1]>=0. && p[1]<=1.) command.operation=WalkOperation::dial;
             else if (op==static_cast<double>(WalkOperation::stop)) command.operation=WalkOperation::stop;
-            else if (op==static_cast<double>(WalkOperation::walk) && p[0]>0. && p[0]<=.1 &&
+            else if (op==static_cast<double>(WalkOperation::walk) && p[0]>0. && p[0]<=1./30. &&
                      std::hypot(p[1],p[2])<=1.000001 && p[3]>=0. && p[3]<=15. && p[3]==std::floor(p[3]))
                 command.operation=WalkOperation::walk;
             if (command.operation!=WalkOperation{}) {
@@ -1598,8 +1591,13 @@ private:
         }
         for(const auto& edit:replay)apply(world,edit);
     }
+    // A look and a use go on at once; a step waits for the law, and the next order waits for the step.
     void service_actors(WalkWorld& world,const ToolRowPortAccess& ports,uint64_t tick) {
-        if(world.vertical_pending())return;
+        for (std::size_t orders=0;orders<=4*settings_.actors.size() && service_actor(world,ports,tick);++orders) {}
+    }
+    // Settles the last order and takes the next. True when it took one.
+    bool service_actor(WalkWorld& world,const ToolRowPortAccess& ports,uint64_t tick) {
+        if(world.vertical_pending())return false;
         if(actor_pending_) {
             auto& pending=*actor_pending_;
             auto& state=actor_states_[pending.index];
@@ -1609,16 +1607,16 @@ private:
                 studio::machines::MapOrder move{studio::machines::MapOrder::occupant,0,state.room,0,++actor_move_tag_};
                 move.feet=feet;
                 std::ranges::copy(settings_.actors[pending.index].identity,move.identity.begin());
-                if(!publish_actor_move(world,ports,move,state.actor))return;
+                if(!publish_actor_move(world,ports,move,state.actor))return false;
                 pending.moved=true;
             }
             if(!pending.observed) {
-                if(!send_actor_observation(world,ports,pending.index,pending.receipt,tick))return;
+                if(!send_actor_observation(world,ports,pending.index,pending.receipt,tick))return false;
                 pending.observed=true;
                 state.observed=true;
             }
             const int receipt=actor_pin()+2*int(pending.index)+1;
-            if(!ports.can_publish(ports.host,receipt,1)||!ports.publish(ports.host,receipt,&pending.receipt,sizeof(pending.receipt)))return;
+            if(!ports.can_publish(ports.host,receipt,1)||!ports.publish(ports.host,receipt,&pending.receipt,sizeof(pending.receipt)))return false;
             actor_pending_.reset();
         }
         for(std::size_t offset=0;offset<actor_states_.size();++offset) {
@@ -1656,8 +1654,9 @@ private:
             }
             actor_cursor_=(index+1)%actor_states_.size();
             actor_pending_=ActorPending{index,{order.ticket,result},false};
-            return;
+            return true;
         }
+        return false;
     }
 
     freight::State car_{};

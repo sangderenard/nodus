@@ -86,7 +86,17 @@ public:
         for (std::int32_t pin=0;pin<row_port_count();++pin) {
             const auto field=doubles_of(context,s_.fields[std::size_t(pin)]);
             if (!field.count) continue;
-            if (s_.packet) {
+            if (s_.packet && !s_.out) {
+                const auto told=doubles_of(context,s_.fields[0]+"_came");
+                if (told.count) told.data[0]=0.;
+                std::vector<double> message(s_.packet/sizeof(double));
+                if (message.size()!=s_.skip+field.count) continue;
+                for (std::size_t used{};port.consume(port.host,pin,message.data(),s_.packet,&used);) {
+                    if (used!=s_.packet) continue;
+                    std::copy_n(message.begin()+s_.skip,field.count,field.data);
+                    if (told.count) told.data[0]=1.;
+                }
+            } else if (s_.packet) {
                 std::vector<std::uint8_t> message(s_.packet);
                 if (field.count==s_.packet) for (std::size_t k=0;k<message.size();++k) message[k]=field.data[k]!=0.;
                 else if (field.count*sizeof(double)==s_.packet) std::memcpy(message.data(),field.data,message.size());

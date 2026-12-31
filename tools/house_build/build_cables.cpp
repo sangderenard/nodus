@@ -283,6 +283,10 @@ void recording_path_policy(HouseBuild& h) {
     }
     if(path.empty() || !nodus_headless_apply_path_policy(h.top,path.data(),int32_t(path.size())))
         throw std::runtime_error("Cannot apply the recording path policy");
+}
+
+// The boards that asked for a clock of their own, in every map: whatever else it has.
+void give_own_clocks(HouseBuild& h) {
     // The recorder's machine runs once a frame on a thread of its own, whether a frame came or not: it waits for encoders, and
     // it goes on to the next of the map's places when one has finished.
     for (auto& line : h.lines_of("map_video_lab_vcr")) line >> std::quoted(h.own_clocks.emplace_back());
@@ -483,6 +487,7 @@ void build_cables(HouseBuild& h) {
     rest_unfed_cards(h);
     interactive_tables(h,h.top);
     recording_path_policy(h);
+    give_own_clocks(h);
     if (!refused.empty()) {
         std::string all = std::to_string(refused.size()) + " declared cables refused:";
         for (const auto& r : refused) all += "\n  " + r;

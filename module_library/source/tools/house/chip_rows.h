@@ -23,10 +23,11 @@ struct FieldTensorsSettings {
     bool out{};
     std::string clock;
     // Not a tensor but the plain message of this many bytes: the field's float64s, or a byte for each of its numbers.
-    std::uint32_t packet{};
+    // On the way in, `skip` of its float64s come before the field's.
+    std::uint32_t packet{},skip{};
     bool serialize(OutputArchive& o) const {
         house::Writer w{o};
-        return house::open_settings(w,house::magic("HFTN"),packet?2:1) && w(fields)(std::uint8_t(out))(clock).ok && (!packet || w(packet).ok);
+        return house::open_settings(w,house::magic("HFTN"),packet?2:1) && w(fields)(std::uint8_t(out))(clock).ok && (!packet || w(packet)(skip).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
@@ -34,7 +35,7 @@ struct FieldTensorsSettings {
         FieldTensorsSettings s;
         std::uint32_t magic{},version{};
         if (!r(magic)(version).ok || magic!=house::magic("HFTN") || version<1 || version>2 || !r(s.fields)(outward)(s.clock).ok || s.fields.size()>32) return false;
-        if (version==2 && (!r(s.packet).ok || !s.packet || s.packet>4096 || !outward)) return false;
+        if (version==2 && (!r(s.packet)(s.skip).ok || !s.packet || s.packet>4096 || s.fields.size()!=1)) return false;
         s.out=outward!=0;
         *this=std::move(s);
         return true;

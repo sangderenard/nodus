@@ -183,6 +183,16 @@ std::string read_fuse_table(const FusePlace& p, const std::filesystem::path& rep
         t.steps.push_back({true, int32_t(t.rows.size())});
         t.rows.push_back(std::move(row));
     }
+    // A table whose flow rows do not pair does nothing (thread_manager.cpp), and one row with it in would do nothing either.
+    TableFlow flow;
+    std::vector<ToolFlow> roles;
+    std::vector<double> cases;
+    std::vector<ToolFlowLoop> loops;
+    for (const auto& row : t.rows) {
+        const auto* live = static_cast<const ITool*>(gp_canvas_module_row_tool(g->ctx, m, row.at));
+        roles.push_back(live->flow_role()); cases.push_back(live->flow_case()); loops.push_back(live->flow_loop());
+    }
+    if (std::string unpaired; !flow.pair(std::move(roles), std::move(cases), std::move(loops), &unpaired)) return ": its flow rows do not pair (" + unpaired + ")";
     const int count = gp_canvas_list_module_port_empty(g->ctx, m, nullptr, nullptr, 0);
     if (count > 0) {
         std::vector<int> contacts(static_cast<size_t>(count)), settings(static_cast<size_t>(count));
@@ -668,8 +678,15 @@ std::array<int32_t, 2> libraries_key(const std::vector<FusePlace>& places) {
 }
 
 // Which tables a fused table stands for, kept in its row's settings: u32 how many; each one i32 depth, the tables of the
-// canvas rows on the way down from the fused table's canvas, its own number, and whether it is a holder stopped with them; then
-// libraries_key of them.
+// canvas rows on the way down from the fused table's canvas (and which of that table's canvases it is, times kHeldStep: a table
+// may hold several), its own number, and whether it is a holder stopped with them; then libraries_key of them.
+constexpr int32_t kHeldStep = 1 << 20;
+// The `which`th canvas the rows of a table hold.
+static NodusHeadlessGraph* held_canvas_of(NodusHeadlessGraph* g, int32_t module, int32_t which) {
+    for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, module); r < rows; ++r)
+        if (auto* held = nodus_headless_row_canvas(g, module, r); held && held != g && which-- == 0) return held;
+    return nullptr;
+}
 std::vector<uint8_t> write_members(NodusHeadlessGraph* home, const std::vector<FusePlace>& places, const std::vector<FusePlace>& holders) {
     std::vector<uint8_t> out;
     const auto put = [&](int32_t v) { out.insert(out.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 4); };
@@ -677,18 +694,17 @@ std::vector<uint8_t> write_members(NodusHeadlessGraph* home, const std::vector<F
     for (const auto* list : {&places, &holders})
         for (const auto& p : *list) {
             std::vector<int32_t> down;
-            for (auto* c = p.canvas; c != home && c; c = c->parent) down.push_back(c->parent_module);
+            for (auto* c = p.canvas; c != home && c; c = c->parent) {
+                int32_t which = 0;
+                for (int32_t r = 0; r < c->parent_row; ++r) if (auto* held = nodus_headless_row_canvas(c->parent, c->parent_module, r); held && held != c->parent) ++which;
+                down.push_back(c->parent_module + which * kHeldStep);
+            }
             put(int32_t(down.size()));
             for (auto it = down.rbegin(); it != down.rend(); ++it) put(*it);
             put(p.module); put(list == &holders);
         }
     for (const int32_t v : libraries_key(places)) put(v);
     return out;
-}
-static NodusHeadlessGraph* held_canvas_of(NodusHeadlessGraph* g, int32_t module) {
-    for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, module); r < rows; ++r)
-        if (auto* held = nodus_headless_row_canvas(g, module, r); held && held != g) return held;
-    return nullptr;
 }
 bool read_members(NodusHeadlessGraph* home, const std::vector<uint8_t>& bytes, std::vector<FusePlace>& places, std::vector<FusePlace>& holders, std::array<int32_t, 2>* key = nullptr) {
     size_t at = 0;
@@ -699,7 +715,7 @@ bool read_members(NodusHeadlessGraph* home, const std::vector<uint8_t>& bytes, s
         int32_t depth = 0, module = 0, holder = 0;
         if (!get(depth) || depth < 0 || depth > 64) return false;
         auto* c = home;
-        for (int32_t d = 0; d < depth; ++d) { if (!get(module) || !(c = held_canvas_of(c, module))) return false; }
+        for (int32_t d = 0; d < depth; ++d) { if (!get(module) || module < 0 || !(c = held_canvas_of(c, module % kHeldStep, module / kHeldStep))) return false; }
         if (!get(module) || !get(holder)) return false;
         (holder ? holders : places).push_back({c, module});
     }

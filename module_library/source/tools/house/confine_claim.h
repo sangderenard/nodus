@@ -6,7 +6,8 @@
 // One F64 tensor: machine, contact, picture, the low corner x y z, the high corner x y z, the first of its panel_screens and
 // how many it has. While contact is held, who is inside stands on the machine's ground alone (Confine, walk_world.h). While
 // the picture is held, its screens show what the machine drew: to an eye inside exactly as drawn, untouched by the
-// camera's exposure; to an eye outside as light its faces give off. While it is not held they show nothing.
+// camera's exposure; to an eye outside as light its faces give off. While it is not held the faces that look into the space
+// show their own glass, as the machine draws it, and the others show nothing.
 //
 // The contact it solves goes to the walker too, twelve numbers a pass: machine, the foot's x z it was solved for, the height
 // there, the ground's slope along x and z, its speed along x and z, and how far the foot may go along +x, -x, +z and -z before

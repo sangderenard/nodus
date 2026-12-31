@@ -1773,6 +1773,23 @@ public:
         return nullptr;
     }
     bool panel_dark(std::size_t panel) const { const auto* claim = claim_of(panel); return claim && !claim->picture; }
+    // A face that looks into the machine's space is never dark: it shows its own glass, which the machine draws, until the
+    // picture comes. `placed`: the face at rest.
+    template<class Placed> bool face_dark(const Placed& placed) const {
+        const auto* claim = claim_of(std::size_t(placed.panel));
+        if (!claim || claim->picture) return false;
+        const auto& r = placed.panel_right;
+        const auto& u = placed.panel_up;
+        const auto& m = placed.transform;
+        const V3 local{r[1]*u[2]-r[2]*u[1],r[2]*u[0]-r[0]*u[2],r[0]*u[1]-r[1]*u[0]};
+        double inward{};
+        for (std::size_t i = 0; i < 3; ++i) {
+            double at = m[12+i], facing{};
+            for (std::size_t c = 0; c < 3; ++c) { at += m[4*c+i]*placed.panel_center[c]; facing += m[4*c+i]*local[c]; }
+            inward += facing*(.5*(claim->low[i]+claim->high[i])-at);
+        }
+        return !(inward > 0.);
+    }
     void set_panel(std::size_t which, const std::uint8_t* rgba, int width, int height) {
         auto& s = panels_[which];
         if (!s.id || width < 1 || height < 1) return;
@@ -2074,11 +2091,16 @@ void main() {
             gl_.Uniform2f(loc(phong_,"uSkyShadowTexel"),1.f/sky_shadow_size,1.f/sky_shadow_size);
     }
 
-    std::vector<std::vector<float>> capture_hdr(std::span<const DrawRequest> views) {
+    std::vector<std::vector<float>> capture_hdr(std::span<const DrawRequest> views, int tile_size = 0,
+                                                 std::optional<PhotoWindow> window = {}) {
         if (views.empty() || !views.front().target) throw std::runtime_error("Empty HDR exposure");
         const int width=views.front().width,height=views.front().height;
         auto& target=*views.front().target;
         if (target.format!=GL_RGBA32F) throw std::runtime_error("HDR capture needs a linear target");
+        const auto crop=window.value_or(PhotoWindow{0,0,width,height});
+        const int sensor_y=height-crop.y-crop.height;
+        const int tile_width=tile_size ? std::min(crop.width,tile_size) : crop.width;
+        const int tile_height=tile_size ? std::min(crop.height,tile_size) : crop.height;
         passes_=PhongDiagnostics{};
         passes_.shadows=passes_.lighting=passes_.sky=passes_.specular=passes_.glass=passes_.direct=passes_.emission=true;
         passes_.msaa=passes_.background=passes_.skylight=true;
@@ -2179,9 +2201,9 @@ void main() {
         gl_.ActiveTexture(GL_TEXTURE0+23);
         gl_.BindTexture(GL_TEXTURE_2D_ARRAY,atlas.fixed);
 
-        const std::size_t count=std::size_t(width)*height*4;
+        const std::size_t count=std::size_t(crop.width)*crop.height*4;
         std::vector<std::vector<float>> linear(views.size(),std::vector<float>(count));
-        std::vector<float> exposure(count);
+        std::vector<float> exposure(std::size_t(tile_width)*tile_height*4);
         const auto expose=[&](std::span<const StudioLight> batch,int first,int samples) {
             for (std::size_t face=0;face<views.size();++face) {
                 const auto& request=views[face];
@@ -2189,42 +2211,53 @@ void main() {
                 const auto view=eye_view(camera.eye,camera.direction,camera.up);
                 const auto mvp=multiply(camera_projection(camera.aspect,camera.fov),view);
                 const bool optical=lens_ && request.plan.has_optics;
+                if (tile_size && (optical || request.signs)) throw std::runtime_error("This capture needs a full sensor");
                 const auto color_target=optical ? lens_->target(width,height) : target.fbo;
-                gl_.BindFramebuffer(GL_FRAMEBUFFER,msaa_.target(color_target,width,height,panel_.samples,GL_RGBA32F));
-                gl_.Viewport(0,0,width,height);
-                gl_.Enable(GL_DEPTH_TEST);
-                gl_.DepthMask(GL_TRUE);
-                gl_.Disable(GL_BLEND);
-                gl_.ClearColor(0,0,0,0);
-                gl_.Clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
-                if (first<0) draw_sky(camera,true);
-                gl_.UseProgram(phong_);
-                gl_.UniformMatrix4fv(loc(phong_,"uMV"),1,GL_FALSE,view.data());
-                gl_.UniformMatrix4fv(loc(phong_,"uMVP"),1,GL_FALSE,mvp.data());
-                integer(phong_,"uCapturePass",first);
-                integer(phong_,"uCaptureCount",samples);
-                upload_lights(view,projector,fixed_lights,batch);
-                if (first<0 && sky_light) set_sky_irradiance(view);
-                else integer(phong_,"uSkyLight",0);
-                if (first<0) panel_view_ = PanelView{mvp,camera.eye,1.f,true};
-                draw_materials(plan,prepare_glass(plan,camera.eye,camera.direction));
-                if (first<0 && request.signs && request.signs->count)
-                    draw_signs(*request.signs,mvp,width,height);
-                msaa_.resolve(color_target,width,height,optical);
-                if (optical) {
-                    const auto& o=request.plan.optics;
-                    const CameraOptics optics{o[0],o[1],o[2],o[3],o[4],o[5],o[6],o[7]};
-                    lens_->expose(target.fbo,optics,request.fov,0.,request.blur,true);
+                for (int y=0;y<crop.height;y+=tile_height) for (int x=0;x<crop.width;x+=tile_width) {
+                    const int w=std::min(tile_width,crop.width-x), h=std::min(tile_height,crop.height-y);
+                    gl_.BindFramebuffer(GL_FRAMEBUFFER,msaa_.target(color_target,w,h,panel_.samples,GL_RGBA32F));
+                    // Crop the original sensor without changing the eye, lens or sky rays.
+                    gl_.Viewport(-crop.x-x,-sensor_y-y,width,height);
+                    gl_.Enable(GL_DEPTH_TEST);
+                    gl_.DepthMask(GL_TRUE);
+                    gl_.Disable(GL_BLEND);
+                    gl_.ClearColor(0,0,0,0);
+                    gl_.Clear(GL_COLOR_BUFFER_BIT|GL_DEPTH_BUFFER_BIT);
+                    if (first<0) draw_sky(camera,true);
+                    gl_.UseProgram(phong_);
+                    gl_.UniformMatrix4fv(loc(phong_,"uMV"),1,GL_FALSE,view.data());
+                    gl_.UniformMatrix4fv(loc(phong_,"uMVP"),1,GL_FALSE,mvp.data());
+                    integer(phong_,"uCapturePass",first);
+                    integer(phong_,"uCaptureCount",samples);
+                    upload_lights(view,projector,fixed_lights,batch);
+                    if (first<0 && sky_light) set_sky_irradiance(view);
+                    else integer(phong_,"uSkyLight",0);
+                    if (first<0) panel_view_ = PanelView{mvp,camera.eye,1.f,true};
+                    draw_materials(plan,prepare_glass(plan,camera.eye,camera.direction));
+                    if (first<0 && request.signs && request.signs->count)
+                        draw_signs(*request.signs,mvp,width,height);
+                    msaa_.resolve(color_target,w,h,optical);
+                    if (optical) {
+                        const auto& o=request.plan.optics;
+                        const CameraOptics optics{o[0],o[1],o[2],o[3],o[4],o[5],o[6],o[7]};
+                        lens_->expose(target.fbo,optics,request.fov,0.,request.blur,true);
+                    }
+                    gl_.BindFramebuffer(GL_FRAMEBUFFER,target.fbo);
+                    gl_.ReadPixels(0,0,w,h,GL_RGBA,GL_FLOAT,exposure.data());
+                    for (int row=0;row<h;++row) {
+                        const auto* source=exposure.data()+std::size_t(row)*w*4;
+                        auto* destination=linear[face].data()+(std::size_t(y+row)*crop.width+x)*4;
+                        if (first<0) std::copy_n(source,std::size_t(w)*4,destination);
+                        else for (int pixel=0;pixel<w;++pixel) for (int c=0;c<3;++c)
+                            destination[4*pixel+c]+=source[4*pixel+c];
+                    }
                 }
-                gl_.BindFramebuffer(GL_FRAMEBUFFER,target.fbo);
-                gl_.ReadPixels(0,0,width,height,GL_RGBA,GL_FLOAT,exposure.data());
-                if (first<0) linear[face]=exposure;
-                else for (std::size_t pixel=0;pixel<count;pixel+=4) for (int c=0;c<3;++c)
-                    linear[face][pixel+c]+=exposure[pixel+c];
             }
         };
         expose({},-1,0);
-        const std::size_t capacity=studio_light_slots-fixed;
+        const auto configured_limit=tile_size && in_.lighting ? in_.lighting->lights_limit() : studio_light_slots;
+        const auto batch_limit=std::clamp<std::size_t>(configured_limit,fixed+1,studio_light_slots);
+        const std::size_t capacity=batch_limit-fixed;
         std::size_t kept=0;
         std::size_t group=0;
         for (std::size_t begin=0,end=0;begin<point_lights.size() || begin==0;begin=end) {
@@ -3617,7 +3650,7 @@ void main(){
         bool begun = false;
         for (const auto& p : scene_.placements) {
             if (p.panel < 0 || std::size_t(p.panel) >= std::min(panels_.size(),scene_.panels.size()) || !panels_[std::size_t(p.panel)].uploaded ||
-                panel_dark(std::size_t(p.panel))) continue;
+                face_dark(p)) continue;
             if (!begun) {
                 begun = true;
                 gl_.BindVertexArray(vao_);
@@ -4793,9 +4826,13 @@ std::vector<std::uint8_t> capture_photo(Raster& raster,const PhotoOrder& order) 
     if (const auto& s=order.studio; s!=std::array<double,6>{}) view.lamp_room={V3{s[0],s[1],s[2]},V3{s[3],s[4],s[5]}};
     view.width=order.width;
     view.height=order.height;
-    view.target=&raster.prepare(raster.still_target(),order.width,order.height,GL_RGBA32F);
-    const auto captured=raster.studio()->capture_hdr(std::span<const DrawRequest>(&view,1));
-    return exposed_bytes(captured.front(),order.width,order.height,order.ev,3);
+    const int tile_size=order.player_view ? 0 : 2048;
+    const auto crop=order.window.value_or(PhotoWindow{0,0,order.width,order.height});
+    const int target_width=tile_size ? std::min(crop.width,tile_size) : crop.width;
+    const int target_height=tile_size ? std::min(crop.height,tile_size) : crop.height;
+    view.target=&raster.prepare(raster.still_target(),target_width,target_height,GL_RGBA32F);
+    const auto captured=raster.studio()->capture_hdr(std::span<const DrawRequest>(&view,1),tile_size,order.window);
+    return exposed_bytes(captured.front(),crop.width,crop.height,order.ev,3);
 }
 
 // The base shader's sphere: six direct views, already displayed at the exposure the live base view has, so the faces are
@@ -6217,7 +6254,8 @@ private:
                 geometry_owner_->set_pose_changes(StudioGeometryState::photo_stands,photo_stands(studio->pose_table(),order));
                 studio->sync_geometry();
                 const auto pixels = capture_photo(raster_,order);
-                const std::uint64_t shape[3]{std::uint64_t(order.height),std::uint64_t(order.width),3};
+                const auto crop=order.window.value_or(PhotoWindow{0,0,order.width,order.height});
+                const std::uint64_t shape[3]{std::uint64_t(crop.height),std::uint64_t(crop.width),3};
                 const auto image = nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
                 if (!image || nodus_tensor_write(image,0,pixels.data(),pixels.size()) != std::int64_t(pixels.size())) {
                     if (image) nodus_tensor_destroy(image);

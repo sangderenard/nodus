@@ -132,7 +132,7 @@ public:
             std::uint64_t count{};
             const char* storage{};
             const auto* value=static_cast<const double*>(context.object->field(context.object->host,look_names[k],&count,&storage));
-            if (value && count && storage && std::string_view(storage)=="float64" && std::isfinite(*value) && look_[k]!=*value) { look_[k]=*value; news=true; }
+            if (value && count && storage && std::string_view(storage)=="float64" && std::isfinite(*value) && look_[k]!=std::clamp(*value,0.,look_most[k])) { look_[k]=std::clamp(*value,0.,look_most[k]); news=true; }
         }
         if (!news || !held_ || in_[0].empty() || in_[1].empty() || in_[2].empty()) return;
         const nodus::gpu::gl_context::Current before;
@@ -365,6 +365,7 @@ private:
     }
     static constexpr double ground_depth=5.;   // how far under the room its ground is still seen
     static constexpr std::array<const char*,4> look_names{"backface","fresnel","seam","shadow"};
+    static constexpr std::array<double,4> look_most{1.,1.,2.,2.};      // a knob turns on without end; the picture does not
     std::array<double,4> look_{.22,.56,1.,1.};
     RoomProjectorSettings s_;
     std::array<std::vector<double>,room_projector_inputs> in_;

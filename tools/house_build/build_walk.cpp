@@ -273,6 +273,11 @@ Scene read_scene(const HouseBuild& h) {
             int pose{};
             if (!(row >> pose) || pose <= 0) throw std::runtime_error("Invalid excavation spoil tile");
             soil_poses.emplace_back(pose, studio::machines::pose_hidden());
+        } else if (key == "map_hidden_pose") {
+            // A part that starts unseen and not solid: a machine nobody has placed yet, a lamp its law has not lit.
+            int pose{};
+            if (!(row >> pose) || pose <= 0) throw std::runtime_error("Invalid hidden pose");
+            soil_poses.emplace_back(pose, studio::machines::pose_hidden());
         } else if (key == "map_avatar_pose") {
             int slot{},pose{};
             if(!(row>>slot>>pose) || slot<0 || pose<=0)throw std::runtime_error("Invalid avatar body pose");
@@ -336,6 +341,11 @@ Scene read_scene(const HouseBuild& h) {
         }
         // every other scene line belongs to another machine
     }
+    // The picture counts its own moving parts, the lighting desk's knobs after the level's, and takes no shorter table.
+    if (std::ifstream picture((h.render_package.empty() ? h.package : h.render_package) / "studio-property.sdl.txt"); picture)
+        for (std::string line; std::getline(picture, line);)
+            if (std::size_t count{}; line.starts_with("poses ") && std::istringstream(line.substr(6)) >> count && count > state.poses.size())
+                state.poses.resize(count, identity);
     if (track_rows || state.poses.empty() || state.surfaces.empty() || !camera || !(fov > 0 && fov < 180) ||
         !(state.move_speed > 0) || !(scene.settings.authored_eye > 0) || scene.dll.empty() || scene.entry.empty())
         throw std::runtime_error("Incomplete walker declarations in the property scene");
@@ -637,7 +647,14 @@ void lay_walker(HouseBuild& h) {
     if (settings.controller) boundary_out(canvas, "walk_ai_receipt", t, port(row, Tool::ai_receipt_pin), fifo(sizeof(Tool::Receipt), 4, 4));
     boundary_out(canvas, "walk_state", t, port(row, Tool::state_pin), tensor_fifo(2, 2));
     boundary_in(canvas, "walk_edit", t, port(row, Tool::edit_pin), fifo(sizeof(Tool::Edit), 256));
-    boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
+    // A level whose own machine takes the other players' commands (map_chip_cable) has their one cable go there.
+    bool commands_taken = false;
+    for (auto& line : h.lines_of("map_chip_cable")) {
+        std::string from, out;
+        commands_taken |= bool(line >> std::quoted(from) >> std::quoted(out)) && from == "walker" && out == "player commands";
+    }
+    if (!commands_taken)
+        boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
     if (!settings.driven.empty())
         boundary_in(canvas, "curtain_seat", t, port(row, 10), fifo(sizeof(Tool::CurtainSeat), 64));
     if (h.has("map_go_to")) {
@@ -923,10 +940,6 @@ void lay_walk_ai(HouseBuild& h) {
     if (!record.eof() && !(record >> std::quoted(receiver))) throw std::runtime_error("Invalid Game I/O AI receiver board");
     if (ai.empty()) return;
     const bool split = !receiver.empty();
-    std::string walk_board;
-    h.lines_of("map_walk_board").front() >> std::quoted(walk_board);
-    const bool player = ai == walk_board;   // no AI: the Resident is walked by the player, while the receivers are swapped
-    if (player && !split) throw std::runtime_error("The player's commands reach the Resident through the Game I/O receiver");
     if (split && !h.has("map_resident_rack")) throw std::runtime_error("The Game I/O AI receiver needs the independent Resident rack");
 
     using studio::machines::SignalRelay;
@@ -948,15 +961,6 @@ void lay_walk_ai(HouseBuild& h) {
     };
 
     bool made = false;
-    if (player) {
-        constexpr auto told = std::uint32_t(sizeof(WalkCollideTool::PlayerCommand));
-        static_assert(told == 8 + motion);
-        const int io = table_of_board(receiver, "GameIo", &made);
-        const int relay = h.row(canvas, io, "signal_relay", saved(SignalRelay{SignalRelay::player_route, told, routed, 8, 3, 0, true}));
-        edge(canvas, walker.table, port(walker.row, WalkCollideTool::player_pin), io, port(relay, 0), fifo(told, 16), "the player's commands to the receiver");
-        edge(canvas, io, port(relay, 1), walker.table, port(walker.row, 3), fifo(routed, 16), "the player's commands to the Resident");
-        return;
-    }
     const int sender = table_of_board(ai, "AiControl", &made);
     const SignalRelay transmit{split ? SignalRelay::pass : SignalRelay::ai_route, motion, split ? motion : routed};
     const int transmitter = h.row(canvas, sender, "signal_relay", saved(transmit));
