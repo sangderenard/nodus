@@ -72,11 +72,34 @@ std::string HouseBuild::raster_board() const {
 }
 
 void HouseBuild::read_places() {
+    const auto bounds = [](std::istream& input, const std::string& name) {
+        studio::machines::MapRegionBounds value;
+        for (auto& component : value.minimum) input >> component;
+        for (auto& component : value.maximum) input >> component;
+        if (!input || !value.valid() || !(input >> std::ws).eof())
+            throw std::runtime_error("Invalid map bounds for " + name);
+        return value;
+    };
     for (auto& line : lines_of("map_machine")) line >> std::quoted(map_identity);
     for (auto& line : lines_of("map_place")) {
         std::string name;
         if (!(line >> std::quoted(name)) || name.empty() || !placement_rooms.emplace(name,name).second)
             throw std::runtime_error("Invalid or duplicate map place " + name);
+        if (!(line >> std::ws).eof()) {
+            auto shape = bounds(line, name);
+            if (!shape.dimension()) throw std::runtime_error("Empty map region " + name);
+            regions.emplace_back(name, shape);
+        }
+    }
+    for (auto& line : lines_of("map_placement_bounds")) {
+        std::string owner;
+        if (!(line >> std::quoted(owner)) || owner.empty() || owner == map_identity)
+            throw std::runtime_error("Invalid map placement");
+        const auto shape = bounds(line, owner);
+        auto room = studio::machines::containing_region(regions, shape);
+        if (room.empty() || !placement_rooms.emplace(owner,room).second)
+            throw std::runtime_error("Unplaced or duplicate map object " + owner);
+        placement_bounds.emplace_back(owner, shape);
     }
     // Geometry groups carry the exported home of placements like the fabricator rack.
     // Only inherit an owner's room when its placed groups agree.
@@ -774,8 +797,16 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber", "map_phong_target_fps",
+        "map_compute_cable_kernel", "map_compute_cable_meter",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
+        "map_occupancy", "map_occupant", "map_place", "map_surface", "map_edge", "map_chip",
+        "map_spawn", "map_seed", "map_read", "map_placement_bounds",
+        "map_player_journeys", "map_retain_player_inventory", "map_inventory_board", "map_player_seat_board",
+        "map_player_rack", "map_player_permission",
+        "map_object_class", "map_object", "map_object_store", "map_unit",
+        "inventory_part", "inventory_portable", "inventory_game_item",
+        "inventory_chassis", "inventory_chassis_poses", "inventory_service", "inventory_fixed_service",
     };
     for (const auto& [key, value] : build.ordered)
         if (!keys.contains(key)) throw std::runtime_error("Unexpected blank map declaration " + key);
@@ -788,8 +819,20 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
     if (!root) throw std::runtime_error("Cannot create the blank map canvas");
     build.top = build.house = root.get();
     const bool playable = build.has("map_native_head_peer");
+    const bool player_state = build.has("map_player_journeys");
+    if (player_state && (!build.has("map_occupancy") || !build.has("map_inventory_board") ||
+                         !build.pather_installed()))
+        throw std::runtime_error("Blank player journeys need the map register, inventory board and Pather");
+    if (player_state) {
+        if (!build.has("map_object_store") || !build.has("map_object_class") || !build.has("map_object"))
+            throw std::runtime_error("A player map requires a fitted Object Library and registered instances");
+        build.read_places();
+        nodus::machine::set_adoption_library((build.library / "products" / "house" / "machine-tables").string());
+        house_build::build_map_machine(build);
+    }
     if (playable) house_build::build_compute(build);
     house_build::build_walk(build);
+    if (player_state) house_build::build_player_state(build);
 
     mount_saved_objects(build);
     place_flock(build);
@@ -801,6 +844,8 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         auto peer = std::filesystem::path(destination);
         peer.replace_extension(".head.canvas");
         house_build::build_device_peer(build, peer);
+    } else if (player_state) {
+        house_build::build_cables(build);
     }
     save_map(root.get(), destination, map_builder);
 }

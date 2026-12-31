@@ -214,6 +214,11 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_link_route_map(const char* path);
 // its tables (nodus_headless_compose_link_tables) and records it for the next save. Returns the bound port, 0 on refusal.
 NODUS_HEADLESS_API int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, const char* tool_id, const char* name,
     uint16_t port, int32_t flags, const char* key_file);
+// Admit one portal-selected seat on a routed, graph-view-only host. First admission composes
+// the listener and view. Renewal and release require the original connection. No lease is saved.
+NODUS_HEADLESS_API int32_t nodus_headless_arm_play_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
+    const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew);
+NODUS_HEADLESS_API int32_t nodus_headless_disarm_play_link(NodusHeadlessGraph* g, const char* id, const uint8_t* link_id16);
 // Keeps a link open from this side with the link's own key (32 bytes in key_file), and dials again whenever it closes.
 // transport "wss" or "ws": a web socket at host:port (host's side: nodus_headless_open_link_host, directly or behind a
 // front); "udp-host" or "udp-dialer": the two sides meet at the UDP broker at host:port, whose key this is, and then talk

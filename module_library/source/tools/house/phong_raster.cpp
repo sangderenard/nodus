@@ -1148,8 +1148,8 @@ struct StudioGeometryState {
     explicit StudioGeometryState(StudioScene parsed):scene(std::move(parsed)),base_poses(scene.poses){}
     StudioScene scene;
     std::vector<GeometryPose> base_poses;
-    std::array<std::vector<PoseChange>,5> pose_changes;    // the raster's four pose-extras ports, then a photo's stands
-    static constexpr std::size_t photo_stands=4;
+    std::array<std::vector<PoseChange>,6> pose_changes;    // five live pose groups, then a photo's stands
+    static constexpr std::size_t photo_stands=5;
     GeometryMeshes meshes;
     std::set<unsigned> live_meshes;
     std::uint64_t mesh_order{};
@@ -5025,7 +5025,7 @@ public:
     // materials (the material library's).
     static_assert(raster_profile_pin == raster_bake_video_pin+1 && raster_photo_order_pin == raster_profile_pin+1 &&
                   raster_photo_pin == raster_photo_order_pin+1 && raster_panel_pin == raster_photo_pin+1);
-    int32_t row_port_count() const override { return raster_panel_pin+raster_panel_count; }
+    int32_t row_port_count() const override { return raster_cable_meter_pin+1; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -5041,6 +5041,7 @@ public:
         if (i >= 8 && i < 13) return {ToolPortKind::Argument,0.f,.22f+.04f*float(i-8),tables[i-8],8};
         if (i >= 13 && i < 35) return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),extras[i-13],8};
         if (i == 35) return {ToolPortKind::Return,1.f,.9f,"camera orders",8};
+        if (i == raster_cable_meter_pin) return {ToolPortKind::Argument,0.f,.95f,"cable load LED poses",8};
         if (i >= 36 && i < 40) {
             static constexpr const char* poses[]{"inventory part poses","tone glyph poses","monitor knob pose","light panel knob poses"};
             return {ToolPortKind::Argument,0.f,.42f+.033f*float(i-13),poses[i-36],8};
@@ -5329,8 +5330,8 @@ private:
             remember_render_input(34,b);
         });
         // The pose extras (ports 36..39): a set of PoseChange records each, the newest replacing the port's last.
-        for (int k = 0; k < 4; ++k)
-            drain(port,36+k,[&](std::uint64_t handle) {
+        for (int k = 0; k < 5; ++k)
+            drain(port,k == 4 ? raster_cable_meter_pin : 36+k,[&](std::uint64_t handle) {
                 const auto b = any_bytes(handle);
                 if (b.empty() || b.size()%sizeof(PoseChange)) return;
                 std::vector<PoseChange> changes(b.size()/sizeof(PoseChange));
@@ -6300,8 +6301,8 @@ private:
     std::vector<double> shadow_reply_, light_reply_;   // the camera board's filtered answers (ports 30, 31), until the draw reads them
     std::vector<std::string> group_names_;             // the geometry groups' identities (port 32)
     bool group_names_dirty_{};
-    std::array<std::vector<PoseChange>,4> pose_changes_;   // each pose-extras port's newest set, until the draw takes it
-    std::array<bool,4> pose_changes_dirty_{};
+    std::array<std::vector<PoseChange>,5> pose_changes_;   // each pose-extras port's newest set, until the draw takes it
+    std::array<bool,5> pose_changes_dirty_{};
     std::map<std::string,double> light_levels_;   // house power's branch level of each light group (port 33), scaling its gain
     std::vector<std::pair<std::string,std::string>> light_sources_;
     bool sources_fixed_{};   // Light's own source list (port 34) is held

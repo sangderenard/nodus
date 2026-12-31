@@ -2,12 +2,16 @@
 // dialer endpoint registered in the real tool registry; their <id>.control and <id>.bulk rows are created from the
 // registry and driven through execute_stack the way the thread manager drives a row, one thread, nothing blocking.
 #include "nodus_link_rows.h"
+#include "graph_peer.h"
 #include "common/tensors/abstraction/tensor_abi.h"
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 #include <vector>
 
 using namespace nodus::link;
@@ -71,12 +75,180 @@ static uint64_t carry(ITool& from, Frame& ff, ITool& to, Frame& tf, uint64_t t, 
     return got;
 }
 
+// Real listener, dialers, signed ticket pairs and registered rows. No canvas or service.
+static void play_admission(ToolRegistry& reg) {
+    const std::string seat = "play-1234567890abcdef1234567890abcdef-3";
+    const auto now = [] { return uint64_t(std::time(nullptr)); };
+    const auto first = new_link_id(), second = new_link_id();
+    constexpr uint64_t account = 18446744073709551614ull;
+    CHECK(play_link_name(seat) && !play_link_name("house") && !play_link_name(seat + "a") &&
+          !play_link_name(seat.substr(0, 38) + "01") && !play_link_name(seat.substr(0, 38) + "4294967296"), "seat grammar");
+    CHECK(!arm_play_link("proof.link.host", first, account, now() + 30, false), "ordinary host was armed");
+    LinkHostConfig cfg;
+    cfg.id = cfg.prefix = seat;
+    random_bytes(cfg.key.data(), cfg.key.size());
+    uint16_t port = 0;
+    CHECK(register_link_host(reg, cfg, &port) && port, "play host registration");
+    // The front learns only the opaque seat prefix and the actual loopback
+    // listener. Ticket ids, account numbers and lease renewals belong to Nodus.
+    const auto map = std::filesystem::temp_directory_path() /
+        ("nodus-play-" + std::to_string(Clock::now().time_since_epoch().count()) + ".map");
+    CHECK(!std::filesystem::exists(map) && register_link_route(reg, seat, seat, map.string()), "play route registration");
+    auto route = reg.create(seat + ".route");
+    if (!route) { CHECK(false, "missing player route row"); return; }
+    auto receive = reg.create(seat + ".bulk.receive");
+    auto send = reg.create(seat + ".bulk.send");
+    if (!receive || !send) { CHECK(false, "missing player rows"); return; }
+    Frame frame;
+    const auto check_route = [&](bool present) {
+        if (route) visit(*route, frame, 0);
+        std::ifstream in(map, std::ios::binary);
+        const std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const std::string header = "# Nodus link routes: <name> <loopback host:port>, one line per hosted link (nodus.link.route).\n";
+        const std::string destination = seat + " 127.0.0.1:" + std::to_string(port) + "\n";
+        CHECK(bytes == (present ? header + destination : header), "unexpected data in play route map");
+        if (present && bytes == header + destination) std::printf("verified play route: %s", destination.c_str());
+    };
+    auto poll = [&] {
+        uint64_t h = visit(*receive, frame, 0);
+        if (h) nodus_tensor_destroy(h);
+        EndpointReport result;
+        link_endpoint_report(seat, &result);
+        return result;
+    };
+    auto dial = [&](LinkId id, uint64_t owner, bool expected, Role role = Role::Dialer, int life = 30) {
+        const auto issued = life < 0 ? now() - 20 : now();
+        auto ticket = [&](Channel channel) {
+            return sign_ticket(make_ticket(channel, role, id, seat, owner, issued, life < 0 ? 1 : life), cfg.key);
+        };
+        LinkDialer client({"127.0.0.1", port, seat}, ticket(Channel::Control), ticket(Channel::Bulk));
+        std::unique_ptr<Link> peer;
+        const auto end = Clock::now() + std::chrono::seconds(3);
+        EndpointReport state;
+        do {
+            if (!peer) { client.poll(); if (client.ready()) peer = client.take(); }
+            if (peer) peer->poll();
+            state = poll();
+            if ((state.state == EndpointState::Linked && state.connection == id) || client.failed() || (peer && peer->closed())) break;
+        } while (Clock::now() < end);
+        if (expected) {
+            CHECK(peer && state.state == EndpointState::Linked && state.connection == id && state.account == owner, "wrong play admission");
+        } else {
+            CHECK(state.state != EndpointState::Linked && (client.failed() || (peer && peer->closed())), "play rejection not observed");
+        }
+        return peer;
+    };
+    dial(first, account, false); // no portal admission
+    CHECK(!arm_play_link(seat, first, 0, now() + 30, false) && !arm_play_link(seat, first, account, now(), false) &&
+          !arm_play_link(seat, first, account, now() + 600, false), "invalid lease accepted");
+    CHECK(arm_play_link(seat, first, account, now() + 30, false), "first arm");
+    check_route(true);
+    CHECK(!arm_play_link(seat, first, account, now() + 60, true), "renewed before connection");
+    dial(second, account, false);
+    dial(first, account - 1, false);
+    dial(first, account, false, Role::Host);
+    dial(first, account, false, Role::Dialer, -1);
+    auto one = dial(first, account, true, Role::Dialer, 2);
+    CHECK(one && !arm_play_link(seat, first, account - 1, now() + 60, true), "renewed wrong account");
+    CHECK(!disarm_play_link(seat, second) && poll().state == EndpointState::Linked, "stale release evicted occupant");
+    // A valid server Look goes out, but no arbitrary service tensor can be sent on the same socket.
+    bool ok = false, restored = false;
+    auto data = f32_tensor(1, 4, 1.f);
+    visit(*send, frame, data, &ok, &restored);
+    CHECK(!ok && restored, "service tensor escaped");
+    nodus_tensor_destroy(data);
+    nodus::graph_peer::Look look{};
+    auto query = nodus::graph_peer::tensor_of(&look, sizeof(look));
+    visit(*send, frame, query, &ok, &restored);
+    CHECK(ok && !restored, "graph Look refused");
+    nodus_tensor_destroy(query);
+    const auto after_ticket = now() + 3;
+    while (now() < after_ticket) { poll(); if (one) one->poll(); std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+    CHECK(arm_play_link(seat, first, account, now() + 60, true), "current lease failed to renew after one-use ticket expiry");
+    CHECK(arm_play_link(seat, second, account - 1, now() + 4, false), "replacement arm");
+    check_route(true);
+    CHECK(!arm_play_link(seat, first, account, now() + 30, true) && !disarm_play_link(seat, first), "previous session changed seat");
+    if (one) one->poll();
+    CHECK(one && one->closed() && poll().state == EndpointState::Waiting, "previous peer was not disconnected");
+    auto two = dial(second, account - 1, true);
+    CHECK(disarm_play_link(seat, second) && !arm_play_link(seat, second, account - 1, now() + 30, true), "revocation");
+    dial(second, account - 1, false);
+    const auto third = new_link_id();
+    CHECK(arm_play_link(seat, third, account, now() + 2, false), "third arm");
+    auto three = dial(third, account, true);
+    const auto deadline = Clock::now() + std::chrono::seconds(3);
+    while (Clock::now() < deadline && poll().state == EndpointState::Linked) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(poll().state == EndpointState::Waiting && !arm_play_link(seat, third, account, now() + 30, true), "expired seat");
+
+    const auto fourth = new_link_id();
+    LinkDialConfig browser;
+    browser.id = "proof.player.browser";
+    browser.target.port = port;
+    browser.target.prefix = seat;
+    browser.control_ticket = sign_ticket(make_ticket(Channel::Control, Role::Dialer, fourth, seat, account, now(), 30), cfg.key);
+    browser.bulk_ticket = sign_ticket(make_ticket(Channel::Bulk, Role::Dialer, fourth, seat, account, now(), 30), cfg.key);
+    CHECK(arm_play_link(seat, fourth, account, now() + 30, false) && register_link_dialer(reg, browser), "browser row admission");
+    auto publish = reg.create(browser.id + ".bulk.send");
+    auto command = reg.create(browser.id + ".control.send");
+    auto commands = reg.create(seat + ".control.receive");
+    if (publish && command && commands) {
+        Frame guest;
+        const auto limit = Clock::now() + std::chrono::seconds(3);
+        while (Clock::now() < limit && poll().state != EndpointState::Linked) visit(*publish, guest, 0);
+        CHECK(poll().connection == fourth, "next occupant could not link");
+        // A real encoded snapshot must arrive byte-for-byte. The same channel must
+        // discard incoming graph requests, relayed peer snapshots and unrelated data.
+        nodus::canvas_hook::Result result{};
+        result.op = uint32_t(nodus::canvas_hook::Op::TimingSnapshot);
+        result.status = 1; result.value = 0;
+        nodus::canvas_hook::TimingSnapshot snapshot{};
+        snapshot.canvases.push_back({});
+        std::vector<uint8_t> encoded;
+        CHECK(nodus::canvas_hook::encode_timing_snapshot(result, snapshot, encoded), "snapshot encode");
+        auto record = nodus::graph_peer::tensor_of(encoded.data(), encoded.size());
+        const auto got = carry(*publish, guest, *receive, frame, record);
+        CHECK(got && same_tensor(record, got), "player graph answer");
+        nodus_tensor_destroy(record);
+        if (got) nodus_tensor_destroy(got);
+        result.op = uint32_t(nodus::canvas_hook::Op::PeerGraph);
+        const auto dropped = poll().bulk_dropped;
+        for (auto h : {nodus::graph_peer::tensor_of(&look, sizeof(look)),
+                       nodus::graph_peer::tensor_of(&result, sizeof(result)), f32_tensor(1, 4, 2.f)}) {
+            visit(*publish, guest, h, &ok, &restored);
+            CHECK(ok && !restored, "guest failed to send test packet");
+            nodus_tensor_destroy(h);
+        }
+        const auto control = packet_tensor(82);
+        visit(*command, guest, control, &ok, &restored);
+        CHECK(ok && !restored, "guest failed to send control");
+        nodus_tensor_destroy(control);
+        const auto cutoff = Clock::now() + std::chrono::seconds(3);
+        EndpointReport report;
+        do {
+            visit(*publish, guest, 0);
+            CHECK(!visit(*receive, frame, 0) && !visit(*commands, frame, 0), "unauthorized packet reached a server row");
+            link_endpoint_report(seat, &report);
+        } while (Clock::now() < cutoff && (report.bulk_dropped < dropped + 3 || !report.link.control_received));
+        CHECK(report.bulk_dropped == dropped + 3 && report.link.control_received == 1, "illegal packets did not reach the guard");
+    } else CHECK(false, "browser transport rows");
+    CHECK(disarm_play_link(seat, fourth), "fourth release");
+    check_route(true);
+    route.reset();
+    check_route(false);
+    publish.reset(); command.reset(); commands.reset();
+    unregister_link(reg, browser.id);
+    receive.reset(); send.reset();
+    unregister_link(reg, seat);
+    std::printf("play host: ticket binding, lease renewal, replacement, revocation and expiry checked\n");
+}
+
 int main() {
     auto& reg = tool_registry_global();
     Key key{}; random_bytes(key.data(), key.size());
     LinkHostConfig hc; hc.id = "proof.link.host"; hc.prefix = "lab"; hc.key = key;
     uint16_t port = 0; std::string err;
     CHECK(register_link_host(reg, hc, &port, &err) && port, "host register: %s", err.c_str());
+    play_admission(reg);
 
     LinkId id = new_link_id(); uint64_t now = uint64_t(std::time(nullptr));
     LinkDialConfig dc; dc.id = "proof.link.dialer"; dc.target.port = port; dc.target.prefix = "lab";

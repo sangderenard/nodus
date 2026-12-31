@@ -39,8 +39,49 @@ std::string entry(const std::string& page, const std::string& id) {
     return page.substr(at, end == std::string::npos ? end : end-at);
 }
 
+int play_seat_report() {
+    GraphRunReport report("", "portal", "portal");
+    const auto start = GraphRunReport::Clock::now();
+    CHECK(report.start_clock(start));
+    const std::string seat = "play-0123456789abcdef0123456789abcdef-3";
+    house_load::GraphPeerLink browser, world;
+    browser.here = 53;
+    world.here = 32;
+    GraphRunReport::Connection first{1}, second{2}, none{};
+    const auto published = [&](int tick, bool present) {
+        report.offer(sample(tick), start + tick * 1s, tick);
+        for (int i = 0; i < 200; ++i) {
+            const auto page = report.reading().second;
+            if (page && page->find("\"ticks\":" + std::to_string(tick) + ",") != std::string::npos &&
+                page->find("True Blank") != std::string::npos && (page->find(seat) != std::string::npos) == present)
+                return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    };
+    CHECK(report.offer_peer("True Blank", sample(.1), world));
+    CHECK(report.offer_peer(seat, sample(.2), browser, first));
+    CHECK(published(101, true));
+    report.observe_play_seat(seat, 53, first);        // renewal or transient transport silence
+    report.observe_play_seat(seat, 99, none);         // not this link's table
+    CHECK(published(102, true));
+    report.observe_play_seat(seat, 53, none);         // confirmed disarm or expiry
+    CHECK(!report.offer_peer(seat, sample(.3), browser, none)); // queued late answer
+    CHECK(published(103, false));
+    CHECK(report.offer_peer(seat, sample(.4), browser, second));
+    CHECK(published(104, true));
+    report.observe_play_seat(seat, 53, first);        // replacement before a quiet sample
+    CHECK(published(105, false));
+    CHECK(report.offer_peer(seat, sample(.5), browser, first));
+    report.observe_play_seat("True Blank", 32, none); // a normal service peer has no seat lease
+    CHECK(published(106, true));
+    std::puts("Play seat publication, renewal, disarm, late reply, reconnect and reuse passed");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
+    if (const int why = play_seat_report(); why || std::string(argv[1]) == "--play") return why;
     const fs::path path(argv[1]);
     if (argc > 2 && std::string(argv[2]) == "--abrupt") {
         GraphRunReport report(path.string(),"abrupt","Abrupt process test");

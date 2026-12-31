@@ -111,6 +111,13 @@ inline std::string ref_of(const std::string& stem) {
     return "refs/nodus/rows/" + name;
 }
 
+inline std::string external_archive_path(const std::string& source) {
+    const auto first = source.find_first_not_of('/');
+    std::string path = "outside/" + (first == std::string::npos ? std::string{} : source.substr(first));
+    std::erase(path, ':');
+    return path;
+}
+
 // Records `files` (the main source first) as the row's next version; returns the commit, or "" with why in `error`.
 inline std::string record(const fs::path& repo, const std::vector<fs::path>& files, const std::string& library, const std::string& note, std::string& error) {
     const auto fail = [&](const char* why) { error = why; return std::string(); };
@@ -138,8 +145,7 @@ inline std::string record(const fs::path& repo, const std::vector<fs::path>& fil
         if (at.empty() || at.rfind("..", 0) == 0 || fs::path(at).is_absolute())
             if (const auto same = fs::canonical(f, e).lexically_relative(fs::canonical(repo, e)).generic_string(); !e && !same.empty() && same.rfind("..", 0) != 0 && !fs::path(same).is_absolute()) at = same;
         if (at.empty() || at.rfind("..", 0) == 0 || f.is_absolute() && fs::path(at).is_absolute()) {   // from another checkout
-            at = "outside/" + f.generic_string();
-            std::erase(at, ':');
+            at = external_archive_path(f.generic_string());
         }
         index += "100644 " + hash + " 0\t" + at + "\n";
     }

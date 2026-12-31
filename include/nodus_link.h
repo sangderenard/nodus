@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <stdexcept>
@@ -309,6 +310,12 @@ public:
 
     bool closed() const override { return closed_; }
     size_t queued_bytes() const { return out_bytes_; }
+    // The two WebSockets have independent idle deadlines at the front. A
+    // WebSocket ping never enters the control or bulk application queues.
+    void idle_ping(std::chrono::milliseconds interval) {
+        ping_interval_ = interval;
+        if (interval.count() > 0) ping_after_ = std::chrono::steady_clock::now() + interval;
+    }
     size_t frame_bytes(size_t n) const { return n + 2 + (n >= 65536 ? 8 : n >= 126 ? 2 : 0) + (client_ ? 4 : 0); }
     bool can_queue(size_t n) const { return !closed_ && !closing_ && n <= max_message_ && out_bytes_ + frame_bytes(n) <= out_limit_; }
     // One binary message gathered from two parts (header + body), so a bulk chunk is copied once.
@@ -323,12 +330,16 @@ public:
         push_frame(8, c, 2, nullptr, 0); closing_ = true; flush(size_t(1) << 16); closed_ = true;
     }
     void flush(size_t budget) override {
+        if (ping_interval_.count() > 0 && budget && !closed_ && !closing_ && out_.empty() &&
+            can_queue(0) && std::chrono::steady_clock::now() >= ping_after_)
+            push_frame(9, nullptr, 0, nullptr, 0);
         while (!closed_ && !out_.empty() && budget) {
             auto& f = out_.front();
             size_t want = std::min(budget, f.size() - sent_);
             long n = io_send(f.data() + sent_, want);
             if (n == kIoAgain) return;
             if (n <= 0) { closed_ = true; return; }
+            if (ping_interval_.count() > 0) ping_after_ = std::chrono::steady_clock::now() + ping_interval_;
             sent_ += size_t(n); budget -= std::min(budget, size_t(n));
             if (sent_ == f.size()) { out_bytes_ -= f.size(); out_.pop_front(); sent_ = 0; }
         }
@@ -344,6 +355,7 @@ public:
             long n = io_recv(buf.data(), std::min(budget, buf.size()));
             if (n == kIoAgain) break;
             if (n <= 0) { closed_ = true; break; }
+            if (ping_interval_.count() > 0) ping_after_ = std::chrono::steady_clock::now() + ping_interval_;
             rx_.insert(rx_.end(), buf.data(), buf.data() + n); budget -= std::min(budget, size_t(n));
             if (parse(out)) return true;
         }
@@ -435,6 +447,8 @@ private:
     std::vector<uint8_t> frag_; bool in_fragment_ = false;
     std::deque<std::vector<uint8_t>> out_; size_t out_bytes_ = 0, sent_ = 0;
     uint64_t mask_state_ = 0;
+    std::chrono::milliseconds ping_interval_{0};
+    std::chrono::steady_clock::time_point ping_after_{};
     bool closed_ = false, closing_ = false;
 };
 
@@ -613,6 +627,9 @@ struct ListenerConfig {
     Key key{};                      // the issuing service's ticket key
     uint64_t max_ticket_life = 300; // seconds a ticket may be valid for
     uint64_t pending_seconds = 10;  // an unauthenticated socket is dropped after this
+    // Optional owner admission, after normal ticket verification and before a half is retained.
+    std::function<bool(const Ticket&, uint64_t)> admit;
+    std::chrono::milliseconds idle_ping{0}; // only for fully admitted pairs
 };
 struct ListenerCounters {
     uint64_t accepted = 0, links = 0;
@@ -723,7 +740,8 @@ private:
         }
         Ticket t;
         if (!parse_ticket(m.data(), m.size(), config_.key, t) || t.channel != p.channel || t.prefix_hash != prefix_hash_
-            || now > t.expires_at || t.issued_at > now + 30 || t.expires_at < t.issued_at || t.expires_at - t.issued_at > config_.max_ticket_life) {
+            || now > t.expires_at || t.issued_at > now + 30 || t.expires_at < t.issued_at || t.expires_at - t.issued_at > config_.max_ticket_life
+            || (config_.admit && !config_.admit(t, now))) {
             ++counters_.refused_ticket; p.ws->close(1008); return true;
         }
         auto use = std::make_pair(t.link_id, uint8_t(t.channel));
@@ -731,7 +749,8 @@ private:
         used_[use] = t.expires_at;
         auto& half = halves_[t.link_id];
         bool first_half = !half.control && !half.bulk;
-        if (!first_half && (half.ticket.account != t.account || half.ticket.role != t.role)) {
+        if (!first_half && (half.ticket.account != t.account || half.ticket.role != t.role ||
+                            (config_.admit && !config_.admit(half.ticket, now)))) {
             ++counters_.refused_pair; p.ws->close(1008);
             if (half.control) half.control->close(1008);
             if (half.bulk) half.bulk->close(1008);
@@ -740,6 +759,8 @@ private:
         if (first_half) half.ticket = t;
         (t.channel == Channel::Control ? half.control : half.bulk) = std::move(p.ws);
         if (half.control && half.bulk) {
+            half.control->idle_ping(config_.idle_ping);
+            half.bulk->idle_ping(config_.idle_ping);
             ready_.push_back(std::make_unique<Link>(std::move(half.control), std::move(half.bulk), Role::Host, t.account, t.link_id));
             halves_.erase(t.link_id); ++counters_.links;
         }

@@ -5,6 +5,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <deque>
+#include <limits>
+#include <optional>
+#include <string_view>
 #include <utility>
 
 namespace studio::machines {
@@ -21,6 +25,21 @@ std::uint64_t publish_bytes(const ToolRowPortAccess& ports, int pin, const std::
     return handle;
 }
 
+bool read_class(InputArchive& in, ObjectClassSettings& cls) {
+    house::Reader r{in};
+    std::uint64_t count{};
+    if (!house::open_settings(r,house::magic("OCLS"),1) ||
+        !r(cls.object_class)(cls.bytes)(count).ok || count > (1u << 20)) return false;
+    cls.fields.resize(std::size_t(count));
+    for (auto& field : cls.fields) {
+        std::uint8_t fed{};
+        if (!r(field.name)(field.count)(field.itemsize)(field.offset)(fed).ok || !field.itemsize || field.itemsize>cls.bytes ||
+            field.offset > cls.bytes || field.count > (cls.bytes-field.offset)/field.itemsize) return false;
+        field.fed = fed != 0;
+    }
+    return true;
+}
+
 class ObjectClassRow final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "object_class"; }
@@ -29,19 +48,9 @@ public:
         return ObjectClassSettings{class_, bytes_, fields_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
-        house::Reader r{in};
-        std::uint32_t object_class{};
-        std::uint64_t bytes{}, n{};
-        if (!house::open_settings(r, house::magic("OCLS"), 1) || !r(object_class)(bytes)(n).ok || n > (1u << 20)) return false;
-        std::vector<ObjectField> fields; fields.resize(std::size_t(n));
-        for (auto& f : fields) {
-            std::uint8_t fed{};
-            if (!r(f.name)(f.count)(f.itemsize)(f.offset)(fed).ok) return false;
-            f.fed = fed != 0;
-            if (f.itemsize == 0 || f.count > bytes || f.itemsize > bytes || f.offset > bytes ||
-                f.count * f.itemsize > bytes - f.offset) return false;
-        }
-        class_ = object_class; bytes_ = bytes; fields_ = std::move(fields);
+        ObjectClassSettings cls;
+        if (!read_class(in,cls)) return false;
+        class_ = cls.object_class; bytes_ = cls.bytes; fields_ = std::move(cls.fields);
         fed_.clear();
         for (std::size_t f = 0; f < fields_.size(); ++f) if (fields_[f].fed) fed_.push_back(f);
         bases_.clear(); pending_.clear(); texture_ = revision_ = -1; sent_ = false;
@@ -163,47 +172,203 @@ private:
 
 class ObjectStoreRow final : public ITool {
 public:
+    ~ObjectStoreRow() override { discard_changes(); }
     const char* id_cstr() const noexcept override { return "object_store"; }
-    // Setting: the class count (magic 'OSTO', version 1).
     bool serialize(OutputArchive& out) const override {
-        return ObjectStoreSettings{classes_}.serialize(out);
+        return settings_.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
-        std::uint32_t classes{};
-        if (!house::open_settings(r, house::magic("OSTO"), 1) || !r(classes).ok || classes > 4096) return false;
-        classes_ = classes;
+        ObjectStoreSettings settings;
+        std::uint32_t magic{},version{};
+        if (!r(magic)(version)(settings.classes).ok || magic!=house::magic("OSTO") ||
+            (version!=1 && version!=2) || settings.classes>4096) return false;
+        std::vector<ClassInstances> instances;
+        if (version==2) {
+            if (!settings.classes) return false;
+            settings.instance_classes.resize(settings.classes);
+            instances.resize(settings.classes);
+            std::uint64_t cells{};
+            for (std::uint32_t i=0;i<settings.classes;++i) {
+                auto& schema=settings.instance_classes[i];
+                auto& instance=instances[i];
+                if (!read_class(in,schema) || schema.object_class!=i || schema.bytes>house::Reader::kMaxCount) return false;
+                instance.port="class changes "+std::to_string(i);
+                for (std::uint32_t f=0;f<schema.fields.size();++f) {
+                    const auto& field=schema.fields[f];
+                    if (field.itemsize!=sizeof(std::int32_t) || field.name==object_texture_field ||
+                        field.name==object_texture_revision_field) continue;
+                    cells+=field.count;
+                    if (!field.count || cells>house::Reader::kMaxCount ||
+                        (!instance.fields.empty() && field.count!=instance.fields.front().values.size())) return false;
+                    instance.fields.push_back({f,field.offset,std::vector<std::int32_t>(field.count,unseen)});
+                }
+            }
+        }
+        discard_changes();
+        settings_=std::move(settings);
+        instances_=std::move(instances);
+        pending_query_.reset();
         return true;
     }
     const char* name_cstr() const noexcept override { return "Interior design"; }
     void initialize(const ToolInitContext&) override {}
-    void shutdown() override {}
+    void shutdown() override { discard_changes(); }
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 2; }
+    int32_t row_port_count() const override { return instances_.empty() ? 2 : 4+int32_t(instances_.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument,0.f,.3f,"class changes",sizeof(std::uint64_t)};
-        return {ToolPortKind::Return,1.f,.7f,"changes",sizeof(std::uint64_t)};
+        if (pin == 1) return {ToolPortKind::Return,1.f,.7f,"changes",sizeof(std::uint64_t)};
+        if (pin == 2) return {ToolPortKind::Argument,0.f,.45f,"instance query",sizeof(ObjectInstanceQuery)};
+        if (pin == 3) return {ToolPortKind::Return,1.f,.45f,"instance reply",sizeof(std::uint64_t)};
+        return {ToolPortKind::Argument,0.f,.55f,instances_[std::size_t(pin-4)].port.c_str(),sizeof(std::uint64_t)};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
         if (!context.row_ports) return;
         const auto& ports = *context.row_ports;
-        std::size_t used{};
+        const bool forward=!ports.connected || ports.connected(ports.host,1);
+        if (!forward) discard_changes();
         // Each class's announcement is the reference copy's next delta, in the order they came.
         while (!changes_.empty() && ports.can_publish(ports.host,1,1) &&
                ports.publish(ports.host,1,&changes_.front(),sizeof(std::uint64_t)))
-            changes_.erase(changes_.begin());
-        for (std::uint64_t handle{}; ports.consume(ports.host,0,&handle,sizeof(handle),&used);) {
-            if (used != sizeof(handle) || !handle) continue;
-            if (!changes_.empty() || !ports.can_publish(ports.host,1,1) || !ports.publish(ports.host,1,&handle,sizeof(handle)))
-                changes_.push_back(handle);
+            changes_.pop_front();
+        receive_changes(ports,0,forward);
+        for (std::uint32_t i=0;i<instances_.size();++i) {
+            const int pin=4+int(i);
+            if (!ports.carries || ports.carries(ports.host,pin,0)!=1) {
+                clear(instances_[i]);
+                continue;
+            }
+            receive_changes(ports,pin,forward,i);
+        }
+        if (instances_.empty()) return;
+        if (ports.connected && !ports.connected(ports.host,3)) { pending_query_.reset(); return; }
+        while (ports.can_publish(ports.host,3,1)) {
+            if (!pending_query_) {
+                ObjectInstanceQuery query;
+                std::size_t used{};
+                if (!ports.consume(ports.host,2,&query,sizeof(query),&used)) break;
+                if (used!=sizeof(query) || !query.ticket) continue;
+                pending_query_=query;
+            }
+            if (!reply(ports,context.object,pending_query_->ticket)) break;
+            pending_query_.reset();
         }
     }
 
 private:
-    std::uint32_t classes_{};
-    std::vector<std::uint64_t> changes_;
+    static constexpr auto unseen=std::numeric_limits<std::int32_t>::min();
+    struct OrdinalField {
+        std::uint32_t index{};
+        std::uint64_t offset{};
+        std::vector<std::int32_t> values;
+    };
+    struct ClassInstances { std::string port; std::vector<OrdinalField> fields; };
+
+    static void clear(ClassInstances& cls) {
+        for (auto& field : cls.fields) std::ranges::fill(field.values,unseen);
+    }
+
+    void discard_changes() {
+        for (auto handle : changes_) nodus_tensor_destroy(handle);
+        changes_.clear();
+    }
+
+    void receive_changes(const ToolRowPortAccess& ports,int pin,bool forward,std::optional<std::uint32_t> cls={}) {
+        std::size_t used{};
+        for (std::uint64_t handle{};ports.consume(ports.host,pin,&handle,sizeof(handle),&used);) {
+            if (used!=sizeof(handle) || !handle) continue;
+            if (cls && !instances_[*cls].fields.empty() && !observe(*cls,handle)) clear(instances_[*cls]);
+            if (!forward) nodus_tensor_destroy(handle);
+            else if (!changes_.empty() || !ports.can_publish(ports.host,1,1) ||
+                !ports.publish(ports.host,1,&handle,sizeof(handle))) changes_.push_back(handle);
+        }
+    }
+
+    bool observe(std::uint32_t cls,std::uint64_t handle) {
+        ObjectChanges header;
+        NodusTensorDesc desc{};
+        const auto bytes=settings_.instance_classes[cls].bytes;
+        if (nodus_tensor_describe(handle,&desc)!=NODUS_OK || desc.dtype!=NODUS_DTYPE_U8 || desc.rank!=1 ||
+            desc.total_bytes<sizeof(header) ||
+            nodus_tensor_read(handle,0,&header,sizeof(header))!=sizeof(header) || header.object_class!=cls ||
+            header.object_bytes!=bytes || header.entries>(desc.total_bytes-sizeof(header))/sizeof(ObjectRun) ||
+            desc.total_bytes>sizeof(header)+header.entries*sizeof(ObjectRun)+bytes) return false;
+        std::vector<std::uint8_t> record(desc.total_bytes);
+        if (nodus_tensor_read(handle,0,record.data(),record.size())!=std::int64_t(record.size())) return false;
+        std::size_t at=sizeof(header);
+        std::uint64_t previous_end{};
+        for (std::uint32_t i=0;i<header.entries;++i) {
+            ObjectRun run;
+            if (record.size()-at<sizeof(run)) return false;
+            std::memcpy(&run,record.data()+at,sizeof(run));
+            at+=sizeof(run);
+            if (run.offset<previous_end || run.offset>bytes || run.bytes>bytes-run.offset || run.bytes>record.size()-at)
+                return false;
+            previous_end=run.offset+run.bytes;
+            for (auto& field : instances_[cls].fields) {
+                const auto first=std::max(field.offset,run.offset);
+                const auto last=std::min(field.offset+field.values.size()*sizeof(std::int32_t),previous_end);
+                if (first>=last) continue;
+                if ((first-field.offset)%sizeof(std::int32_t) || (last-first)%sizeof(std::int32_t)) return false;
+                std::memcpy(field.values.data()+(first-field.offset)/sizeof(std::int32_t),
+                    record.data()+at+first-run.offset,last-first);
+            }
+            at+=std::size_t(run.bytes);
+        }
+        return at==record.size();
+    }
+
+    bool collect(const ToolTableObject* directory,std::vector<ObjectInstanceOrdinal>& result) const {
+        if (!directory || !directory->field || instances_.empty()) return false;
+        const auto column = [&](const char* name,std::uint64_t& count) -> const std::int32_t* {
+            const char* storage{};
+            const auto* data=directory->field(directory->host,name,&count,&storage);
+            return storage && std::string_view(storage)=="int32" ? static_cast<const std::int32_t*>(data) : nullptr;
+        };
+        std::uint64_t count{},columns{};
+        const auto* class_of=column("class",count);
+        const auto* column_of=column("column",columns);
+        if (!class_of || !column_of || !count || count!=columns) return false;
+        std::vector<std::vector<bool>> listed(instances_.size());
+        for (std::size_t i=0;i<instances_.size();++i)
+            if (!instances_[i].fields.empty()) listed[i].resize(instances_[i].fields.front().values.size());
+        for (std::uint64_t i=0;i<count;++i) {
+            const auto cls=std::uint32_t(class_of[i]), col=std::uint32_t(column_of[i]);
+            if (cls>=instances_.size() || column_of[i]<0) return false;
+            if (instances_[cls].fields.empty()) continue;
+            if (col>=listed[cls].size() || listed[cls][col]) return false;
+            listed[cls][col]=true;
+            const auto before=result.size();
+            for (const auto& field : instances_[cls].fields) {
+                const auto ordinal=field.values[col];
+                if (ordinal < -1) return false;
+                if (ordinal>=0) result.push_back({cls,col,field.index,ordinal});
+            }
+            if (before==result.size()) return false;
+        }
+        return !result.empty() && std::ranges::all_of(listed,[](const auto& cls) {
+            return std::ranges::all_of(cls,[](bool present) { return present; });
+        });
+    }
+
+    bool reply(const ToolRowPortAccess& ports,const ToolTableObject* directory,std::uint64_t ticket) const {
+        std::vector<ObjectInstanceOrdinal> entries;
+        const bool ready=collect(directory,entries);
+        if (!ready) entries.clear();
+        const ObjectInstanceReply header{ticket,std::uint32_t(ready),std::uint32_t(entries.size())};
+        std::vector<std::uint8_t> bytes(sizeof(header)+entries.size()*sizeof(ObjectInstanceOrdinal));
+        std::memcpy(bytes.data(),&header,sizeof(header));
+        if (!entries.empty()) std::memcpy(bytes.data()+sizeof(header),entries.data(),entries.size()*sizeof(ObjectInstanceOrdinal));
+        return publish_bytes(ports,3,bytes)!=0;
+    }
+
+    ObjectStoreSettings settings_;
+    std::vector<ClassInstances> instances_;
+    std::deque<std::uint64_t> changes_;
+    std::optional<ObjectInstanceQuery> pending_query_;
 };
 } // namespace
 

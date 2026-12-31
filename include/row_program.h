@@ -99,7 +99,8 @@ inline RowParcel parcel_of_version(const std::filesystem::path& repo, const std:
     if (!plugin_versions::run(git + "log -1 --format=%B " + version, &said) || !plugin_versions::run(git + "archive --format=tar " + version, &tar)) { why = "Git has no version " + version; return p; }
     const size_t at = said.find("Source: ");
     if (at == std::string::npos) { why = "the version names no source"; return p; }
-    std::string source = said.substr(at + 8, said.find_first_of("\r\n", at) - at - 8);
+    const std::string source = said.substr(at + 8, said.find_first_of("\r\n", at) - at - 8);
+    const std::string external_source = plugin_versions::external_archive_path(source);
     for (size_t i = 0; i + 512 <= tar.size();) {
         const char* h = tar.data() + i;
         if (!h[0]) break;
@@ -110,8 +111,10 @@ inline RowParcel parcel_of_version(const std::filesystem::path& repo, const std:
         if (h[156] == '0' || !h[156]) {
             std::string text = tar.substr(i + 512, n);
             text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
-            // The main source is the file the recorded path ends in; the longest such name is the one meant.
-            if (source.size() > name.size() && source.compare(source.size() - name.size(), name.size(), name) == 0 && source[source.size() - name.size() - 1] == '/' && name.size() > p.main.size()) p.main = name;
+            // Prefer the full external record to any checkout-relative suffix.
+            const bool source_suffix = source.size() > name.size() && source.ends_with(name) && source[source.size() - name.size() - 1] == '/';
+            if (name == external_source || (p.main != external_source && name.size() > p.main.size() && (name == source || source_suffix)))
+                p.main = name;
             p.files[name] = std::move(text);
         }
         i += 512 + (n + 511) / 512 * 512;

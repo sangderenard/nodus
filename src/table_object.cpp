@@ -55,7 +55,8 @@ bool parse_table_class(const std::string& text, TableClass* out, std::string* er
             header = true;
         } else if (tag == "class") {
             std::string rest;
-            if (named || !(ss >> cls.identity) || ss >> rest) return refuse(number, "expected one class <identity>");
+            if (named || !(ss >> std::quoted(cls.identity)) || cls.identity.empty() || ss >> rest)
+                return refuse(number, "expected one class <identity>");
             named = true;
         } else if (tag == "field") {
             TableClassField f;
@@ -84,7 +85,10 @@ bool parse_table_class(const std::string& text, TableClass* out, std::string* er
 
 std::string serialize_table_class(const TableClass& cls) {
     std::ostringstream o;
-    o << "nodus.table-class.v1\nclass " << cls.identity << "\n";
+    o << "nodus.table-class.v1\nclass ";
+    if (cls.identity.find_first_of(" \t\"\\") != std::string::npos) o << std::quoted(cls.identity);
+    else o << cls.identity;
+    o << "\n";
     // A name with whitespace or a quote is written quoted; any other is written as it is.
     for (const auto& f : cls.fields) {
         o << "field ";

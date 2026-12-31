@@ -19,6 +19,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from house_remote import DECISION, PAGE_SIZE, RESULT, PLAYBACK_PRESENTED, PLAYBACK_TRIGGER, PLAYBACK_EVENT, OBJECT_REQUEST, HAL_ORDER, HAL_REPLY, GEOMETRY_HEADER, BROWSER_PREVIEW_JOIN, BROWSER_PREVIEW_GRANT, BROWSER_PREVIEW_PROGRAM, decode_browser_preview_grant, GeometryDelivery, GraphTransport, DataPort, decode_page, decode_result, handler_for, map_identities, archived_route, native_belongings, native_map_state
 import house_remote
+from house_text_terminal import PROGRESS, replies
 from portal_catalog import load_portal_catalog
 from http.server import ThreadingHTTPServer
 
@@ -51,6 +52,96 @@ class TransportFixture:
 
 
 class RemoteTransportTest(unittest.TestCase):
+    def test_text_gateway_is_capability_gated_and_rejects_cross_origin_commands(self):
+        fixture = TransportFixture(None, None)
+        for terminal in (None, house_remote.TextTerminal(18761)):
+            with tempfile.TemporaryDirectory() as folder:
+                server = ThreadingHTTPServer(("127.0.0.1", 0),
+                    handler_for(fixture, Path(folder), text_terminal=terminal))
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                try:
+                    connection.request("GET", "/api/play")
+                    response = connection.getresponse()
+                    self.assertEqual(json.loads(response.read()), {"shaders": False, "text": terminal is not None})
+                    connection.request("POST", "/api/play/text", body='{"command":"look"}',
+                        headers={"Content-Type":"application/json", "Origin":"https://unrelated.example"})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 404 if terminal is None else 403)
+                    response.read()
+                finally:
+                    connection.close()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join()
+
+    def test_text_terminal_preserves_native_progress_and_final_reply(self):
+        reader, writer = socket.socketpair()
+        with reader, writer:
+            for ticket, text in ((7 | PROGRESS, b"Waiting for narration."), (7, b"You face the terminal.")):
+                writer.sendall(struct.pack("<QQ16384s", 16392, ticket, text))
+            self.assertEqual(list(replies(reader, 7)), [
+                {"text": "Waiting for narration.", "done": False},
+                {"text": "You face the terminal.", "done": True},
+            ])
+
+    def test_open_slots_come_from_the_keyed_native_map(self):
+        def packet(occupied):
+            values = [0.] * (14 + 4 * 7)
+            values[3], values[12], values[13] = occupied, 4., 2.
+            values.extend([float(0x31434d48), 1., 0.])
+            return struct.pack("<8sIIIIQQ", b"NFRM001\0", 2, 1, 0, 0, len(values) * 8, len(values)) + \
+                struct.pack(f"<{len(values)}d", *values)
+
+        self.assertEqual(house_remote.native_new_player_slots({"playback_events": None}, packet(1.)), 3)
+        self.assertEqual(house_remote.native_new_player_slots({"playback_events": None}, packet(4.)), 0)
+        self.assertIsNone(house_remote.native_new_player_slots({}, packet(1.)))
+
+    def test_no_fitted_seat_is_offered_without_a_portal(self):
+        import hashlib
+        fixture = TransportFixture(None, None)
+        fixture.ports["playback_events"] = SimpleNamespace(socket=object())
+        fixture.geometry_delivery = SimpleNamespace(packets=[b"geometry"])
+        fixture.browser_actor_sessions = {}
+        state = [0.] * (14 + 16 * 69)
+        state[3], state[12], state[13] = 1., 16., 64.
+        state.extend([float(0x31434d48), 2., 0., 8., 4.])
+        fixture.map_state_packet = (
+            struct.pack("<8sIIIIQQ", b"NFRM001\0", 2, 1, 0, 0, len(state)*8, len(state))
+            + struct.pack(f"<{len(state)}d", *state)
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            server = ThreadingHTTPServer(("127.0.0.1", 0),
+                handler_for(fixture, Path(folder), True))
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            client = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            try:
+                client.request("GET", "/api/play")
+                reply = client.getresponse()
+                offer = json.loads(reply.read())
+                self.assertEqual((offer["public_slots"], offer["reserved_slots"]), (0,0))
+                credential = "01"*32
+                identity = "web-live-"+hashlib.sha256(bytes.fromhex(credential)).hexdigest()[:32]
+                request = {"identity": identity, "credential": credential}
+                for extra, headers, status in (
+                    ({"guest": True}, {}, 403),
+                    ({"reserve": True}, {}, 403),
+                    ({"reserve": True}, {"Cookie":"test-account=valid"}, 403),
+                ):
+                    client.request("POST", "/api/live/join", json.dumps(request | extra), headers)
+                    reply = client.getresponse()
+                    self.assertEqual(reply.status,status)
+                    reply.read()
+                packets = [struct.unpack_from("<Q", raw, 120)[0] for port, raw in fixture.published
+                           if port == "playback_events"]
+                self.assertEqual(packets,[])
+            finally:
+                client.close()
+                server.shutdown()
+                server.server_close()
+
     def test_native_actor_health_is_a_public_observation(self):
         fixture=TransportFixture({"room":3,"exits":[]},decode_result(RESULT.pack(71,3,9,1,1,71,2,2,1,3,1)))
         fixture.ports["avatar_health"]=None
@@ -147,8 +238,9 @@ class RemoteTransportTest(unittest.TestCase):
         fixture.geometry_delivery=GeometryDelivery()
         fixture.live_camera=lambda session,identity:GraphTransport.live_camera(
             SimpleNamespace(live_cameras=native_map_state(fixture.map_state_packet)[1] or {}),session,identity)
+        inspector = SimpleNamespace(latest=lambda: (gzip.compress(b'{"id":"admitted-graph"}'), "1"))
         with tempfile.TemporaryDirectory() as folder:
-            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),True))
+            server=ThreadingHTTPServer(("127.0.0.1",0),handler_for(fixture,Path(folder),True,inspector=inspector))
             thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
             connection=http.client.HTTPConnection("127.0.0.1",server.server_port)
             def post(path,body):
@@ -157,9 +249,10 @@ class RemoteTransportTest(unittest.TestCase):
                 connection.request("GET","/api/decisions");reply=connection.getresponse();self.assertTrue(json.loads(reply.read())["browser_live"])
                 body={"identity":identity,"credential":credential}
                 self.assertEqual(post("/api/live/join",dict(body,credential="02"*32))[0],403)
+                self.assertEqual(post("/api/live/join",dict(body,graph="other-graph"))[0],409)
                 self.assertEqual(post("/api/render/volunteer",dict(body,mode=1))[0],400)
                 self.assertFalse(fixture.published)
-                status,result=post("/api/live/join",body);self.assertEqual(status,202)
+                status,result=post("/api/live/join",dict(body,graph="admitted-graph"));self.assertEqual(status,202)
                 request_id=int(result["session"])
                 port,packet=fixture.published.pop();self.assertEqual(port,"playback_events")
                 self.assertEqual(PLAYBACK_EVENT.unpack(packet)[:7],(3,0,0,2**64-1,0.,0.,0.))

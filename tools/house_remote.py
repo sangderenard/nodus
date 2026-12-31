@@ -9,6 +9,7 @@ import argparse
 import base64
 import functools
 import gzip
+import http.client
 import json
 import math
 import os
@@ -28,6 +29,7 @@ import threading
 import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from house_play_identity import Player, Portal
 
 import house_graph
 import house_objects
@@ -35,15 +37,17 @@ import house_photos
 import house_kits
 import house_rows
 import house_live_socket
+from house_text_terminal import TextTerminal, TerminalBusy
 from portal_catalog import load_portal_catalog
 
 
 REQUEST = struct.Struct("<QiiQ")
 AVATAR_HEALTH = struct.Struct("<QddII")
 MAP_STATE_HEADER = struct.Struct("<8sIIIIQQ")
+MAP_GUEST_FLAG = 16
 
 
-def native_map_state(packet):
+def native_map_state(packet, *, seats=False):
     """Decode the native map roster and optional admitted-camera observations."""
     if packet is None or len(packet) < MAP_STATE_HEADER.size + 14 * 8:
         return None
@@ -72,22 +76,43 @@ def native_map_state(packet):
         room,flags=value(at+1),value(at)
         feet=[value(at+i) for i in (2,3,4)]
         if identity and room.is_integer() and flags.is_integer() and all(math.isfinite(x) for x in feet):
-            roster[actor]={"identity":identity,"actor_slot":actor,"room":int(room),"flags":int(flags),"feet":feet}
-    cameras=None
+            roster[actor]={"identity":identity,"actor_slot":actor,"room":int(room),"flags":int(flags),
+                           "guest":bool(int(flags) & MAP_GUEST_FLAG),"feet":feet}
+    cameras=admissions=None
     if values!=end:
-        if values<end+3 or value(end)!=0x31434d48 or value(end+1)!=1:return None
+        if values<end+3 or value(end)!=0x31434d48 or value(end+1) not in (1,2,3):return None
         records=value(end+2)
-        if not records.is_integer() or not 0<=records<=count or values!=end+3+int(records)*10:return None
+        header={1:3,2:5,3:6}[value(end+1)]
+        if values<end+header or not records.is_integer() or not 0<=records<=count:return None
+        if header>=5 and not all(value(end+i).is_integer() and 0<=value(end+i)<=capacity for i in (3,4)):return None
+        if header==6:
+            active=value(end+5)
+            if not active.is_integer() or not 0<=active<=count:return None
+            if values!=end+header+int(active)*3+int(records)*10:return None
+            admissions={}
+            slots=set()
+            for index in range(int(active)):
+                at=end+header+index*3
+                actor,lo,hi=[value(at+i) for i in range(3)]
+                if (not all(n.is_integer() for n in (actor,lo,hi)) or actor not in roster or
+                        actor in slots or not (0<=lo<2**32 and 0<=hi<2**32)):return None
+                session=int(lo)|(int(hi)<<32)
+                if not session or session in admissions:return None
+                slots.add(actor)
+                admissions[session]=roster[int(actor)]
+            header+=int(active)*3
+        if values!=end+header+int(records)*10:return None
         cameras={}
         for index in range(int(records)):
-            at=end+3+index*10
+            at=end+header+index*10
             actor,lo,hi,keyed=[value(at+i) for i in range(4)]
             if not all(x.is_integer() for x in (actor,lo,hi,keyed)) or actor not in roster or not (0<=lo<2**32 and 0<=hi<2**32) or keyed!=1:return None
             session=int(lo)|(int(hi)<<32)
             eye=[value(at+i) for i in range(4,7)];direction=[value(at+i) for i in range(7,10)]
             if not session or session in cameras or not all(math.isfinite(x) for x in eye+direction) or abs(math.hypot(*direction)-1.)>1e-6:return None
+            if admissions is not None and admissions.get(session)!=roster[int(actor)]:return None
             cameras[session]={**roster[int(actor)],"eye":eye,"direction":direction,"keyed":int(keyed)}
-    return roster,cameras
+    return roster,admissions if seats else cameras
 
 
 def native_belongings(packet):
@@ -152,8 +177,47 @@ def native_live_available(ports, map_packet=None):
     # The prior canvas advertises keyed actors through its versioned browser
     # join declaration. New canvases expose the direct camera observation.
     state=native_map_state(map_packet)
-    return "playback_events" in ports and ((state is not None and state[1] is not None) or
+    return ("playback_events" in ports or "player_control_event" in ports) and ((state is not None and state[1] is not None) or
         "live_actor_camera" in ports or getattr(ports.get("browser_preview_join"),"size",0)==BROWSER_LIVE_JOIN.size)
+
+
+def native_new_player_slots(ports, map_packet):
+    """Free slots for new identities, from the machine that admits live players."""
+    state = native_map_state(map_packet)
+    if state is None or state[1] is None or "playback_events" not in ports:
+        return None
+    occupied = struct.unpack_from("<d", map_packet, MAP_STATE_HEADER.size + 3 * 8)[0]
+    capacity = struct.unpack_from("<d", map_packet, MAP_STATE_HEADER.size + 12 * 8)[0]
+    return int(capacity - occupied)
+
+
+def native_player_seat_pools(ports, packet):
+    if "playback_events" not in ports and "player_control_event" not in ports:
+        return None
+    state = native_map_state(packet)
+    if state is None or state[1] is None:
+        return None
+    offset = MAP_STATE_HEADER.size
+    capacity, identity_bytes = struct.unpack_from("<2d", packet, offset + 12 * 8)
+    trailer = offset + (14 + int(capacity) * (5 + int(identity_bytes))) * 8
+    version, = struct.unpack_from("<d", packet, trailer + 8)
+    if version not in (2,3):
+        return None
+    public, reserved = struct.unpack_from("<2d", packet, trailer + 24)
+    return int(public), int(reserved)
+
+
+def gateway_graph_id(inspector):
+    if inspector is not None:
+        try:
+            body, _ = inspector.latest()
+            if body is not None:
+                graph_id = json.loads(gzip.decompress(body)).get("id")
+                if isinstance(graph_id, str) and graph_id:
+                    return graph_id
+        except (OSError, EOFError, ValueError, AttributeError):
+            pass
+    return None
 
 
 def actor_capability(identity, credential):
@@ -187,6 +251,8 @@ VCR_RECEIPT = struct.Struct("<QQIIII")
 PLAYBACK_PRESENTED = struct.Struct("<QQ3d64s")
 PLAYBACK_TRIGGER = struct.Struct("<QQ3d64s32s")
 PLAYBACK_EVENT = struct.Struct("<IIQQ3d64s32s")
+PLAYER_MODE = struct.Struct("<Q64sq6dQQQ")   # MapPlaybackEvent carrying MapLiveMode
+PLAYER_INPUT = struct.Struct("<Q64s8dQ8x")   # MapPlaybackEvent carrying KeyedActorControl
 DECISION = struct.Struct("<iiI44s")
 PAGE_SIZE = 52 + 32 * DECISION.size
 ROOM_QUERY = struct.Struct("<QiI")
@@ -507,6 +573,7 @@ class GraphTransport:
         self.environment_state_packet = None
         self.phong_panel = None
         self.belongings, self.belongings_asked = {}, None
+        self.player_state_asked = None
         self.sky_pictures, self.sky_serial = {}, 0
         self.avatar_health = {}
         self.browser_preview_grants = {}
@@ -533,7 +600,12 @@ class GraphTransport:
             return
         ports={entry["name"]:DataPort(entry) for entry in declarations}
         missing={"remote_decision","remote_result","journey_decisions","room_decision_query","room_decision_answer"}-ports.keys()
-        if missing:raise RuntimeError(f"Native data dish lacks ports {sorted(missing)}")
+        if "player_control_event" in ports:
+            mode=ports["player_control_event"]
+            state=ports.get("data_map_state")
+            if mode.outgoing or mode.size!=PLAYER_MODE.size or not state or not state.outgoing:
+                raise RuntimeError("Player machine needs its event input and network state output")
+        elif missing:raise RuntimeError(f"Native data dish lacks ports {sorted(missing)}")
         self.ports=ports
 
     def recording_route(self,ticket):
@@ -670,6 +742,15 @@ class GraphTransport:
                 asked=tuple(self.ports[key].socket if key in self.ports else None for key in ("data_belongings","belongings_ask"))
                 if None not in asked and asked!=self.belongings_asked and self.publish("belongings_ask",struct.pack("<4q",0,0,11,0)):
                     self.belongings_asked=asked
+                if "data_map_state" in self.ports and not self.ports["data_map_state"].received_this_connection:
+                    self.map_state_packet=None
+                    self.live_cameras.clear()
+                    if "player_control_event" in self.ports:
+                        pair = (self.ports["player_control_event"].socket, self.ports["data_map_state"].socket)
+                        if None not in pair and self.player_state_asked != pair:
+                            # MapPlaybackEvent::network_request. Never synthesize a seat offer.
+                            if self.publish("player_control_event", struct.pack("<Q", 6) + bytes(PLAYER_MODE.size-8)):
+                                self.player_state_asked = pair
                 map_state=None
                 while (packet:=self.consume("data_map_state")) is not None:
                     self.map_state_packet=map_state=packet
@@ -821,7 +902,96 @@ class GraphTransport:
         self.wake.close()
 
 
-def handler_for(transport, recordings, public_game=False, inspector=None, map_path=None):
+def player_event_port(ports):
+    return "player_control_event" if "player_control_event" in ports else "playback_events"
+
+
+def held_player_session(admissions, identity, reserved):
+    """A stored actor can retain inventory without occupying a live seat."""
+    return next((sid for sid, seat in admissions.items()
+                 if seat["identity"] == identity.decode() and seat["guest"] == (not reserved)), None)
+
+
+def rejoin_offers(portal, headers, graph, admissions, owners):
+    """Show only the caller's existing native seat, without changing the machine's open counts.
+
+    Ordinary graph polls use the previously verified cookie fingerprint. If the
+    gateway restarted, revalidate a cookie against Meowdoku for unclaimed seats.
+    This is only visibility. Join always verifies the live credential again.
+    """
+    offers = {}
+    unclaimed = set()
+    for sid, seat in admissions.items():
+        reserved = not seat["guest"]
+        owner = owners.get(seat["identity"].encode())
+        if not owner or owner[1] != sid or not isinstance(owner[0], Player) or owner[0].graph != graph:
+            unclaimed.add(reserved)
+        elif owner[0].reserved == reserved and owner[0].matches(headers):
+            offers["reserved_rejoin" if reserved else "public_rejoin"] = True
+    for reserved in unclaimed:
+        key = "reserved_rejoin" if reserved else "public_rejoin"
+        if key not in offers:
+            player = portal.verify(headers, reserved, graph)
+            if player and held_player_session(admissions, player.identity, reserved):
+                offers[key] = True
+    return offers
+
+
+def admitted_player(transport, session, headers):
+    """A live seat receipt from the machine. A queued entry alone confers no access."""
+    state = native_map_state(getattr(transport, "map_state_packet", None), seats=True)
+    if not state or state[1] is None:
+        return None
+    seat = state[1].get(session)
+    if seat is None:
+        return None
+    identity = seat["identity"].encode()
+    owner = transport.browser_actor_sessions.get(identity)
+    if (not owner or owner[1] != session or not isinstance(owner[0], Player)
+            or not owner[0].matches(headers) or owner[0].reserved == seat["guest"]):
+        return None
+    return {**seat, "graph": owner[0].graph, "session": str(session)}
+
+
+def handler_for(transport, recordings, public_game=False, inspector=None, map_path=None,
+                text_terminal=None, portal=None, graph_port=None):
+    # Only the configured, installed player build is public. Never resolve a
+    # path supplied by the browser or expose a row cache or the source tree.
+    player_assets = {}
+    override = os.environ.get("NODUS_PLAYER_WASM_ROOT")
+    root = Path(override) if override else Path(__file__).resolve().parents[1] / "build" / "web_headless"
+    if portal and (override or root.is_dir()):
+        for name in ("shell.mjs", "worker.mjs", "nodus_headless.mjs", "nodus_headless.wasm"):
+            asset = root / name
+            if not asset.is_file() or not asset.stat().st_size:
+                raise ValueError(f"Missing browser Nodus product {name}")
+            player_assets["/web_headless/" + name] = asset
+
+    def current_graph():
+        if graph_port is None:
+            return gateway_graph_id(inspector), []
+        # This loopback listener belongs to the same launch as the device ports.
+        # Read it outside the FIFO lock. A missing peer must never be advertised.
+        conn = http.client.HTTPConnection("127.0.0.1", graph_port, timeout=2)
+        try:
+            conn.request("GET", "/api/graph")
+            response = conn.getresponse()
+            if response.status != 200:
+                return None, []
+            graph = json.loads(response.read(16 * 1024 * 1024))
+            graph_id = graph.get("id")
+            if not isinstance(graph_id, str) or not graph_id:
+                return None, []
+            links = [link["connection"] for link in graph.get("connections", [])
+                     if re.fullmatch("[0-9a-f]{16,128}", link.get("connection", ""))
+                     and int(link["connection"],16)]
+            return graph_id, links
+        except (http.client.HTTPException, OSError, ValueError, TypeError, AttributeError):
+            return None, []
+        finally:
+            conn.close()
+
+
     ffmpeg = os.environ.get("NODUS_VCR_FFMPEG") or shutil.which("ffmpeg")
     decode_lock = threading.Lock()
 
@@ -965,6 +1135,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
             body = json.dumps(data).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
@@ -983,6 +1154,99 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 self.json(403, {"error": "Only the house's own machine may do this"})
                 return False
             return True
+
+        def owns(self,owner,body):
+            if isinstance(owner[0], Player):
+                return "credential" not in body and owner[0].matches(self.headers)
+            return (not portal and isinstance(body.get("credential"),str)
+                    and secrets.compare_digest(owner[0],body["credential"]))
+
+        def text_command(self):
+            if text_terminal is None:
+                return self.json(404, {"error": "This instance has no text terminal"})
+            # The enabled gateway grants its terminal to this play page.
+            origin = self.headers.get("Origin")
+            host = self.headers.get("Host")
+            if portal and not portal.same_origin(self.headers):
+                return self.json(403, {"error": "Same-origin HTTPS required"})
+            if not portal and (self.headers.get("Sec-Fetch-Site") == "cross-site" or
+                               (origin is not None and origin not in (f"https://{host}", f"http://{host}"))):
+                return self.json(403, {"error": "Same-origin request required"})
+            if self.headers.get_content_type() != "application/json":
+                return self.json(415, {"error": "JSON only"})
+            try:
+                lengths = self.headers.get_all("Content-Length", [])
+                if self.headers.get("Transfer-Encoding") or len(lengths) != 1 or not 0 < int(lengths[0]) <= 2048:
+                    self.close_connection = True
+                    raise ValueError
+                length = int(lengths[0])
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict) or not isinstance(body.get("command"), str):
+                    raise ValueError
+            except (ValueError, UnicodeError):
+                return self.json(400, {"error": "Expected a text command"})
+            started = False
+            try:
+                arguments = {}
+                if getattr(text_terminal, "seated", False):
+                    if portal is None or not portal.same_origin(self.headers) or set(body) != {"command", "session"}:
+                        return self.json(403, {"error": "An admitted text seat is required"})
+                    if not isinstance(body["session"], str) or not re.fullmatch("[1-9][0-9]{0,18}", body["session"]):
+                        return self.json(400, {"error": "Invalid player session"})
+                    session = int(body["session"])
+                    with transport.lock:
+                        seat = admitted_player(transport, session, self.headers)
+                    if not seat or seat["graph"] != current_graph()[0]:
+                        return self.json(403, {"error": "This is not your active seat"})
+                    arguments["player"] = (seat["identity"].encode(), session)
+                    if getattr(text_terminal, "safe", None) is not None:
+                        keys = self.headers.get_all("Idempotency-Key", [])
+                        if keys and (len(keys) != 1 or not re.fullmatch(r"[a-zA-Z0-9_-]{16,64}", keys[0])):
+                            return self.json(400, {"error": "Invalid purchase turn ID"})
+
+                        def authorize(identity, number):
+                            with transport.lock:
+                                current = admitted_player(transport, number, self.headers)
+                            # This capability goes only to the rack-mounted Safe.
+                            # Re-read the machine's role when the original order arrives.
+                            return (number == session and current is not None
+                                    and current.get("guest") is False and seat.get("guest") is False
+                                    and current["identity"] == identity == seat["identity"]
+                                    and current["graph"] == seat["graph"] == current_graph()[0])
+
+                        arguments.update(authorize=authorize, turn=keys[0] if keys else None)
+                elif "session" in body:
+                    return self.json(409, {"error": "This terminal cannot address a player"})
+                with text_terminal.command(body["command"], **arguments) as events:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/x-ndjson")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.close_connection = True
+                    started = True
+                    for event in events:
+                        self.wfile.write(json.dumps(event).encode() + b"\n")
+                        self.wfile.flush()
+            except TerminalBusy as error:
+                return self.json(409, {"error": str(error)})
+            except ValueError as error:
+                if not started:
+                    return self.json(400, {"error": str(error)})
+                try:
+                    self.wfile.write(b'{"error":"Invalid native adventure reply"}\n')
+                except OSError:
+                    pass
+            except (BrokenPipeError, ConnectionResetError):
+                if not started:
+                    return self.json(503, {"error": "The native text terminal is unavailable"})
+            except OSError:
+                if not started:
+                    return self.json(503, {"error": "The native text terminal is unavailable"})
+                try:
+                    self.wfile.write(b'{"error":"Connection to the native adventure ended"}\n')
+                except OSError:
+                    pass
 
         def file_range(self, path, size, content_type, description):
             first, last = 0, size - 1
@@ -1012,6 +1276,8 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     remaining -= len(block)
 
         def do_POST(self):
+            if self.path == "/api/play/text":
+                return self.text_command()
             if not self.allowed():
                 return
             if self.path=="/api/graph/row":
@@ -1020,12 +1286,21 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 return house_kits.change(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
             if self.path=="/api/graph/contract":
                 return house_graph.change(self, inspector) if inspector else self.json(404, {"error": "No graph report here"})
-            if self.path=="/api/live/join":
+            if portal and self.path.startswith("/api/live/") and not portal.same_origin(self.headers):
+                return self.json(403, {"error": "Same-origin HTTPS required"})
+            if self.path in ("/api/live/join", "/api/live/identity"):
                 try:
                     length=int(self.headers.get("Content-Length","0"))
                     if not 0<length<=1024:raise ValueError()
-                    body=json.loads(self.rfile.read(length));identity=body["identity"].encode("utf-8")
-                    credential=body["credential"]
+                    body=json.loads(self.rfile.read(length))
+                    if not isinstance(body,dict) or any(type(body.get(k, False)) is not bool for k in ("guest","reserve")):
+                        raise ValueError()
+                    if body.get("guest") and body.get("reserve"):raise ValueError()
+                    if portal and set(body)-{"graph","guest","reserve","ticket","ordinal","direction"}:
+                        raise ValueError()
+                    expected_graph=body.get("graph")
+                    if expected_graph is not None and (not isinstance(expected_graph,str) or not expected_graph or len(expected_graph)>512):
+                        raise ValueError()
                     ticket=body.get("ticket",0);ordinal=body.get("ordinal");direction=body.get("direction",[0.,0.,0.])
                     if type(ticket)!=int or not 0<=ticket<2**53 or (ordinal is not None and (type(ordinal)!=int or not 0<=ordinal<2**53)):
                         raise ValueError()
@@ -1034,22 +1309,72 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     if not ticket and ordinal is not None:raise ValueError()
                 except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
                     return self.json(400,{"error":"Invalid live player enrollment"})
-                if not actor_capability(identity,credential):return self.json(403,{"error":"Invalid actor capability"})
+                graph = current_graph()[0]
+                if expected_graph is not None and graph != expected_graph:
+                    return self.json(409,{"error":"The player gateway no longer serves this graph"})
+                wants_reserved = body.get("reserve") is True
+                if portal:
+                    if not graph:
+                        return self.json(503, {"error": "No live player graph"})
+                    credential = portal.verify(self.headers, wants_reserved, graph)
+                    if not credential:
+                        return self.json(403, {"error": "A signed-in account is required" if wants_reserved else "Guest cookie required"})
+                    identity = credential.identity
+                    if self.path == "/api/live/identity":
+                        return self.json(200, {"identity": identity.decode(), "graph": graph})
+                    if current_graph()[0] != graph:
+                        return self.json(409, {"error": "The player graph changed during admission"})
+                else:
+                    # Compatibility for older, unfitted local canvases only.
+                    if wants_reserved or body.get("guest") or self.path != "/api/live/join":
+                        return self.json(403, {"error": "The Meowdoku player portal is unavailable"})
+                    identity=str(body.get("identity","")).encode()
+                    credential=body.get("credential")
+                    if not actor_capability(identity,credential):
+                        return self.json(403,{"error":"Invalid actor capability"})
                 if ticket and not recording_route(ticket)[0]:return self.json(409,{"error":"Recorded route belongs to a different map layout"})
                 with transport.lock:
-                    if not native_live_available(getattr(transport,"ports",{}),getattr(transport,"map_state_packet",None)):
+                    ports = getattr(transport, "ports", {})
+                    map_packet = getattr(transport, "map_state_packet", None)
+                    if not native_live_available(ports, map_packet):
                         return self.json(404,{"error":"Native live browser unavailable"})
                     owners=transport.browser_actor_sessions
                     owner=owners.get(identity)
-                    if owner is not None and not secrets.compare_digest(owner[0],credential):return self.json(403,{"error":"Actor capability mismatch"})
-                    # An identical capability may retry after a network reconnect.
-                    # Keep its native session so an already admitted seat cannot
-                    # be stranded by a second, different session identifier.
-                    session=owner[1] if owner else (int.from_bytes(hashlib.sha256(b"Nodus live session\0"+bytes.fromhex(credential)).digest()[:8],"little") & (2**63-1)) or 1
-                    packet=PLAYBACK_EVENT.pack(3,0,ticket,2**64-1 if ordinal is None else ordinal,*direction,identity,struct.pack("<Q",session))
-                    if not transport.publish("playback_events",packet):return self.json(503,{"error":"Native player FIFO unavailable"})
+                    if not portal and owner is not None and not secrets.compare_digest(owner[0],credential):
+                        return self.json(403,{"error":"Actor capability mismatch"})
+                    pools = native_player_seat_pools(ports, map_packet)
+                    if pools is not None and portal is None:
+                        return self.json(503, {"error": "The fitted player machine requires Meowdoku"})
+                    guest = not wants_reserved and (pools is not None or body.get("guest") is True)
+                    if (guest or wants_reserved) and pools is None:
+                        return self.json(409, {"error": "This player machine has no matching seat offer"})
+                    held = None
+                    if portal:
+                        state=native_map_state(map_packet, seats=True)
+                        current=state[1] if state and state[1] is not None else {}
+                        held=held_player_session(current, identity, not guest)
+                    if pools is not None:
+                        if pools[int(wants_reserved)] == 0 and held is None:
+                            return self.json(409, {"error": "The native player machine has no open slots"})
+                    elif native_new_player_slots(ports, map_packet) == 0:
+                        roster, _ = native_map_state(map_packet)
+                        if not any(actor["identity"].encode("utf-8") == identity for actor in roster.values()):
+                            return self.json(409, {"error": "The native player machine has no open slots"})
+                    seat_kind = 2 if wants_reserved else 1 if guest else 0
+                    if portal:
+                        # A gateway restart must not strand an actor held by the machine.
+                        session=held or (owner[1] if owner else secrets.randbelow(2**63-1)+1)
+                    else:
+                        session=owner[1] if owner else (int.from_bytes(hashlib.sha256(b"Nodus live session\0"+bytes.fromhex(credential)).digest()[:8],"little") & (2**63-1)) or 1
+                    port=player_event_port(ports)
+                    if port=="player_control_event":
+                        if ticket or not pools:return self.json(409,{"error":"This seat has no playback device"})
+                        packet=PLAYER_MODE.pack(3,identity,-1,*([0.]*6),session,0,seat_kind)
+                    else:
+                        packet=PLAYBACK_EVENT.pack(3,0,ticket,2**64-1 if ordinal is None else ordinal,*direction,identity,struct.pack("<QQ",session,seat_kind))
+                    if not transport.publish(port,packet):return self.json(503,{"error":"Native player FIFO unavailable"})
                     owners[identity]=(credential,session)
-                return self.json(202,{"accepted":True,"session":str(session)})
+                return self.json(202,{"accepted":True,"session":str(session),"identity":identity.decode()})
             if self.path=="/api/render/volunteer":
                 try:
                     length=int(self.headers.get("Content-Length","0"))
@@ -1082,7 +1407,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     length=int(self.headers.get("Content-Length","0"))
                     if not 0<length<=1024:raise ValueError()
                     body=json.loads(self.rfile.read(length));identity=body["identity"].encode("utf-8")
-                    session=int(body["session"]);credential=body["credential"]
+                    session=int(body["session"]);credential=body.get("credential")
                     if not 0<session<2**63 or not re.fullmatch(rb"web-[A-Za-z0-9_-]+",identity) or len(identity)>=64:raise ValueError()
                     if self.path.endswith("/control"):
                         control=body["control"]
@@ -1098,8 +1423,16 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     return self.json(400,{"error":"Invalid live player event"})
                 with transport.lock:
                     owner=getattr(transport,"browser_actor_sessions",{}).get(identity)
-                    if owner is None or owner[1]!=session or not isinstance(credential,str) or not secrets.compare_digest(owner[0],credential):return self.json(403,{"error":"Actor capability mismatch"})
-                    if "playback_events" not in transport.ports or not transport.publish("playback_events",packet):return self.json(503,{"error":"Native player FIFO unavailable"})
+                    if owner is None or owner[1]!=session or not self.owns(owner,body):
+                        return self.json(403,{"error":"Actor capability mismatch"})
+                    port=player_event_port(transport.ports)
+                    if port=="player_control_event":
+                        if ticket:return self.json(409,{"error":"This player has no recorder"})
+                        packet=(PLAYER_INPUT.pack(4,identity,*control,session) if ticket is None else
+                                PLAYER_MODE.pack(5,identity,-1,*([0.]*6),session,0,0))
+                    if port not in transport.ports or not transport.publish(port,packet):return self.json(503,{"error":"Native player FIFO unavailable"})
+                    if portal and ticket is not None:
+                        transport.browser_actor_sessions.pop(identity,None)
                     if ticket:transport.results[ticket]=None
                 return self.json(202,{"accepted":True,**({"result":f"/api/results/{ticket}"} if ticket else {})})
             if self.path=="/mcp/hal":
@@ -1199,7 +1532,13 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                         len(direction) != 3 or any(type(x) not in (float, int) or not math.isfinite(x) for x in direction) or
                         abs(math.hypot(*direction)-1.) > 1e-6):
                         raise ValueError("Invalid playback presentation")
-                    if identity.startswith(b"web-live-"):
+                    if portal:
+                        if not portal.same_origin(self.headers) or "credential" in frame:
+                            return self.json(403, {"error": "Same-origin player required"})
+                        player=portal.verify(self.headers,frame.get("reserve") is True,current_graph()[0])
+                        if not player or player.identity!=identity:
+                            return self.json(403,{"error":"Invalid player identity"})
+                    elif identity.startswith(b"web-live-"):
                         credential=frame.get("credential","")
                         if not isinstance(credential,str) or not re.fullmatch(r"[0-9a-f]{64}",credential) or identity!=b"web-live-"+hashlib.sha256(bytes.fromhex(credential)).hexdigest()[:32].encode("ascii"):return self.json(403,{"error":"Invalid actor capability"})
                     values=(ticket, 2**64-1 if ordinal is None else ordinal, *direction, identity)
@@ -1262,10 +1601,10 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 if not 0 < length <= 1024:
                     raise ValueError("Invalid request length")
                 request = json.loads(self.rfile.read(length))
-                ticket, room, portal = (request[key] for key in ("ticket", "room", "portal"))
+                ticket, room, portal_index = (request[key] for key in ("ticket", "room", "portal"))
                 source_node=request.get("source_node")
-                if any(type(x) is not int for x in (ticket, room, portal)) or not (
-                    0 < ticket < 2**53 and 0 <= room < 2**31 and 0 <= portal < 2**31
+                if any(type(x) is not int for x in (ticket, room, portal_index)) or not (
+                    0 < ticket < 2**53 and 0 <= room < 2**31 and 0 <= portal_index < 2**31
                 ):
                     raise ValueError("Invalid request values")
                 if source_node is not None and (type(source_node)!=int or not 0<=source_node<2**53):
@@ -1278,7 +1617,7 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
             kwargs={}
             if self.path=="/api/backbone":kwargs["background"]=True
             if source_node is not None:kwargs["source_node"]=source_node
-            accepted=transport.submit(ticket,room,portal,**kwargs)
+            accepted=transport.submit(ticket,room,portal_index,**kwargs)
             if accepted == 409:
                 return self.json(409, {"error": "Ticket already names another decision"})
             if accepted == 503:
@@ -1286,6 +1625,55 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
             self.json(202, {"ticket": ticket, "result": f"/api/results/{ticket}"})
 
         def do_GET(self):
+            if self.path == "/api/play":
+                with transport.lock:
+                    ports = getattr(transport, "ports", {})
+                    state = getattr(transport, "map_state_packet", None)
+                    geometry = getattr(transport, "geometry_delivery", None)
+                    connected = getattr(ports.get(player_event_port(ports)), "socket", None) is not None
+                    shaders = bool(connected and geometry and geometry.packets and native_live_available(ports, state))
+                    seated = getattr(text_terminal, "seated", False)
+                    direct = native_map_state(state, seats=True)
+                    can_text = text_terminal is not None and (not seated or (connected and direct and direct[1] is not None))
+                    play = {"shaders": shaders, "text": bool(can_text)}
+                    slots = native_new_player_slots(ports, state) if shaders else None
+                    if slots is not None:
+                        play["open_slots"] = slots
+                    pools = native_player_seat_pools(ports, state) if shaders or (can_text and seated) else None
+                    if pools is not None:
+                        if not portal:
+                            pools = (0,0)
+                        play.update(public_slots=pools[0], reserved_slots=pools[1], open_slots=pools[0])
+                        owners = dict(getattr(transport, "browser_actor_sessions", {}))
+                if shaders or can_text:
+                    graph_id, links = current_graph()
+                    if graph_id:
+                        play["graph"] = graph_id
+                        if portal and pools is not None and direct and direct[1]:
+                            play.update(rejoin_offers(portal, self.headers, graph_id, direct[1], owners))
+                    if links:
+                        play["connections"] = links
+                if portal:
+                    play["portal"] = True
+                    if player_assets:
+                        play["browser_nodus"] = True
+                return self.json(200, play)
+            if self.path in player_assets:
+                try:
+                    stream = player_assets[self.path].open("rb")
+                except OSError:
+                    return self.json(503, {"error": "Browser Nodus product unavailable"})
+                with stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/wasm" if self.path.endswith(".wasm")
+                                     else "text/javascript; charset=utf-8")
+                    self.send_header("Content-Length", str(os.fstat(stream.fileno()).st_size))
+                    self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+                    self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    return shutil.copyfileobj(stream, self.wfile)
             scripts = {
                 "/assets/house_panorama.js": Path(__file__).with_name("house_panorama.js"),
                 "/assets/house_browser_preview.js": Path(__file__).with_name("house_browser_preview.js"),
@@ -1327,12 +1715,19 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                     body = body.replace(b'<body data-public-game="false">', b'<body data-public-game="true">', 1)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                # The graph embeds this page under its require-corp policy.
+                self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+                self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 return self.wfile.write(body)
             if not self.allowed():
                 return
             if self.path=="/api/live/ws":
+                if portal and not portal.same_origin(self.headers):
+                    return self.json(403, {"error": "Same-origin HTTPS required"})
                 return house_live_socket.serve(
                     self,transport,transport.live_camera,
                     lambda identity,control,session:BROWSER_LIVE_CONTROL.pack(4,0,identity,*control,session))
@@ -1419,11 +1814,23 @@ def handler_for(transport, recordings, public_game=False, inspector=None, map_pa
                 with transport.lock:
                     health=occupied_health(getattr(transport,"map_state_packet",None),getattr(transport,"avatar_health",{}))
                 return self.json(200,{"actors":health})
+            if match:=re.fullmatch(r"/api/live/seat/([1-9][0-9]{0,18})",self.path):
+                with transport.lock:
+                    sid=int(match[1])
+                    seat=admitted_player(transport,sid,self.headers)
+                    ours=any(owner[1]==sid and isinstance(owner[0],Player) and owner[0].matches(self.headers)
+                             for owner in transport.browser_actor_sessions.values())
+                if not ours:return self.json(403,{"error":"Unknown player"})
+                if not seat:return self.json(202,{"state":"pending"})
+                if seat["graph"]!=current_graph()[0]:return self.json(409,{"error":"Player graph changed"})
+                return self.json(200,seat)
             if match:=re.fullmatch(r"/api/live/state/(\d{1,20})",self.path):
                 session=int(match[1])
                 with transport.lock:
                     owners=getattr(transport,"browser_actor_sessions",{})
                     identity=next((name for name,owner in owners.items() if owner[1]==session),None)
+                    if portal and (identity is None or not self.owns(owners[identity],{})):
+                        return self.json(403,{"error":"Unknown player"})
                     state=native_map_state(getattr(transport,"map_state_packet",None))
                     camera=state[1].get(session) if state and state[1] is not None else None
                     if camera is not None:camera={**camera,"belongings":getattr(transport,"belongings",{}).get(camera["actor_slot"])}
@@ -1660,18 +2067,41 @@ def main():
     parser.add_argument("--graph", type=Path, help="The house's graph report (HOUSE_RUN_GRAPH), to look at from the page")
     parser.add_argument("--public-peer", action="append", default=[], metavar="NAME", help="Let the public see this linked instance's graph too, read only; all: every one")
     parser.add_argument("--port-shift", type=int, default=0, metavar="N", help="The house is a copy whose fixed ports are moved by N (the host's --port-shift)")
+    parser.add_argument("--graph-port", type=int, help="Native graph listener for this player machine on loopback")
     parser.add_argument("--graph-edit", action="store_true", help="Let anyone who can open the page change path contracts, not only this machine")
+    parser.add_argument("--text-port", type=int, help="Offer play through this instance's native text terminal on loopback")
+    parser.add_argument("--seated-text", action="store_true", help="Native text terminal uses PlayerJourneySeat orders and replies")
+    parser.add_argument("--safe-port", type=int, help="Loopback port dialled by the fitted Safe")
+    parser.add_argument("--safe-cabinet", type=Path, help="Placed service-cabinet.machine.json providing Safe cards")
+    parser.add_argument("--safe-ledger", type=Path, help="This instance's purchases.json for the seated Safe")
+    parser.add_argument("--account-origin", default=os.environ.get("NODUS_MEOWDOKU_ACCOUNT_ORIGIN"),
+                        help="Trusted HTTPS Meowdoku origin for reserved player spots")
     args = parser.parse_args()
+    safe = None
+    if args.safe_port is not None or args.safe_ledger is not None:
+        if (not args.seated_text or not args.text_port or not args.account_origin
+                or not args.safe_port or not 1024 <= args.safe_port <= 65535
+                or args.safe_port in (args.port, args.text_port) or not args.safe_ledger):
+            parser.error("The Safe requires --seated-text, --text-port, --account-origin, --safe-ledger and a distinct --safe-port")
+        from house_safe_service import PlayerSafe
+        safe = PlayerSafe(args.safe_ledger, args.safe_cabinet)
     house_graph.POLICY_PORT += args.port_shift      # its graph and its rows are the copy's, never the first house's
     transport = GraphTransport(args.canvas.resolve(), args.ports or args.canvas.resolve().parent / "data-ports.json", args.map)
     server = ThreadingHTTPServer((args.bind, args.port),
                                  handler_for(transport, args.canvas.resolve().parent / "vcr", args.public_game,
-                                             house_graph.GraphInspector(args.graph, edit_anywhere=args.graph_edit, public_peers=args.public_peer) if args.graph else None, args.map))
+                                             house_graph.GraphInspector(args.graph, edit_anywhere=args.graph_edit, public_peers=args.public_peer) if args.graph else None,
+                                             args.map, TextTerminal(args.text_port,seated=args.seated_text,safe=safe) if args.text_port is not None else None,
+                                             Portal(args.account_origin, player_scope=safe.player_scope if safe else None)
+                                             if args.account_origin else None, graph_port=args.graph_port))
     transport.start()
     print(f"Remote decision interface: http://{args.bind}:{args.port}/", flush=True)
     try:
+        if safe:
+            safe.start(args.safe_port)
         server.serve_forever()
     finally:
+        if safe and hasattr(safe, "thread"):
+            safe.close()
         server.server_close()
         transport.close()
 

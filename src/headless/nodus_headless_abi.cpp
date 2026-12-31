@@ -1164,6 +1164,9 @@ namespace {
 int32_t graph_peer_row(NodusHeadlessGraph* g, const char* link_id, const char* row, int32_t sorted, const std::vector<uint8_t>& state) {
     if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60)) return 0;
     const std::string id = link_id;
+    if (!sorted && std::any_of(g->link_hosts.begin(), g->link_hosts.end(), [&](const auto& host) {
+        return host.id == id && nodus::link::play_link_name(id);
+    })) return 0;
     const int32_t send = module_by_label(g, "link " + id + " bulk send"), receive = module_by_label(g, "link " + id + " bulk receive");
     if (send < 0 || receive < 0) return 0;
     if (const int32_t there = row_of(g, send, row); there >= 0)
@@ -1525,6 +1528,36 @@ extern "C" int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, const ch
     }
     g->link_hosts.push_back(std::move(record));
     return bound;
+}
+
+extern "C" int32_t nodus_headless_arm_play_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
+                                                const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew) {
+    if (!g || !g->ctx || g->parent || !id || !nodus::link::play_link_name(id) || !key_file || !*key_file ||
+        !link_id16 || !account || (renew != 0 && renew != 1)) return 0;
+    const auto now = uint64_t(std::time(nullptr));
+    nodus::link::LinkId link;
+    std::copy_n(link_id16, link.size(), link.begin());
+    if (link == nodus::link::LinkId{} || expires_at <= now || expires_at - now > 300) return 0;
+    const auto host = std::find_if(g->link_hosts.begin(), g->link_hosts.end(), [&](const auto& h) { return h.id == id; });
+    if (host == g->link_hosts.end()) {
+        if (renew || !nodus_headless_open_link_host(g, id, id, 0, NODUS_LINK_ROUTE, key_file)) return 0;
+    } else if (host->name != id || host->key_file != key_file || !(host->flags & NODUS_LINK_ROUTE)) return 0;
+    if (!renew) {
+        const int32_t send = module_by_label(g, std::string("link ") + id + " bulk send");
+        if (send < 0 || row_of(g, send, "nodus.graph.share") >= 0) return 0;
+        if (row_of(g, send, "nodus.graph.view") < 0 && !nodus_headless_view_graph(g, id, id, 2000)) return 0;
+    }
+    return nodus::link::arm_play_link(id, link, account, expires_at, renew != 0) ? 1 : 0;
+}
+
+extern "C" int32_t nodus_headless_disarm_play_link(NodusHeadlessGraph* g, const char* id, const uint8_t* link_id16) {
+    if (!g || !g->ctx || g->parent || !id || !link_id16 || !nodus::link::play_link_name(id)) return 0;
+    const auto hosted = std::any_of(g->link_hosts.begin(), g->link_hosts.end(), [&](const auto& h) {
+        return h.id == id && h.name == id && (h.flags & NODUS_LINK_ROUTE);
+    });
+    nodus::link::LinkId link;
+    std::copy_n(link_id16, link.size(), link.begin());
+    return hosted && nodus::link::disarm_play_link(id, link) ? 1 : 0;
 }
 
 extern "C" int32_t nodus_headless_link_reason(const char* tool_id, char* out, int32_t capacity) {
@@ -4863,6 +4896,26 @@ void observe_costs(NodusHeadlessGraph* g, TimingObservation& observed, std::chro
         std::chrono::steady_clock::now() - began).count());
 }
 
+// Connection topology comes from the live transport, even with nobody looking through that link.
+void see_links(NodusHeadlessGraph* g, nodus::canvas_hook::TimingSnapshot& snapshot) {
+    if (snapshot.canvases.empty()) return;
+    for (const auto& id : g->registered_links) {
+        const int32_t table = module_by_label(g, "link " + id + " bulk send");
+        if (table < 0 || uint32_t(table) >= snapshot.canvases.front().module_count) continue;
+        nodus::link::EndpointReport report;
+        if (!nodus::link::link_endpoint_report(id, &report)) continue;
+        if (g->graph_report && nodus::link::play_link_name(id) && report.role == nodus::link::Role::Host)
+            g->graph_report->observe_play_seat(id, table, report.connection);
+        if (report.state != nodus::link::EndpointState::Linked) continue;
+        nodus::canvas_hook::TimingLink link{table, uint32_t(report.role), report.connection, {}};
+        if (!nodus::canvas_hook::valid_timing_link(link, snapshot.canvases.front().module_count)) continue;
+        uint64_t counters[16]{};
+        nodus::link::link_report_counters(report, counters);
+        std::copy_n(counters + 2, link.counts.size(), link.counts.begin());
+        snapshot.links.push_back(link);
+    }
+}
+
 // `force`: now, busy canvases as they last were. `begin`: from now on, as soon as all of them have been read.
 void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::time_point now,
                              bool force = false, bool begin = false) noexcept {
@@ -4885,6 +4938,7 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
         see_units(g, observed.ordinals, observed.snapshot, observed.still);
         see_kits(g, observed.ordinals, observed.snapshot);
         see_copies(g, observed.snapshot);
+        see_links(g, observed.snapshot);
         observed.wires(g);
         observe_costs(g, observed, began);
         if (!observed.snapshot.canvases.empty())
@@ -5054,18 +5108,23 @@ int32_t take_peer_graph(NodusHeadlessGraph* top, const nodus::canvas_hook::Reque
     // The link it came over: the one whose bulk send row stands in the table that hands this on.
     house_load::GraphPeerLink link;
     link.here = h.module;
+    std::optional<nodus::link::LinkId> play;
     for (int32_t r = 0, n = nodus_headless_get_module_row_count(top, h.module); r < n; ++r) {
         GP_CanvasModuleRowInfo info{};
         char id[256] = {};
         if (!nodus_headless_get_module_row(top, h.module, r, &info, id, sizeof(id))) continue;
         const std::string row(id), suffix = ".bulk.send";
         if (row.size() <= suffix.size() || row.compare(row.size() - suffix.size(), suffix.size(), suffix)) continue;
-        int32_t state = 0;
+        const auto endpoint = row.substr(0, row.size() - suffix.size());
+        nodus::link::EndpointReport report;
+        if (!nodus::link::link_endpoint_report(endpoint, &report)) continue;
+        if (endpoint == name && nodus::link::play_link_name(endpoint) && report.role == nodus::link::Role::Host)
+            play = report.connection;
         uint64_t c[16] = {};
-        if (nodus_headless_link_report(row.substr(0, row.size() - suffix.size()).c_str(), &state, c))
-            link.counts = {c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]};
+        nodus::link::link_report_counters(report, c);
+        link.counts = {c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]};
     }
-    return top->graph_report->offer_peer(name, std::move(snapshot), link) ? tables : -1;
+    return top->graph_report->offer_peer(name, std::move(snapshot), link, play) ? tables : -1;
 }
 
 // Somebody looks for so many ticks of a sixtieth of a second; 0 ends it. `until` is one of the top's watched_... times.
@@ -6139,6 +6198,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 see_units(g, observed.ordinals, observed.snapshot, observed.still);
                 see_kits(g, observed.ordinals, observed.snapshot);
                 see_copies(g, observed.snapshot);
+                if (h.tag & nodus::graph_peer::kLookLinkTopology) see_links(g, observed.snapshot);
                 observed.wires(g);
                 if (observed.meter) {
                     observe_costs(g, observed, began);
@@ -6220,6 +6280,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 nodus::graph_peer::Peer peer;
                 result.value = g->graph_report ? g->graph_report->peer(h.row, peer, h.a == -3 ? std::optional<int32_t>(h.module) : std::nullopt) : 0;
                 result.status = 1;
+                if (!(h.tag & nodus::graph_peer::kLookLinkTopology)) peer.snapshot.links.clear();
                 if (h.row >= 0 && h.row < result.value && !nodus::graph_peer::encode_peer(result, peer, payload)) payload.clear();
             }
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::InstanceKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Hold)) {

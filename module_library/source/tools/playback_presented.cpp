@@ -192,7 +192,7 @@ private:
                 const auto candidate=use_candidate(event.frame);
                 if(!candidate){ordered_pending_.reset();return true;}map.frame=*candidate;
             }
-            map=map_mode_event(map.kind,MapLiveMode{map.frame.identity,map.frame.room,map.frame.eye,map.frame.direction,playback_session(event),event.kind==PlaybackEvent::live_leave?event.frame.take_ticket:0});
+            map=map_mode_event(map.kind,MapLiveMode{map.frame.identity,map.frame.room,map.frame.eye,map.frame.direction,playback_session(event),event.kind==PlaybackEvent::live_leave?event.frame.take_ticket:0,playback_seat_kind(event)});
             if(!p.publish(p.host,5,&map,sizeof(map)))return false;
             ordered_pending_.reset();return true;
         }

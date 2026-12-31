@@ -76,16 +76,51 @@ function gradient(p){ if(p.grad) return p.grad; const at=new Map(), E=[], id=t=>
 // Linked instances (nodus_graph_report.h) join the page after this one's canvases, so this one's numbers stay as they are.
 // The ends of the link between them are the tables its rows stand in: here `here`, there the one that answered. One that
 // another passed on is joined to that other, which is before it in the list.
-function join(p){ if(p.instances||!p.peers||!p.peers.length) return; p.instances=[]; p.crossing=[];
-  p.peers.forEach(q=>{ const by=q.via&&p.instances.find(i=>i.inst.name===q.via); if(q.via&&!by) return; const home=p.canvases[by?by.at:0], at=p.canvases.length, hub=((home.tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10), inst={name:q.name,run:q.run,ticks:q.ticks,link:by?q.via+'/'+hub:hub,q};
-    q.canvases.forEach(c=>{ c.id+=at; c.tables.forEach(t=>{ t.inst=inst; t.name=q.name+'/'+t.name; t.kids=t.kids.map(k=>k+at); }); p.canvases.push(c); });
-    q.wires.forEach(w=>{ w[0]+=at; w[2]+=at; p.wires.push(w); }); p.instances.push({at,inst});
-    const ends=(c,m)=>{ const t=c&&c.tables[m], row=t&&t.rows.find(r=>r.endsWith('.bulk.send')); if(!row) return ()=>null; const id=row.slice(0,-10);
-      return kind=>{ for(const x of c.tables){ const r=x.rows.indexOf(id+kind); if(r>=0) return [x,r]; } return null; }; };
-    const mine=ends(home,q.here), its=ends(p.canvases[at],q.there), l=q.link||[], n=i=>l[i]||0;
+function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) return; p.crossing=[];
+  if(p.peers?.length) p.instances=[];
+  const shown=new Set(), connections=new Map();
+  const ends=(c,m)=>{ const t=c&&c.tables[m], row=t&&t.rows.find(r=>r.endsWith('.bulk.send')); if(!row) return ()=>null; const id=row.slice(0,-10);
+    return kind=>{ for(const x of c.tables){ const r=x.rows.indexOf(id+kind); if(r>=0) return [x,r]; } return null; }; };
+  const connect=(here,a,there,b,l=[])=>{
+    const left=here?.tables[a], right=there?.tables[b];
+    if(!left||!right||left===right||(shown.has(left)&&shown.has(right))) return;
+    const mine=ends(here,a), its=ends(there,b), n=i=>l[i]||0;
+    if(!mine('.bulk.send')||!its('.bulk.send')) return;
+    shown.add(left); shown.add(right);
     const lay=(from,to,packets,bytes,refused,dropped)=>{ if(from&&to) p.crossing.push([from[0],to[0],from[1],to[1],[3,1,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]); };
     lay(mine('.bulk.send'),its('.bulk.receive'),n(4),n(2),n(7),0); lay(its('.bulk.send'),mine('.bulk.receive'),n(5),n(3),0,n(8));
-    lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0); lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0); }); }
+    lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0); lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0);
+  };
+  const collect=(graph,root)=>{
+    for(const link of graph.connections||[]){
+      if(!root?.tables[link.table]||(link.role!==1&&link.role!==2)) continue;
+      if(!connections.has(link.connection)) connections.set(link.connection,[]);
+      connections.get(link.connection).push({root,...link});
+    }
+  };
+  collect(p,p.canvases[0]);
+  for(const q of p.peers||[]){
+    const by=q.via&&p.instances.find(i=>i.inst.name===q.via);
+    if(q.via&&!by) continue;
+    const home=p.canvases[by?by.at:0], at=p.canvases.length;
+    const hub=((home.tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10);
+    const inst={name:q.name,run:q.run,ticks:q.ticks,link:by?q.via+'/'+hub:hub,q};
+    q.canvases.forEach(c=>{ c.id+=at; c.tables.forEach(t=>{ t.inst=inst; t.name=q.name+'/'+t.name; t.kids=t.kids.map(k=>k+at); }); p.canvases.push(c); });
+    q.wires.forEach(w=>{ w[0]+=at; w[2]+=at; p.wires.push(w); }); p.instances.push({at,inst});
+    collect(q,p.canvases[at]);
+    connect(home,q.here,p.canvases[at],q.there,q.link);
+  }
+  // The same opaque connection identity appears at both ends, even on links used only for work.
+  p.unmatchedLinks=[];
+  for(const candidates of connections.values()){
+    const host=candidates.find(x=>x.role===1), dialer=candidates.find(x=>x.role===2);
+    if(host&&dialer&&host.root!==dialer.root) connect(host.root,host.table,dialer.root,dialer.table,host.counts);
+    else for(const end of candidates) {
+      const t=end.root.tables[end.table];
+      if(!shown.has(t)) p.unmatchedLinks.push(t.name.replace(/ bulk send$/,''));
+    }
+  }
+}
 // The binary tree. Inside a canvas, tables and the canvases they hold are paired round by round, the most connected
 // first, so tables that talk sit on near branches. It uses only which cables exist, never their traffic: the same
 // house keeps its shape between runs and settings.
@@ -116,7 +151,7 @@ function bitree(p){
 // Placed on a sphere. The leaves fill a band around its rim, each branch a patch of it, halved along its longer side, so
 // neighbours in the tree are neighbours both along the rim and across it. Inner branches lie nearer the middle.
 const BAND=.6;
-function place(root){ let deep=1, base=0; const size=x=>x.size||(x.size=x.table?1:size(x.kids[0])+(x.kids[1]?size(x.kids[1]):0));
+function place(root,axle=false){ let deep=1, base=0; const size=x=>x.size||(x.size=x.table?1:size(x.kids[0])+(x.kids[1]?size(x.kids[1]):0));
   (function walk(x,d,up){ x.up=up; x.depth=d; deep=Math.max(deep,d); if(x.kids) x.kids.forEach(k=>walk(k,d+1,x)); })(root,0,null); size(root);
   const leaf=new Map();
   function put(x,l0,l1,b0,b1){ const l=(l0+l1)/2,b=(b0+b1)/2,f=x.table?1:.9*Math.pow((x.depth-base)/Math.max(1,deep-base),.8);
@@ -131,9 +166,14 @@ function place(root){ let deep=1, base=0; const size=x=>x.size||(x.size=x.table?
   if(!own||own.length<2) all(root);
   else { const most=Math.max(...own.map(size)), R=own.map(x=>Math.max(.4,Math.sqrt(size(x)/most))), gap=.6, wide=Math.max(...R.slice(1)), turn=2*Math.PI/(own.length-1);
     const away=Math.max(R[0]+gap+wide,own.length>2?(wide+gap/2)/Math.sin(turn/2):0), at=own.map((x,i)=>i?[away*Math.cos(turn*(i-1)),away*Math.sin(turn*(i-1))]:[0,0]);
-    const lo=d=>Math.min(...at.map((c,i)=>c[d]-R[i])), hi=d=>Math.max(...at.map((c,i)=>c[d]+R[i])), fit=2/Math.max(hi(0)-lo(0),hi(1)-lo(1)), mid=[(hi(0)+lo(0))/2,(hi(1)+lo(1))/2];
+    // Rotate the bands onto a common axis and flatten their thickness along it.
+    const thickness=.32;
+    if(axle) for(let i=1;i<at.length;i++) at[i]=[at[i-1][0]+thickness*(R[i-1]+R[i])+gap*.35,0];
+    const extent=(i,d)=>R[i]*(axle&&d===0?thickness:1);
+    const lo=d=>Math.min(...at.map((c,i)=>c[d]-extent(i,d))), hi=d=>Math.max(...at.map((c,i)=>c[d]+extent(i,d))), fit=2/Math.max(hi(0)-lo(0),hi(1)-lo(1)), mid=[(hi(0)+lo(0))/2,(hi(1)+lo(1))/2];
     const spot=i=>[(at[i][0]-mid[0])*fit,(at[i][1]-mid[1])*fit,0];
-    own.forEach((x,i)=>{ base=x.depth; all(x); const c=spot(i), r=R[i]*fit; x.ball={c,r}; (function pull(y){ y.on=x.ball; y.p=y.p.map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
+    own.forEach((x,i)=>{ base=x.depth; all(x); const c=spot(i), r=R[i]*fit; x.ball={c,r};
+      (function pull(y){ y.on=x.ball; const [a,b,z]=y.p; y.p=(axle?[thickness*z,a,b]:y.p).map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
     (function join(x){ if(!x.apart) return; x.p=spot(0); x.kids.forEach(join); })(root); }
   return {root,leaf,n:leaf.size}; }
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], len=a=>Math.hypot(a[0],a[1],a[2])||1;
@@ -197,7 +237,7 @@ R"JS(let edgeFrame=0;
       if(on&&d.requestFullscreen) d.requestFullscreen().catch(()=>{}); if(!on&&document.fullscreenElement) document.exitFullscreen(); set(on); };
     document.addEventListener('fullscreenchange',()=>{ if(!document.fullscreenElement&&document.body.classList.contains('full')) set(false); }); } }
 // What stays while the readings change under it: the elements, the curves, and what the viewer chose.
-const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),cores:new Map(),buds:new Map(),changed:performance.now()};
+const kept={view:{k:1,x:0,y:0,yaw:0,pitch:.62},axle:false,ui:null,shape:null,focus:null,held:false,drag:null,over:false,mayEdit:false,canEdit:false,trial:null,inside:false,side:'both',flow:new Map(),dots:new Map(),cores:new Map(),buds:new Map(),changed:performance.now()};
 function stopEdges(){ cancelAnimationFrame(edgeFrame); edgeFrame=0; }
 function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createElement(tag); e.style.cssText=css; if(into) into.appendChild(e); return e; };
   const u={holder:make('div','position:relative;display:flex;width:100%')}; u.stage=make('div','position:relative;background:#0b0b10;cursor:grab;touch-action:none',u.holder);
@@ -214,6 +254,12 @@ const NAMES=(()=>{ const on={leaves:true,branches:true,roots:true,buds:true}; fo
 function nameSwitches(bar,before){ const box=document.createElement('span'); box.append('Names: '); const about={leaves:'tables',branches:'the canvases that hold them',roots:'instances, and the links between them',buds:'kits and units'};
   Object.keys(NAMES).forEach(k=>{ const l=document.createElement('label'), c=document.createElement('input'); c.type='checkbox'; c.checked=NAMES[k]; l.title=about[k]; l.style.marginRight='8px'; l.append(c,' '+k); box.append(l);
     c.addEventListener('change',()=>{ NAMES[k]=c.checked; try{ localStorage.setItem('graph names '+k,c.checked?'on':'off'); }catch(e){} show(); }); }); bar.insertBefore(box,before); }
+function instanceLayout(bar,before){
+  const label=document.createElement('label'), select=document.createElement('select');
+  select.add(new Option('Around','around'));select.add(new Option('Stacked','axle'));
+  select.addEventListener('change',()=>{kept.axle=select.value==='axle';show();});
+  label.append('Instance layout ',select);bar.insertBefore(label,before);
+}
 // The roots, each canvas's one way in and out, packed at the middle of their instance as the nucleus of an atom: the top canvas's own in
 // the middle and the others around it, on a close-packed lattice. `through`: its canvas only hands what comes in straight out again.
 const isRoot=t=>t.name==='ROOT'||t.name.endsWith('/ROOT');
@@ -227,10 +273,10 @@ function nucleus(p,lay){ const by=new Map();
 // The curves of this graph: made once, and again only when its tables or cables change.
 // Which tables and cables are asleep inside a unit, and which have only just gone in or come out, is kept from one shape to
 // the next, so those move and the rest stay where they are.
-function shapeOf(p,paths,scene){ const gold=goldOf(p), asleep=asleepOf(p), key=p.all.length+'\n'+paths.map(e=>e.key).join('\n')+'\n'+[...gold].map(t=>t.key).join('\n')+'\n'+[...asleep].map(t=>t.key).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
+function shapeOf(p,paths,scene){ const gold=goldOf(p), asleep=asleepOf(p), key=kept.axle+'\n'+p.all.length+'\n'+paths.map(e=>e.key).join('\n')+'\n'+[...gold].map(t=>t.key).join('\n')+'\n'+[...asleep].map(t=>t.key).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
   const was=kept.shape?kept.shape.sleepers:null, sleepers=new Set([...asleep].map(t=>t.key)), home=p.instances?p.instances[0].at:Infinity; kept.sleep=performance.now();
   const deep=t=>{ const now=sleepers.has(t.key), then=was?was.has(t.key):now; return now?(then?2:3):then?4:0; }, own=t=>t.canvas<home;
-  const lay=place(bitree(p)); nucleus(p,lay); const N=STEPS+1, v=new Float32Array(paths.length*N*18), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
+  const lay=place(bitree(p),kept.axle); nucleus(p,lay); const N=STEPS+1, v=new Float32Array(paths.length*N*18), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
   paths.forEach((e,i)=>{ const pair=[e.a.key,e.b.key].sort().join('|'), j=lanes[pair]=(lanes[pair]||0)+1;
     const A=lay.leaf.get(e.a.key), B=lay.leaf.get(e.b.key), da=deep(e.a), db=deep(e.b), inside=da&&db&&own(e.a);
     // A unit's cable runs from the opening in its shell; one from a sleeping table elsewhere from where that is drawn.
@@ -259,12 +305,13 @@ function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.get
   const was=e=>peer?peer.pathBy[e.key]:null;
   // Compared by bytes a second; tensor sizes and plain tokens are both counted, so a smaller payload shows as well as a rarer one.
   const ratio=e=>{ const o=was(e); return o&&o.on?Math.log10((e.bps+1)/(o.bps+1)):null; };
-  const colour=e=>{ if(!e.on) return IDLE; if(!peer) return e.pps>0?mix(log(e.pps,top),TRAFFIC):IDLE;
-    const r=ratio(e); return r===null?ONLYB:e.pps<=0&&was(e).pps<=0?IDLE:mix(.5+r/2,CHANGE); };
+  const colour=e=>{ const quiet=e.link?[105,146,188]:IDLE;
+    if(!e.on) return IDLE; if(!peer) return e.pps>0?mix(log(e.pps,top),TRAFFIC):quiet;
+    const r=ratio(e); return r===null?ONLYB:e.pps<=0&&was(e).pps<=0?quiet:mix(.5+r/2,CHANGE); };
   const per=(STEPS+1)*2, carried=new Float32Array(paths.length*per*FLOW), lit=new Float32Array(paths.length*per);
   // Each path goes on from how it looks at this moment, so its comets keep their places and its colour eases over.
   const began=performance.now(), before=calm?[1,0,0]:tweenAt((began-kept.changed)/1000), flow=new Map(), tweenNow=now=>calm?[1,0,0]:tweenAt(Math.max(0,now-began)/1000); kept.changed=began;
-  paths.forEach((e,i)=>{ const c=colour(e), one=flowTo(kept.flow.get(e.key),before,[c[0]/255,c[1]/255,c[2]/255,e.bps>0?.8+5.2*Math.pow(log(e.bps,topB),1.6):.7],Math.log2(1+e.pps),e.pps>0?1:0,e.alert?1:0,(i*.618)%1); flow.set(e.key,one);
+  paths.forEach((e,i)=>{ const c=colour(e), idleWidth=e.link?1.2:.7, one=flowTo(kept.flow.get(e.key),before,[c[0]/255,c[1]/255,c[2]/255,e.bps>0?idleWidth+5.2*Math.pow(log(e.bps,topB),1.6):idleWidth],Math.log2(1+e.pps),e.pps>0?1:0,e.alert?1:0,(i*.618)%1); flow.set(e.key,one);
     for(let k=0;k<per;k++) carried.set(one,(i*per+k)*FLOW);
     // Along a cable the rainbow goes on from its writer's place to its reader's.
     const ga=grad&&grad.of.get(e.a), gb=grad&&grad.of.get(e.b); if(ga&&gb) for(let k=0;k<per;k++){ const s=(k>>1)/STEPS, c=mix(ga.x+(gb.x-ga.x)*s,RAINBOW).map(v=>v/255); carried.set(c,(i*per+k)*FLOW); carried.set(c,(i*per+k)*FLOW+4); } }); scene.carried(carried); kept.flow=flow;

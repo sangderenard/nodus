@@ -55,10 +55,7 @@ class PathOrders final : public ITool {
         }
     }
     void stand_at(const ObjectFace& face) {
-        const auto hidden=[&](const Vec& from,const Vec& ray,double reach,int own) {
-            return std::ranges::any_of(occluders_,[&](const Collider& b){return (own==0||b.pose!=own)&&b.ray_hit(identity,from,ray,reach);});
-        };
-        const auto places=part_.standing_places(room_,face,WalkActor::eye_height,hidden,leaves_);
+        const auto places=paths::standing_at(part_,room_,face,occluders_,leaves_);
         if(!places.empty())add_start(places.front());
     }
     // A place belongs to the room whose floor is under it.

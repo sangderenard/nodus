@@ -46,6 +46,7 @@
 #include "house/game_audio.h"
 #include "house/video_switch.h"
 #include "house/still_spool.h"
+#include "house/photo_order.h"
 #include "house/material_library.h"
 #include "house/projectile_geometry.h"
 #include "house/projectile_terminal.h"
@@ -325,6 +326,8 @@ struct LightAdjustable {
     double low{}, high{}, initial{}, step{};
 };
 struct Compute {
+    std::string cable_worker;
+    nodus::work::LawWorkerSettings cable_laws;
     std::string rack, cpu_library, spring_shader, ray_shader;
     std::vector<std::pair<std::string, std::string>> boards;   // placement, tool
     std::map<std::string, int> workers;                        // placement -> GPU device
@@ -346,6 +349,33 @@ struct Compute {
 
 Compute read_compute(HouseBuild& h) {
     Compute c;
+    c.cable_laws.threads = 1;
+    c.cable_laws.pending = 4;
+    for (auto& s : h.lines_of("map_compute_cable_kernel")) {
+        const auto name = q(s);
+        std::uint64_t width{};
+        s >> width;
+        auto binary = q(s);
+        if (!width || width > 1'000'000 || name.empty() || binary.empty() ||
+            (!c.cable_worker.empty() && name != c.cable_worker))
+            throw std::runtime_error("Invalid cable law worker");
+        c.cable_worker = name;
+        nodus::work::LawProgram law;
+        law.id = 0x4341424c00000000ull | width;
+        for (const auto& prev : c.cable_laws.programs)
+            if (prev.id == law.id) throw std::runtime_error("Duplicate cable law width");
+        law.library = h.packaged(binary).string();
+        law.entry = "cable_projection";
+        law.inputs = {{NODUS_DTYPE_F64,{width,3}}, {NODUS_DTYPE_F64,{width,1}},
+                      {NODUS_DTYPE_F64,{width,1}}, {NODUS_DTYPE_F64,{width,1}}, {NODUS_DTYPE_F64,{3,1}}};
+        law.outputs = {{NODUS_DTYPE_F64,{width,3}}};
+        c.cable_laws.programs.push_back(std::move(law));
+    }
+    for (auto& s : h.lines_of("map_compute_cable_meter"))
+        for (std::uint32_t pose; s >> pose;) c.cable_laws.load_meter_poses.push_back(pose);
+    if (c.cable_worker.empty() != c.cable_laws.load_meter_poses.empty() ||
+        (!c.cable_worker.empty() && c.cable_laws.load_meter_poses.size() != 12))
+        throw std::runtime_error("The cable worker and its twelve meter poses must be fitted together");
     for (auto& s : h.lines_of("map_compute_rack")) c.rack = q(s);
     for (auto& s : h.lines_of("map_compute_board")) {
         auto board = q(s);
@@ -574,6 +604,11 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             active.push_back(target);
         }
     }
+    constexpr auto cable_target = gpu::TensorStateLibraryTool::kLawTargetBase;
+    if (!c.cable_worker.empty()) {
+        if (!c.order_ports) throw std::runtime_error("The cable worker needs tensor library order ports");
+        active.push_back(cable_target);
+    }
     const bool spring = !c.cpu_library.empty(), ray = !c.ray_shader.empty();
     bool has_phong = false;
     for (const auto& [name, tool] : c.boards) { (void)name; has_phong = has_phong || is_phong(tool); }
@@ -585,7 +620,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             settings.workspace.archive=(h.home/"vcr").generic_string();
             settings.workspace.card=9;settings.workspace.process=1;settings.workspace.base=5000;
             settings.workspace.ram_quota=384ull<<20;
-            for(const auto target:active)if(target && target<=3)settings.candidate_targets.push_back(target);
+                for(const auto target:active)if(target && target<=3)settings.candidate_targets.push_back(target);
             settings.limits={384ull<<20,384ull<<20,4};
             settings.program=0x415243485f474cull;
             settings.workspace.program=settings.program;
@@ -605,7 +640,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     // Each board is a table on the rack's canvas.
     std::map<std::string, int> output_contact;   // placement -> the contact a link leaves from
     std::map<std::string, int> input_count;
-    int first_light = -1;
+    int first_light = -1, cable_row = -1, cable_reply = -1;
     struct MonitorBoard { int table, row, layer; };
     std::vector<MonitorBoard> monitors;
     struct StillRaster { int table, row, hdr, order; };
@@ -615,7 +650,8 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         std::vector<std::string> jobs;   // per work row of spec.work: the job it holds, if it is a work row
         int first = 0, t = -1;
         if (tool == "nodus.volunteer.library") {
-            spec.inputs = c.order_ports ? c.order_ports + static_cast<int>(active.size()) : c.phong_work ? 3 : 2;
+            spec.inputs = c.order_ports ? c.order_ports + static_cast<int>(active.size()) -
+                                          int(!c.cable_worker.empty()) : c.phong_work ? 3 : 2;
             spec.outputs = c.order_ports ? 0 : 1;
             gpu::TensorStateLibraryTool library(rack.archive&&rack.archive->browser&&rack.archive->browser->live_controls?1152ull<<20:1024ull<<20);
             library.configure_worker_ports(active);
@@ -638,6 +674,15 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if(rack.archive)targets.emplace(rack.archive->program,rack.archive->candidate_targets);
             if(rack.archive && rack.archive->browser)
                 targets.emplace(rack.archive->browser->program,std::vector<std::uint64_t>{rack.archive->browser->target});
+            if (!c.cable_worker.empty()) {
+                std::vector<gpu::TensorStateLibraryTool::Law> laws;
+                for (const auto& law : c.cable_laws.programs) {
+                    laws.push_back({law.id,law.inputs,law.outputs,{}});
+                    targets.emplace(law.id,std::vector<std::uint64_t>{cable_target});
+                }
+                if (!library.configure_laws(std::move(laws)))
+                    throw std::runtime_error("The tensor library rejected the cable laws");
+            }
             library.configure_program_targets(std::move(targets));
             if (has_phong) {
                 // Both live projections use the frame program. Separate capture jobs use full quality.
@@ -657,9 +702,15 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             // Its order ports (order_0 ..): every order waiting on one is taken each pass, before the stack.
             std::vector<std::string> orders;
             for (int i = 0; i < c.order_ports; ++i) orders.push_back("order_" + std::to_string(i));
+            const auto cable_receipt = [&] {
+                if (c.cable_worker.empty()) return;
+                cable_reply = int(orders.size());
+                orders.push_back("cable_law_receipt");
+            };
             if(rack.archive) {
                 orders.insert(orders.end(),{"archive_allocate","archive_replay","archive_render"});
                 if(rack.archive->browser)orders.push_back("browser_preview");
+                cable_receipt();
                 library.configure_order_ports(orders);
                 std::map<std::size_t,std::string> replies{{std::size_t(c.order_ports),"archive_allocated"},
                     {std::size_t(c.order_ports+1),"archive_replayed"},{std::size_t(c.order_ports+2),"archive_rendered"}};
@@ -669,6 +720,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 rack.archive->library_settings=house_build::saved(library);
                 spec.work.push_back(row_of("archive_library_session",*rack.archive));
             } else {
+                cable_receipt();
                 library.configure_order_ports(orders);
                 spec.work.push_back(row_of("tensor_state_library",library));
             }
@@ -731,6 +783,12 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             }
             output_contact[name] = 1;
             input_count[name] = 1;
+        } else if (tool == "nodus.law.worker" && name == c.cable_worker) {
+            spec.work.push_back(row_of("law_worker", c.cable_laws));
+            t = board(h, R, name, cls("CableKernelWorker"), spec, &first);
+            cable_row = first;
+            if (!nodus_headless_set_module_empty_input(R, t, 1))
+                throw std::runtime_error("Cannot schedule the cable worker's return and load meter");
         } else if (tool == "nodus.studio.hdr") {
             spec.work.push_back({"hdr_normalizer", {}});
             t = board(h, R, name, hdr_class, spec, &first);
@@ -1136,7 +1194,17 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             const auto label = [](std::uint64_t target) {
                 return target == gpu::TensorStateLibraryTool::kCpuTarget ? std::string("cpu_0") : "gpu_" + std::to_string(target - 1);
             };
-            if (from == rack.library) {
+            if (cable_row >= 0 && link.to == c.cable_worker && from == rack.library &&
+                link.output == "law_0_work" && link.input == "work" && dispatched.insert(link.to).second) {
+                auto at = std::find(active.begin(),active.end(),cable_target) - active.begin();
+                edge(R, from, pin(rack.library_row,2+int(at)), to, pin(cable_row,0), tensor_fifo(link.slots));
+                if (!nodus_headless_set_port_empty(R,to,pin(cable_row,0),nodus::kPortEmptySkip))
+                    throw std::runtime_error("Cannot schedule cable work arrivals");
+            } else if (cable_row >= 0 && link.from == c.cable_worker && to == rack.library &&
+                       link.output == "completed" && link.input == "law_0_completed" &&
+                       returned.insert(link.from).second) {
+                edge(R,from,pin(cable_row,1),to,order_pin(cable_reply),tensor_fifo(link.slots));
+            } else if (from == rack.library) {
                 const auto target = worker_target.at(link.to);
                 if (link.output != label(target) + "_work" || link.input != "work" || !dispatched.insert(link.to).second)
                     throw std::runtime_error("Invalid library-to-worker optical port");
@@ -1163,6 +1231,15 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             continue;
         }
         edge(R, from, output_contact.at(link.from), to, input_count.at(link.to) > 1 ? 1 : 0, tensor_fifo(link.slots));
+    }
+    if (!c.cable_worker.empty()) {
+        if (cable_row < 0 || cable_reply < 0 || !dispatched.count(c.cable_worker) ||
+            !returned.count(c.cable_worker) || rack.raster < 0)
+            throw std::runtime_error("The fitted cable worker needs both fibers and a meter pose receiver");
+        const auto sink = pin(rack.raster_row,raster_cable_meter_pin);
+        edge(R,rack.table.at(c.cable_worker),pin(cable_row,2),rack.raster,sink,tensor_fifo(2));
+        if (!nodus_headless_set_port_empty(R,rack.raster,sink,nodus::kPortEmptySkip))
+            throw std::runtime_error("Cannot wire cable load LED poses");
     }
     if (c.phong_work) {
         const auto source = rack.table.at(c.phong_work->from), target = rack.table.at(c.phong_work->to);

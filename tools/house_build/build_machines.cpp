@@ -43,8 +43,7 @@ void* field(NodusHeadlessGraph* canvas, int table, const std::string& name, std:
 
 }  // namespace
 
-void build_machines(HouseBuild& h) {
-    h.house = h.machine(h.top, "House");
+void build_map_machine(HouseBuild& h) {
     if (!h.has("map_machine")) return;
 
     std::string circuit, board, chip, topology, schema, receipt, ip, loopback;
@@ -67,8 +66,11 @@ void build_machines(HouseBuild& h) {
     std::string spawn;
     for (const char* key : {"map_spawn", "map_seed"})
         for (auto& row : h.lines_of(key)) row >> std::quoted(spawn);
+    // The one-plane player map has a real place and no crossing. Its traversal
+    // must still match the authored topology and its spawn must name that place.
+    const bool single_place = h.has("map_player_journeys") && places.size() == 1 && spawn == places.front();
     if (circuit.empty() || board.empty() || chip.empty() || topology.empty() || schema.empty() || receipt.empty() ||
-        places.empty() || crossings == 0 || service_port <= 0 || loopback.empty() || !h.has("map_read"))
+        places.empty() || (!crossings && !single_place) || service_port <= 0 || loopback.empty() || !h.has("map_read"))
         throw std::runtime_error("Incomplete placed map machine");
 
     // The machine's canvas, and the traversal canvas the compiler printed united into it: the places and the crossings.
@@ -81,6 +83,19 @@ void build_machines(HouseBuild& h) {
     for (std::size_t i = 0; i < places.size(); ++i) {
         nodus_headless_set_module_empty_input(canvas, static_cast<int>(i), 1);
         h.bind_place(canvas,static_cast<int>(i),places[i]);
+        for (const auto& [name,bounds] : h.regions) {
+            if (name != places[i]) continue;
+            const auto place = static_cast<int>(i);
+            h.table_class(canvas, place, "nodus.table-class.v1\nclass MapRegion\nfield minimum float64 3\nfield maximum float64 3\n");
+            for (const auto& [key, point] : {std::pair{"minimum", &bounds.minimum}, std::pair{"maximum", &bounds.maximum}}) {
+                std::uint64_t count{};
+                const char* storage{};
+                auto* target = nodus_headless_module_object_field(canvas, place, key, &count, &storage);
+                if (!target || count != point->size() || !storage || std::string_view(storage) != "float64")
+                    throw std::runtime_error("Invalid map region table " + name);
+                std::memcpy(target, point->data(), sizeof(*point));
+            }
+        }
     }
     for (const auto& owner : h.machine_capsules) h.machine(h.place_parent(owner), owner);
 
@@ -154,6 +169,11 @@ void build_machines(HouseBuild& h) {
         if (!row || !nodus_headless_module_object_field(canvas, table, column.c_str(), &have, &kind))
             throw std::runtime_error("The map REST route " + path + " reads " + column + ", which the map chip lacks");
     }
+}
+
+void build_machines(HouseBuild& h) {
+    h.house = h.machine(h.top, "House");
+    build_map_machine(h);
 }
 
 }  // namespace house_build

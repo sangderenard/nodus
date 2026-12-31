@@ -30,7 +30,7 @@ class HouseMap final : public ITool {
 public:
     const char* id_cstr() const noexcept override { return "house_map"; }
     bool serialize(OutputArchive& out) const override {
-        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_,learning_actors_,circulation_enabled_,keyed_live_actors_,keyed_spawn_room_,keyed_spawn_eye_,keyed_spawn_direction_}.serialize(out);
+        return HouseMapSettings{local_, std::uint64_t(capacity_), std::uint64_t(identity_bytes_), hit_groups_,learning_actors_,circulation_enabled_,keyed_live_actors_,keyed_spawn_room_,keyed_spawn_eye_,keyed_spawn_direction_,retain_inventory_on_disconnect_,player_journeys_,seat_limits_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
@@ -38,10 +38,19 @@ public:
         std::uint64_t capacity{}, bytes{};
         std::uint32_t magic{}, version{};
         std::vector<AvatarHitGroup> groups;
-        std::vector<std::string> actors;bool circulation{},keyed{};
+        std::vector<std::string> actors;bool circulation{},keyed{},retain_inventory{},player_journeys{};
         std::int64_t spawn_room{-1};std::array<double,3> spawn_eye{},spawn_direction{};
-        if (!r(magic)(version).ok || magic != house::magic("HMAP") || version<1||version>5 ||
+        if (!r(magic)(version).ok || magic != house::magic("HMAP") || version<1||version>8 ||
             !r(local)(capacity)(bytes).ok || (version>=2 && !r(groups).ok)||(version>=3&&!r(actors).ok)||(version>=4&&!r(circulation).ok)||(version>=5&&(!r(keyed)(spawn_room)(spawn_eye)(spawn_direction).ok||!keyed||spawn_room<0||!valid_direction(spawn_direction)||!finite(spawn_eye)))) return false;
+        if (version >= 6 && !r(retain_inventory).ok) return false;
+        if (version >= 7 && !r(player_journeys).ok) return false;
+        std::optional<HouseMapSettings::SeatLimits> seat_limits;
+        if (version >= 8) {
+            auto& limits = seat_limits.emplace();
+            if (!r(limits.reserved)(limits.public_seats).ok ||
+                std::uint64_t(limits.reserved) + limits.public_seats >= capacity)
+                return false;
+        }
         if (capacity == 0 || capacity > 4096 || bytes < 2 || bytes > 4096 || local < 0 || std::uint64_t(local) >= capacity) return false;
         std::ranges::sort(groups, {}, &AvatarHitGroup::instance);
         for (std::size_t i=0;i<groups.size();++i) {
@@ -57,6 +66,9 @@ public:
         for(const auto& actor:learning_actors_) {learning_ports_.push_back(actor+" map observation");learning_feedback_ports_.push_back(actor+" hit feedback");}
         learning_sent_.resize(learning_actors_.size());admission_sent_.clear();circulation_enabled_=circulation;keyed_live_actors_=keyed;keyed_spawn_room_=spawn_room;keyed_spawn_eye_=spawn_eye;keyed_spawn_direction_=spawn_direction;keyed_actors_.clear();departing_actors_.clear();network_cameras_.clear();movement_pending_.reset();
         local_ = local; capacity_ = std::size_t(capacity); identity_bytes_ = std::size_t(bytes);
+        retain_inventory_on_disconnect_ = retain_inventory;
+        player_journeys_ = player_journeys;
+        seat_limits_ = seat_limits;
         state_.clear(); sent_.clear(); console_sent_.clear(); avatar_sent_.clear(); network_sent_.clear();
         playback_pending_.reset();
         return true;
@@ -70,7 +82,7 @@ public:
     int32_t learning_hit_pin() const {return live_use_pin()+1;}
     int32_t circulation_health_pin() const {return learning_hit_pin()+int32_t(learning_actors_.size());}
     int32_t keyed_pin() const {return circulation_health_pin()+((circulation_enabled_||keyed_live_actors_)?2:0);}
-    int32_t row_port_count() const override { return keyed_pin()+(keyed_live_actors_?3:0); }
+    int32_t row_port_count() const override { return keyed_pin()+(keyed_live_actors_?3:0)+(player_journeys_?2:0); }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin < pins) return {ToolPortKind::Argument,0.f,.5f,console_pins[pin],sizeof(std::int64_t)};
         if (pin == pins) return {ToolPortKind::Argument,0.f,.8f,"orders",sizeof(MapOrder)};
@@ -92,6 +104,8 @@ public:
         if(keyed_live_actors_&&pin==keyed_pin()+2)return {ToolPortKind::Return,1.f,.995f,"inventory order",sizeof(InventoryOrder)};
         if(keyed_live_actors_&&pin==keyed_pin()+1)return {ToolPortKind::Return,1.f,.99f,"recorded mode anchor",sizeof(RecordedModeAnchor)};
         if(keyed_live_actors_&&pin==keyed_pin())return {ToolPortKind::Return,1.f,.99f,"keyed actor camera",sizeof(MapActorMovement)};
+        if(player_journeys_&&pin==keyed_pin()+3)return {ToolPortKind::Argument,0.f,.99f,"player destination",sizeof(MapPlayerJourney)};
+        if(player_journeys_&&pin==keyed_pin()+4)return {ToolPortKind::Return,1.f,.99f,"player journey request",sizeof(navigation::PlayerJourneyRequest)};
         if(pin==live_use_pin())return {ToolPortKind::Argument,0.f,.97f,"live actor use",sizeof(LiveUseIntent)};
         if(pin==circulation_health_pin()+1)return {ToolPortKind::Return,1.f,.99f,"actor admission",sizeof(WalkEdit)};
         if(pin==circulation_health_pin())return {ToolPortKind::Argument,0.f,.98f,"circulation health",sizeof(AvatarCirculationHealth)};
@@ -137,8 +151,9 @@ public:
                 }
                 const auto leaving=departing_actors_.find(order.identity);
                 const auto anchor=movement.keyed==2&&leaving!=departing_actors_.end()?leaving->second:0;
+                const bool return_inventory = movement.keyed == 2 && (anchor || !retain_inventory_on_disconnect_);
                 if(!ports.can_publish(ports.host,keyed_pin(),1)||(anchor&&!ports.can_publish(ports.host,keyed_pin()+1,1))||
-                    (movement.keyed==2&&!order_room(ports)))break;
+                    (return_inventory&&!order_room(ports)))break;
                 // The walker is returning a previously admitted action. Its
                 // physical endpoint precedes any later freeze or mode change.
                 column<std::int64_t>(o,"occupant_room")[slot]=order.a;
@@ -150,7 +165,7 @@ public:
                         const RecordedModeAnchor request{{anchor,movement.eye,int(order.a),1024,512,1},movement.direction};
                         if(!ports.publish(ports.host,keyed_pin()+1,&request,sizeof(request)))throw std::runtime_error("Cannot publish the accepted recorded-mode anchor");
                     }
-                    order_inventory(ports,slot,inventory_put_back);   // a tool goes back to where it is kept
+                    if (return_inventory) order_inventory(ports,authority(o,slot),inventory_put_back);
                     keyed_actors_.erase(order.identity);departing_actors_.erase(order.identity);network_cameras_.erase(order.identity);
                 } else network_cameras_[order.identity]=movement;
                 movement_pending_.reset();
@@ -225,6 +240,7 @@ public:
                 if(feedback->stopped&&!circulation_enabled_)column<std::int64_t>(o,"occupant_flags")[feedback->victim]|=frozen;
             }
         }
+        if (player_journeys_) send_player_journey(o,ports);
         send(o,ports,context.tick_id);
     }
 private:
@@ -259,6 +275,24 @@ private:
         if(slot<0||slot==local_||(column<std::int64_t>(o,"occupant_flags")[slot]&(banned|frozen|unconscious)))return {};
         return std::uint64_t(slot);
     }
+    void send_player_journey(const ToolTableObject& o,const ToolRowPortAccess& ports) {
+        const auto output=keyed_pin()+4;
+        if (!ports.can_publish(ports.host,output,1)) return;
+        MapPlayerJourney order{};
+        std::size_t bytes{};
+        if (!ports.consume(ports.host,keyed_pin()+3,&order,sizeof(order),&bytes) ||
+            bytes!=sizeof(order) || !order.destination.ticket) return;
+        const auto& id=order.seat.identity;
+        const auto slot=keyed_slot(o,id);
+        const auto camera=network_cameras_.find(id);
+        if (!slot || keyed_actors_.at(id)!=order.seat.session || camera==network_cameras_.end()) return;
+        const auto& movement=camera->second;
+        const auto& eye=movement.eye;
+        const navigation::PlayerJourneyRequest request{order.seat,order.destination,
+            {eye[0],eye[1],eye[2],eye[1]-movement.order.feet[1],0.,0,true,false,false,false,false,true}};
+        if (!ports.publish(ports.host,output,&request,sizeof(request)))
+            throw std::runtime_error("Cannot publish an admitted player's route request");
+    }
     bool send_keyed(const ToolRowPortAccess& ports,const WalkEdit& edit) {
         return ports.publish(ports.host,circulation_health_pin()+1,&edit,sizeof(edit));
     }
@@ -267,13 +301,27 @@ private:
         const int pin=keyed_pin()+2;
         return (ports.connected&&!ports.connected(ports.host,pin))||ports.can_publish(ports.host,pin,1);
     }
-    void order_inventory(const ToolRowPortAccess& ports,std::int64_t actor,std::int64_t action,std::int64_t target=0) const {
+    ActorAccess authority(const ToolTableObject& o,std::uint64_t actor) const {
+        return {actor, (column<std::int64_t>(o,"occupant_flags")[actor] & guest) != 0};
+    }
+    void order_inventory(const ToolRowPortAccess& ports,ActorAccess actor,std::int64_t action,std::int64_t target=0) const {
         const int pin=keyed_pin()+2;
         const InventoryOrder order{0,actor,action,target};
         if(!ports.connected||ports.connected(ports.host,pin))ports.publish(ports.host,pin,&order,sizeof(order));
     }
     bool apply_keyed_event(const ToolTableObject& o,const ToolRowPortAccess& ports,const MapPlaybackEvent& event) {
         if(!ports.can_publish(ports.host,circulation_health_pin()+1,1))return false;
+        if(event.kind==MapPlaybackEvent::player_service) {
+            const auto request=map_service(event);
+            const auto& seat=request.seat;
+            const auto slot=keyed_slot(o,seat.identity);
+            if(!player_journeys_ || !slot || keyed_actors_.at(seat.identity)!=seat.session ||
+               !request.ticket || request.target<0)return true;
+            const auto actor=authority(o,*slot);
+            if(actor.guest)return true;
+            return send_keyed(ports,keyed_edit(WalkEdit::keyed_service,KeyedActorService{
+                seat.identity,seat.session,actor,request.ticket,request.target}));
+        }
         if(event.kind==MapPlaybackEvent::live_leave) {
             const auto mode=map_mode(event);
             if(!keyed_actors_.contains(mode.identity)||keyed_actors_.at(mode.identity)!=mode.session||departing_actors_.contains(mode.identity))return true;
@@ -281,11 +329,19 @@ private:
             departing_actors_.emplace(mode.identity,mode.return_ticket);return true;
         }
         if(event.kind==MapPlaybackEvent::live_enter) {
-            const auto mode=map_mode(event);auto seat=KeyedActorSeat{mode.identity,mode.room,mode.eye,mode.direction};
+            const auto mode=map_mode(event);auto seat=KeyedActorSeat{mode.identity,mode.room,mode.eye,mode.direction,mode.session};
             const auto identity=identity_text(seat.identity);
             const auto session=mode.session;
             if(!session||identity.empty()||!identity.starts_with("web-")||keyed_actors_.contains(seat.identity))return true;
+            if (seat_limits_ ? (mode.seat_kind != MapLiveMode::public_guest && mode.seat_kind != MapLiveMode::authenticated)
+                             : (mode.seat_kind != MapLiveMode::legacy)) return true;
+            const auto guest_seat = mode.seat_kind == MapLiveMode::public_guest;
             auto slot=slot_of(o,identity);
+            const auto pools = open_seats(o, slot >= 0);
+            if (seat_limits_ && pools[guest_seat ? 0 : 1] == 0)
+                return true;
+            if (slot >= 0 && bool(column<std::int64_t>(o,"occupant_flags")[slot] & guest) != guest_seat)
+                return true;
             if(slot<0) {
                 // A freshly qualified browser starts at the authored entrance.
                 // No presentation or VCR is required to create this actor.
@@ -293,6 +349,7 @@ private:
                 MapOrder spawn{MapOrder::occupant};spawn.identity=seat.identity;spawn.a=seat.room;
                 spawn.feet={seat.eye[0],seat.eye[1]-WalkActor::eye_height,seat.eye[2]};apply(o,spawn);
                 slot=slot_of(o,identity);
+                if (slot >= 0 && guest_seat) column<std::int64_t>(o,"occupant_flags")[slot] |= guest;
             }
             if(slot<0||slot==local_||(column<std::int64_t>(o,"occupant_flags")[slot]&(banned|frozen|unconscious)))return true;
             const auto* feet=column<double>(o,"occupant_feet")+3*slot;
@@ -317,8 +374,8 @@ private:
            (std::int64_t(frame[6])&signals::player_finder))return true;
         if(const auto choice=std::int64_t(frame[6])>>signals::player_slot_shift) {
             if(!order_room(ports))return false;
-            if(choice<signals::player_first_item)order_inventory(ports,std::int64_t(*actor),inventory_choose,choice-1);
-            else order_inventory(ports,std::int64_t(*actor),inventory_hold,choice-signals::player_first_item);
+            if(choice<signals::player_first_item)order_inventory(ports,authority(o,*actor),inventory_choose,choice-1);
+            else order_inventory(ports,authority(o,*actor),inventory_hold,choice-signals::player_first_item);
             frame[6]=double(std::int64_t(frame[6])&((std::int64_t{1}<<signals::player_slot_shift)-1));
         }
         return send_keyed(ports,keyed_edit(WalkEdit::keyed_control,control));
@@ -337,9 +394,9 @@ private:
         if(request.eye[0]!=feet[0]||request.eye[1]-WalkActor::eye_height!=feet[1]||request.eye[2]!=feet[2])return {};
         const auto d=request.direction;
         if(std::abs(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-1.)>1e-6)return {};
-        return AdmittedUse{std::uint64_t(index),request.eye,request.direction};
+        return AdmittedUse{authority(o,index),request.eye,request.direction};
     }
-    std::optional<std::uint64_t> live_actor(const ToolTableObject& o,const LiveFireIntent& intent) const {
+    std::optional<ActorAccess> live_actor(const ToolTableObject& o,const LiveFireIntent& intent) const {
         const auto end=std::ranges::find(intent.identity,'\0');
         if(end==intent.identity.end()||!std::all_of(end,intent.identity.end(),[](char c){return c==0;}))return {};
         const std::string_view identity(intent.identity.data(),std::size_t(end-intent.identity.begin()));
@@ -352,13 +409,19 @@ private:
         if(std::abs(d[0]*d[0]+d[1]*d[1]+d[2]*d[2]-1.)>1e-6)return {};
         // The source is the existing native walker, and its eye at the pull is authoritative.
         // The map's independently delivered location update may already describe a later step.
-        return std::uint64_t(index);
+        return authority(o,index);
     }
     bool playback(const ToolTableObject& o,const ToolRowPortAccess& ports) {
         if(!playback_pending_) {
             MapPlaybackEvent event{};std::size_t size{};
             if(!ports.consume(ports.host,pins+10,&event,sizeof(event),&size))return false;
-            if(size!=sizeof(event)||event.kind>(keyed_live_actors_?MapPlaybackEvent::live_leave:MapPlaybackEvent::trigger))return true;
+            if (size==sizeof(event) && keyed_live_actors_ && event.kind==MapPlaybackEvent::network_request) {
+                // The returning network subscriber needs the current roster even
+                // when the world has been still since the previous connection.
+                network_sent_.clear();
+                return true;
+            }
+            if(size!=sizeof(event)||event.kind>(keyed_live_actors_?MapPlaybackEvent::player_service:MapPlaybackEvent::trigger))return true;
             playback_pending_=event;
         }
         const auto& event=*playback_pending_;
@@ -528,6 +591,23 @@ private:
         default: return false;
         }
     }
+    std::array<std::size_t,2> open_seats(const ToolTableObject& o, bool owns_slot = false) const {
+        if (!seat_limits_) return {};
+        const auto occupied = *column<std::int64_t>(o,"occupant_count");
+        const auto free = capacity_ - std::min(capacity_, std::size_t(std::max<std::int64_t>(0, occupied)));
+        const auto* flags = column<std::int64_t>(o,"occupant_flags");
+        std::size_t public_used = 0, reserved_used = 0;
+        for (const auto& [identity, session] : keyed_actors_) {
+            const auto slot = slot_of(o,identity_text(identity));
+            if (slot < 0) continue;
+            if (flags[slot] & guest) ++public_used;
+            else ++reserved_used;
+        }
+        const auto reserved = seat_limits_->reserved - std::min<std::size_t>(reserved_used, seat_limits_->reserved);
+        const auto public_spaces = seat_limits_->public_seats - std::min<std::size_t>(public_used, seat_limits_->public_seats);
+        if (owns_slot) return {public_spaces,reserved};
+        return {std::min(public_spaces, free - std::min(reserved,free)), std::min(reserved,free)};
+    }
     void send(const ToolTableObject& o, const ToolRowPortAccess& ports, uint64_t tick) {
         namespace s = map_state;
         state_.assign(s::header,0.);
@@ -585,9 +665,23 @@ private:
                 // camera exists only after the map accepted a physical movement.
                 auto network=state_;
                 const auto start=network.size();
-                network.insert(network.end(),{double(map_state::network_camera_magic),1.,0.});
+                network.insert(network.end(),{double(map_state::network_camera_magic),seat_limits_ ? 3. : 1.,0.});
+                if (seat_limits_) {
+                    const auto pools = open_seats(o);
+                    network.insert(network.end(),{double(pools[0]),double(pools[1]),0.});
+                    // The player machine answers the seat request itself. A text
+                    // head needs neither a camera movement nor a renderer.
+                    for (const auto& [identity,session] : keyed_actors_) {
+                        const auto slot=slot_of(o,identity_text(identity));
+                        if (slot<0 || departing_actors_.contains(identity)) continue;
+                        network.insert(network.end(),{double(slot),double(std::uint32_t(session)),
+                            double(std::uint32_t(session>>32))});
+                        ++network[start+5];
+                    }
+                }
                 for(const auto& [identity,movement]:network_cameras_) {
                     const auto actor=keyed_actors_.find(identity);
+                    if (seat_limits_ && departing_actors_.contains(identity)) continue;
                     if(actor==keyed_actors_.end()||slot_of(o,identity_text(identity))!=std::int64_t(movement.actor_slot))continue;
                     const auto session=actor->second;
                     network.insert(network.end(),{double(movement.actor_slot),double(std::uint32_t(session)),
@@ -639,7 +733,8 @@ private:
     std::vector<std::vector<double>> learning_sent_;
     AvatarIoTrace learning_trace_;
     std::vector<std::int64_t> admission_sent_;
-    bool circulation_enabled_{},keyed_live_actors_{};
+    bool circulation_enabled_{},keyed_live_actors_{},retain_inventory_on_disconnect_{},player_journeys_{};
+    std::optional<HouseMapSettings::SeatLimits> seat_limits_;
     std::int64_t keyed_spawn_room_{-1};std::array<double,3> keyed_spawn_eye_{},keyed_spawn_direction_{};
     std::map<WalkActorIdentity,std::uint64_t> keyed_actors_;
     std::map<WalkActorIdentity,std::uint64_t> departing_actors_;

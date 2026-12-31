@@ -60,6 +60,7 @@ struct Reading {
     double looking{}, observe{}, ticks{}, scheduled_tick_ms{};
     std::uint64_t loan{};            // which of the edge meter's loans counted this, where it was asked for
     std::vector<Instance> joined;    // instance 1 and on
+    std::vector<nodus::canvas_hook::TimingLink> connections; // table indices in the joined reading
     // Tables that would do well as one, or that a unit stands for already (graph_cluster.h), by this reading's numbers.
     struct Unit {
         std::vector<int> tables;     // in the order they were taken in
@@ -202,6 +203,7 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
     out.run = double(s.header.monotonic_ns) * 1e-9;
     out.observe = double(s.observe_ns) * 1e-9;
     out.loan = s.loan;
+    out.connections = s.links;
     const auto measuring = measuring_ns(s);
     std::size_t row = 0;
     for (const auto& t : s.tables) {
@@ -280,6 +282,33 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
     return out;
 }
 
+// Draw the four transport paths, including when the connection has no traffic.
+inline void connect_link(Reading& to, int first, int own, int here, int tables, int theirs, int there,
+                         const std::array<uint64_t, 9>& n, int inst) {
+    const auto ends = [&](int first, int last, int sender, const char* kind) -> std::pair<int, int> {
+        const auto rows = [&](int t) { std::vector<std::string> of; const auto& all = to.tables[std::size_t(t)].rows; for (std::size_t at = 0; at <= all.size();) { const auto end = std::min(all.find(" | ", at), all.size()); of.push_back(all.substr(at, end - at)); at = end + 3; } return of; };
+        if (sender < 0 || first + sender >= last) return {-1, 0};
+        std::string id;
+        for (const auto& r : rows(first + sender)) if (r.ends_with(".bulk.send")) { id = r.substr(0, r.size() - 10); break; }
+        if (!id.empty()) for (int t = first; t < last; ++t) { const auto of = rows(t); for (std::size_t r = 0; r < of.size(); ++r) if (of[r] == id + kind) return {t, int(r)}; }
+        return {-1, 0};
+    };
+    const auto lay = [&](bool out, const char* kind, std::uint64_t packets, std::uint64_t bytes, std::uint64_t refused, std::uint64_t dropped) {
+        const std::string send = std::string(kind) + ".send", receive = std::string(kind) + ".receive";
+        const auto a = out ? ends(first, own, here, send.c_str()) : ends(tables, theirs, there, send.c_str());
+        const auto b = out ? ends(tables, theirs, there, receive.c_str()) : ends(first, own, here, receive.c_str());
+        if (a.first < 0 || b.first < 0) return;
+        if (std::any_of(to.paths.begin(), to.paths.end(), [&](const auto& p) {
+            return p.link && p.a == a.first && p.b == b.first && p.from == a.second && p.to == b.second;
+        })) return;
+        Path p{a.first, b.first, a.second, b.second, -2, int(to.paths.size()), true, {}, inst, true};
+        p.r.feeds = 1; p.r.slots = 1; p.r.metered = true; p.r.writes = p.r.reads = packets; p.r.bytes = bytes; p.r.refused = refused; p.r.dropped = dropped;
+        to.paths.push_back(p);
+    };
+    lay(true, ".bulk", n[4], n[2], n[7], 0); lay(false, ".bulk", n[5], n[3], 0, n[8]);
+    lay(true, ".control", n[0], 256 * n[0], n[6], 0); lay(false, ".control", n[1], 256 * n[1], 0, 0);
+}
+
 // A linked instance's reading joins after this one's tables and canvases, whose numbers stay as they are. One that another
 // passed on is joined to that other, which came before it.
 inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
@@ -314,15 +343,6 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
         k.inst = inst;
         to.kits.push_back(std::move(k));
     }
-    // The link's two ends, by the rows of the table that sends on it on either side.
-    const auto ends = [&](int first, int last, int sender, const char* kind) -> std::pair<int, int> {
-        const auto rows = [&](int t) { std::vector<std::string> of; const auto& all = to.tables[std::size_t(t)].rows; for (std::size_t at = 0; at <= all.size();) { const auto end = std::min(all.find(" | ", at), all.size()); of.push_back(all.substr(at, end - at)); at = end + 3; } return of; };
-        if (sender < 0 || first + sender >= last) return {-1, 0};
-        std::string id;
-        for (const auto& r : rows(first + sender)) if (r.ends_with(".bulk.send")) { id = r.substr(0, r.size() - 10); break; }
-        if (!id.empty()) for (int t = first; t < last; ++t) { const auto of = rows(t); for (std::size_t r = 0; r < of.size(); ++r) if (of[r] == id + kind) return {t, int(r)}; }
-        return {-1, 0};
-    };
     const int first = to.canvases.empty() ? 0 : to.canvases[home], own = int(home) + 1 < canvases ? to.canvases[home + 1] : tables;
     // The link it is seen over, as this instance names it: what a kit planted for it says.
     if (peer.link.here >= 0 && first + peer.link.here < own) {
@@ -331,18 +351,34 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
         if (!peer.link.via.empty()) to.joined.back().link = peer.link.via + "/" + to.joined.back().link;
     }
     const int theirs = from.canvases.size() > 1 ? from.canvases[1] + tables : int(to.tables.size());
-    const auto& n = peer.link.counts;
-    const auto lay = [&](bool out, const char* kind, std::uint64_t packets, std::uint64_t bytes, std::uint64_t refused, std::uint64_t dropped) {
-        const std::string send = std::string(kind) + ".send", receive = std::string(kind) + ".receive";
-        const auto a = out ? ends(first, own, peer.link.here, send.c_str()) : ends(tables, theirs, peer.snapshot.asked_by, send.c_str());
-        const auto b = out ? ends(tables, theirs, peer.snapshot.asked_by, receive.c_str()) : ends(first, own, peer.link.here, receive.c_str());
-        if (a.first < 0 || b.first < 0) return;
-        Path p{a.first, b.first, a.second, b.second, -2, int(to.paths.size()), true, {}, inst, true};
-        p.r.feeds = 1; p.r.slots = 1; p.r.metered = true; p.r.writes = p.r.reads = packets; p.r.bytes = bytes; p.r.refused = refused; p.r.dropped = dropped;
-        to.paths.push_back(p);
+    for (auto& link : from.connections) {
+        link.table += tables;
+        to.connections.push_back(link);
+    }
+    connect_link(to, first, own, peer.link.here, tables, theirs, peer.snapshot.asked_by, peer.link.counts, inst);
+}
+
+// Connections belong to the transports, whether or not an observer looks across them.
+inline void connect_reported_links(Reading& reading) {
+    using Endpoints = std::array<const nodus::canvas_hook::TimingLink*, 2>;
+    std::map<std::array<uint8_t, 16>, Endpoints> pairs;
+    for (const auto& link : reading.connections) {
+        auto& end = pairs[link.connection][link.role - 1];
+        if (!end) end = &link;
+    }
+    const auto first = [&](int table) { return reading.canvases[std::size_t(reading.tables[std::size_t(table)].canvas)]; };
+    const auto limit = [&](int table) {
+        const auto next = std::size_t(reading.tables[std::size_t(table)].canvas) + 1;
+        return next < reading.canvases.size() ? reading.canvases[next] : int(reading.tables.size());
     };
-    lay(true, ".bulk", n[4], n[2], n[7], 0); lay(false, ".bulk", n[5], n[3], 0, n[8]);
-    lay(true, ".control", n[0], 256 * n[0], n[6], 0); lay(false, ".control", n[1], 256 * n[1], 0, 0);
+    for (const auto& [_, pair] : pairs) {
+        const auto* host = pair[0];
+        const auto* dialer = pair[1];
+        if (!host || !dialer || first(host->table) == first(dialer->table)) continue;
+        const int a = first(host->table), b = first(dialer->table);
+        connect_link(reading, a, limit(host->table), host->table - a, b, limit(dialer->table), dialer->table - b,
+                     host->counts, reading.tables[std::size_t(host->table)].inst);
+    }
 }
 
 // One interval: the later sample less the earlier of the same graph. A meter that began again in between is taken whole.

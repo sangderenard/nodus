@@ -57,6 +57,7 @@ inline constexpr int raster_photo_pin = 50;
 // Then the monitors: port raster_panel_pin + k takes the picture of the package's k-th panel_screen line (a pixel frame,
 // U8 [h, w, 4], top row first). The line ends with whose picture it is, for the house builder's cables.
 inline constexpr int raster_panel_pin = 51, raster_panel_count = 8;
+inline constexpr int raster_cable_meter_pin = raster_panel_pin + raster_panel_count;
 inline constexpr std::size_t photo_head = 39;
 
 inline std::vector<double> encode_photo_order(const PhotoOrder& o) {

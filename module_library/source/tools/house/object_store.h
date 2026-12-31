@@ -47,13 +47,26 @@ struct ObjectClassSettings {
     }
 };
 ITool* make_object_class_row();
-// The interior design layer's row: 0 class changes in (every class's own cable), 1 the reference copy's deltas out.
-// The row "object_store", made with no arguments: its one setting is the class count (magic 'OSTO', version 1).
+// Object Library directory reads: 2 takes a query, 3 returns a rank-one U8 tensor with this reply header followed
+// by entries in directory/field order. A refused or incomplete query has ready=0 and no entries.
+struct ObjectInstanceQuery { std::uint64_t ticket{}; };
+struct ObjectInstanceReply { std::uint64_t ticket{}; std::uint32_t ready{}, entries{}; };
+struct ObjectInstanceOrdinal { std::uint32_t object_class{}, column{}, field{}; std::int32_t ordinal{}; };
+static_assert(sizeof(ObjectInstanceQuery)==8 && sizeof(ObjectInstanceReply)==16 && sizeof(ObjectInstanceOrdinal)==16);
+
+// The directory row: 0 legacy class changes in, 1 existing changes out, 2/3 query/reply, 4+class dedicated
+// incoming change feeds when v2 settings declare schemas. Keep the row last in its table to use the full port range.
 struct ObjectStoreSettings {
     std::uint32_t classes{};
+    std::vector<ObjectClassSettings> instance_classes;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        return house::open_settings(w, house::magic("OSTO"), 1) && w(classes).ok;
+        const bool instances = !instance_classes.empty();
+        if ((instances && instance_classes.size()!=classes) ||
+            !house::open_settings(w,house::magic("OSTO"),instances ? 2 : 1) || !w(classes).ok) return false;
+        for (const auto& cls : instance_classes)
+            if (!cls.serialize(out)) return false;
+        return true;
     }
 };
 ITool* make_object_store_row();

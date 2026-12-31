@@ -21,6 +21,7 @@ class GraphRunReport {
 public:
     using Clock = std::chrono::steady_clock;
     using Snapshot = canvas_hook::TimingSnapshot;
+    using Connection = decltype(canvas_hook::TimingLink::connection);
 
     GraphRunReport(std::string path, std::string id, std::string label)
         : path_(std::move(path)), id_(std::move(id)), label_(std::move(label)) {
@@ -104,20 +105,31 @@ public:
     // A linked instance's snapshot (graph_peer.h), shown beside this graph's from the next page on. Its counters are taken
     // from the first one that came, over that instance's own clock: two hosts' ticks are not comparable. One that starts
     // its counting again, or whose graph changed, is measured from there. At most `most_peers`; one gone quiet leaves.
-    bool offer_peer(const std::string& name, Snapshot snapshot, house_load::GraphPeerLink link) {
+    bool offer_peer(const std::string& name, Snapshot snapshot, house_load::GraphPeerLink link,
+                    std::optional<Connection> play = {}) {
+        // A late answer in a queue must not restore a seat the portal has disarmed.
+        if (play && (*play == Connection{} || !link.via.empty())) return false;
         const auto at = peers_.find(name);
         if (at == peers_.end() && peers_.size() >= most_peers) return false;
         // One this instance sees for itself, or already hears of from another, is not taken from here too.
         if (at != peers_.end() && !link.via.empty() && at->second.link.via != link.via && Clock::now() - at->second.came <= quiet) return true;
         auto& peer = peers_[name];
-        if (!peer.first || !follows(*peer.first, snapshot) || (peer.last && !follows(*peer.last, snapshot)))
+        if (!peer.first || peer.play != play || !follows(*peer.first, snapshot) || (peer.last && !follows(*peer.last, snapshot)))
             peer.first = std::make_shared<const Snapshot>(snapshot), peer.link_first = link;
+        peer.play = play;
         peer.last = std::make_shared<const Snapshot>(std::move(snapshot));
         peer.link = link;
         peer.came = Clock::now();
         return true;
     }
     void drop_peer(const std::string& name) { peers_.erase(name); }
+    // The endpoint keeps its last connection during transport silence. Only
+    // revocation, expiry, or reuse of this seat replaces that identity.
+    void observe_play_seat(const std::string& name, int32_t table, const Connection& current) {
+        const auto it = peers_.find(name);
+        if (it != peers_.end() && it->second.link.here == table && it->second.play && *it->second.play != current)
+            peers_.erase(it);
+    }
     // How many peers there are now; the one at `which`, in name order, is put in `out`.
     // Those another passed on come after all this instance sees for itself. `except`: only the latter, and not the one whose
     // link's table here is that.
@@ -151,7 +163,12 @@ public:
     }
 
 private:
-    struct Peer { std::shared_ptr<const Snapshot> first, last; house_load::GraphPeerLink link_first, link; Clock::time_point came{}; };
+    struct Peer {
+        std::shared_ptr<const Snapshot> first, last;
+        house_load::GraphPeerLink link_first, link;
+        Clock::time_point came{};
+        std::optional<Connection> play;
+    };
     static constexpr size_t most_peers = 32;
     static constexpr Clock::duration quiet = std::chrono::seconds(30);
     std::map<std::string, Peer> peers_;   // the graph's own thread only; a sample carries shared copies to the writer
@@ -178,6 +195,11 @@ private:
         const auto less = [](auto& value, auto before) { value -= std::min(value, before); };
         out.ticks = now.ticks - std::min(now.ticks, was.ticks);
         for (size_t i = 0; i < out.link.counts.size(); ++i) less(out.link.counts[i], peer.link_first.counts[i]);
+        for (auto& link : now.links) {
+            const auto old = std::find_if(was.links.begin(), was.links.end(), [&](const auto& l) { return l.connection == link.connection; });
+            if (old != was.links.end())
+                for (size_t i = 0; i < link.counts.size(); ++i) less(link.counts[i], old->counts[i]);
+        }
         for (size_t i = 0; i < now.tables.size(); ++i) {
             less(now.tables[i].head.runs, was.tables[i].head.runs);
             less(now.tables[i].head.wall_seconds, was.tables[i].head.wall_seconds);
