@@ -78,6 +78,19 @@ function shellOf(g,p,lay,ball){ const latitude=ball.sliceBand||BAND, strips=[], 
   const mid=near?plus(ball.c,unitOf(plus(near,ball.c,-1)),R*1.03):plus(ball.c,du,R);
   return {g,strips,dots:[],mid,seat:mid,ink:STEEL,called:g.tables.length,name:g.forming?fusingName(g.forming):g.tables.length+' tables run as one row, asleep inside'}; }
 const fusingFor=s=>s<60?s+' s':Math.floor(s/60)+' min '+s%60+' s', fusingName=f=>f.now+', '+fusingFor(f.for);
+// What a unit's tables were joined to, its bud keeps: every cable that comes to one of them from outside goes on from where it
+// ends, thinner and thinner, round the shell like a tendril and up onto the bud's sphere. In the order they lie round the bud,
+// so they do not cross at it. They reach out while the bud draws in (way 2 to 3).
+const TENDRILS=240, REACH=[2.02,2.98];
+function tendrilsOf(g,p,lay,ball,A,side,up,seat,R){ const mine=new Set(g.tables), dot=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2], out=[];
+  pathsOf(p).forEach(e=>{ if(mine.has(e.a)===mine.has(e.b)||e.a===g.unit||e.b===g.unit||out.length>=TENDRILS) return; const away=mine.has(e.a), leaf=lay.leaf.get((away?e.a:e.b).key); if(!leaf) return;
+    const from=plus(leaf.p,ball.c,-1), d=len(from)>1e-4?unitOf(from):A; out.push({away,p:leaf.p,d,q:Math.atan2(dot(d,up),dot(d,side))}); });
+  out.sort((a,b)=>a.q-b.q); const n=out.length; let sx=0,sy=0; out.forEach((t,i)=>{ const q=t.q-2*Math.PI*i/n; sx+=Math.cos(q); sy+=Math.sin(q); }); const turn=Math.atan2(sy,sx);
+  return out.map((t,i)=>{ const q=2*Math.PI*i/n+turn, round=plus(side.map(v=>v*Math.cos(q)),up,Math.sin(q)), foot=unitOf(plus(A,round,.3)), L=plus(seat,unitOf(plus(round,A,-.45)),R), high=.014+.006*(i%4), wave=.05*(i%5-2)/2;
+    const c=Math.max(-1,Math.min(1,dot(t.d,foot))), om=Math.acos(c), aside=unitOf(cross(foot,Math.abs(dot(foot,t.d))<.999?t.d:round)), over=unitOf(foot.map((v,k)=>v-t.d[k]*c+(om>3?round[k]:0)+1e-9)), pts=[t.p];
+    const at=f=>plus(ball.c,unitOf(plus(plus(t.d.map(v=>v*Math.cos(om*f)),over,Math.sin(om*f)),aside,wave*Math.sin(Math.PI*f)*Math.min(1,om))),ball.r*(1+high*Math.min(1,f*8)));
+    for(let k=1;k<=26;k++) pts.push(at(k/26)); const S=pts[26], along=plus(S,pts[25],-1), k1=plus(S,along,2), k2=plus(L,plus(L,seat,-1),.6); for(let k=1;k<=10;k++) pts.push(bend(S,k1,k2,L,k/10));
+    return {pts,b0:REACH[0],b1:REACH[1],col:t.away?AWAY:INTO,w0:1.7,w1:.35}; }); }
 // One bud's strips. `ball` is the sphere it grows on, `bed` the one it roots in or null.
 function budOf(g,p,lay,ball,bed){ let n=g.tables.length, called=n; const strips=[], at=(d,h)=>plus(ball.c,d,ball.r*(1+h)), ink=g.unit?STEEL:g.kit&&g.kit.handed?GOLD:g.kit&&g.kit.stage===5?[150,150,160]:MINT;
   const strip=(a,b,c,d,b0,b1,col,w0,w1=w0,m=BUDSTEPS)=>{ const pts=[]; for(let i=0;i<=m;i++) pts.push(bend(a,b,c,d,i/m)); strips.push({pts,b0,b1,col,w0,w1}); };
@@ -113,7 +126,7 @@ function budOf(g,p,lay,ball,bed){ let n=g.tables.length, called=n; const strips=
   } else strip(T,plus(T,A,ball.r*.03),plus(T,A,ball.r*.05),plus(T,A,ball.r*(clean?.09:.05)),.7,1,ink,1.6+.5*Math.sqrt(n),clean?.6:1.6);
   const mid=at(A,top.h*.55), seat=at(A,.17);
   if(g.unit&&!g.unit.capsule) [[A,side],[side,up],[up,A]].forEach(([x,y])=>{ const R=ball.r*.3*.5, f=.5523*R, P=(q,l)=>plus(plus(seat,x,R*Math.cos(q)-l*Math.sin(q)),y,R*Math.sin(q)+l*Math.cos(q)); for(let k=0;k<4;k++){ const c=k*Math.PI/2; strip(P(c,0),P(c,f),P(c+Math.PI/2,-f),P(c+Math.PI/2,0),2,2,STEEL,2.2,2.2,8); } });
-  if(g.unit){ const u=lay.leaf.get(g.unit.key).p, k=at(unitOf(plus(u,ball.c,-1)),.1); strip(u,k,plus(seat,plus(k,seat,-1),.5),seat,2,2,STEEL,1.2); }   // the table that stands for them, tied to it
+  if(g.unit){ const u=lay.leaf.get(g.unit.key).p, k=at(unitOf(plus(u,ball.c,-1)),.1); strip(u,k,plus(seat,plus(k,seat,-1),.5),seat,2,2,STEEL,1.2); strips.push(...tendrilsOf(g,p,lay,ball,A,side,up,seat,ball.r*.15)); }   // the table that stands for them, tied to it
   return {g,strips,dots,mid,seat,ink,called,base:[...ball.c,ball.r],name:g.kit?kitName(g.kit,called):n+(g.to?' handed to '+g.to:' tables as one')}; }
 )JS"
 R"JS(// The middle of each instance's sphere: a clear ball for all of it at once. Size: the time its tables take in a game tick.

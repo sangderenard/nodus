@@ -10,6 +10,7 @@
 // instance's own sphere once its graph is seen.
 #include "graph_view_model.h"
 
+#include <algorithm>
 #include <cctype>
 #include <map>
 
@@ -37,6 +38,46 @@ struct Bud {
 inline V unit_of(V a) { return a * (1.f / length(a)); }
 inline V bend(V a, V b, V c, V d, float u) { const float v = 1 - u; return a * (v * v * v) + b * (3 * u * v * v) + c * (3 * u * u * v) + d * (u * u * u); }
 
+// What a unit's tables were joined to, its bud keeps: every cable that comes to one of them from outside goes on from where it
+// ends, thinner and thinner, round the shell like a tendril and up onto the bud's sphere. In the order they lie round the bud,
+// so they do not cross at it. They reach out while the bud draws in (way 2 to 3).
+inline std::vector<Strip> tendrils_of(const Reading& g, const Shape& shape, const Reading::Unit& group, const Ball& ball, V A, V side, V up, V seat, float R) {
+    constexpr std::size_t most = 240;
+    constexpr float pi = 3.1415927f;
+    const auto dot = [](V a, V b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const auto mine = [&](int t) { return std::find(group.tables.begin(), group.tables.end(), t) != group.tables.end(); };
+    struct End { bool away; V p, d; float q; };
+    std::vector<End> ends;
+    for (const Path& e : g.paths) {
+        const bool away = mine(e.a);
+        if (away == mine(e.b) || e.a == group.unit || e.b == group.unit || ends.size() >= most) continue;
+        const V p = shape.nodes[std::size_t(shape.leaf[std::size_t(away ? e.a : e.b)])].p, from = p - ball.c, d = length(from) > 1e-4f ? unit_of(from) : A;
+        ends.push_back({away, p, d, std::atan2(dot(d, up), dot(d, side))});
+    }
+    std::stable_sort(ends.begin(), ends.end(), [](const End& a, const End& b) { return a.q < b.q; });
+    const float n = float(ends.size());
+    float sx = 0, sy = 0;
+    for (std::size_t i = 0; i < ends.size(); ++i) { const float q = ends[i].q - 2 * pi * float(i) / n; sx += std::cos(q); sy += std::sin(q); }
+    const float turn = std::atan2(sy, sx);
+    std::vector<Strip> out;
+    for (std::size_t i = 0; i < ends.size(); ++i) {
+        const End& t = ends[i];
+        const float q = 2 * pi * float(i) / n + turn, high = .014f + .006f * float(i % 4), wave = .05f * (float(i % 5) - 2) / 2;
+        const V round = side * std::cos(q) + up * std::sin(q), foot = unit_of(A + round * .3f), L = seat + unit_of(round - A * .45f) * R;
+        const float c = std::clamp(dot(t.d, foot), -1.f, 1.f), om = std::acos(c);
+        const V aside = unit_of(cross(foot, std::fabs(c) < .999f ? t.d : round)), over = unit_of(foot - t.d * c + (om > 3 ? round : V{}) + V{1e-9f, 1e-9f, 1e-9f});
+        Strip s{{t.p}, 2.02f, 2.98f, t.away ? away_ink : into_ink, 1.7f, .35f};
+        for (int k = 1; k <= 26; ++k) {
+            const float f = float(k) / 26;
+            s.pts.push_back(ball.c + unit_of(t.d * std::cos(om * f) + over * std::sin(om * f) + aside * (wave * std::sin(pi * f) * std::min(1.f, om))) * (ball.r * (1 + high * std::min(1.f, f * 8))));
+        }
+        const V S = s.pts[26], k1 = S + (S - s.pts[25]) * 2.f, k2 = L + (L - seat) * .6f;
+        for (int k = 1; k <= 10; ++k) s.pts.push_back(bend(S, k1, k2, L, float(k) / 10));
+        out.push_back(std::move(s));
+    }
+    return out;
+}
+
 // One bud's strips. `ball` is the sphere it grows on, `bed` the one it roots in or null.
 inline std::string kit_words(const Reading::Kit& k, int n, const std::string& to_name) {
     const std::string to = to_name.empty() ? "the other instance" : to_name, kit = "kit of " + std::to_string(n);
@@ -61,7 +102,7 @@ inline std::string kit_words(const Reading::Kit& k, int n, const std::string& to
     return kit + " compiled here";
 }
 
-inline Bud bud_of(const Reading&, const Shape& shape, const Reading::Unit& group, const Reading::Kit* kit, const Ball& ball, const Ball* bed, const std::string& to_name) {
+inline Bud bud_of(const Reading& g, const Shape& shape, const Reading::Unit& group, const Reading::Kit* kit, const Ball& ball, const Ball* bed, const std::string& to_name) {
     Bud out;
     out.tables = group.tables; out.unit_table = group.unit; out.unit = group.unit >= 0; out.key = group.key(); out.kit = kit != nullptr; out.handed = kit && kit->handed;
     const int n = int(group.tables.size());
@@ -174,6 +215,7 @@ inline Bud bud_of(const Reading&, const Shape& shape, const Reading::Unit& group
         // The table that stands for them, tied to it.
         const V u = shape.nodes[std::size_t(shape.leaf[std::size_t(group.unit)])].p, d = unit_of(u - ball.c);
         strip(u, at(d, .1f), out.seat + (at(d, .1f) - out.seat) * .5f, out.seat, 2, 2, steel_ink, 1.2f, 1.2f);
+        for (Strip& s : tendrils_of(g, shape, group, ball, A, side, up, out.seat, ball.r * .15f)) out.strips.push_back(std::move(s));
     }
     if (kit) {
         out.name = kit_words(*kit, n, to_name);
