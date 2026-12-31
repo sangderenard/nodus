@@ -240,6 +240,11 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
             for (int pose; words >> pose;) s.poses.push_back(pose);
             words.clear();
             out.ports["out poses_out"] = {h.row(canvas, table, "field_poses", saved(s)), 0};
+        } else if (key == "mesh") {
+            FieldMeshSettings s;
+            words >> s.field >> s.first >> s.vertices;
+            if (!words || !widths.contains(s.field) || widths.at(s.field) != std::size_t(s.vertices) * 6) throw std::runtime_error(board + ": invalid mesh");
+            out.ports["out " + s.field + "_update"] = {h.row(canvas, table, "field_mesh", saved(s)), 0};
         } else if (key == "surface") {
             LatticeSurfaceSettings s;
             words >> s.first >> s.capacity >> s.lines >> s.even >> s.low[0] >> s.low[1] >> s.high[0] >> s.high[1] >> s.base >> s.bottom >>
@@ -335,19 +340,24 @@ void build_chip_machines(HouseBuild& h) {
         return {board, std::to_string(at->second.row), std::to_string(at->second.pin)};
     };
     for (const auto& c : cables) {
-        const auto from = end(c.from, c.out, true), to = end(c.to, c.in, false);
+        // The desk that aims hands at buttons is laid after every board it serves, and takes these poses then (lay_control_desk).
+        const bool desk = c.to == "desk";
+        const auto from = end(c.from, c.out, true), to = desk ? std::array<std::string, 3>{"desk", "", ""} : end(c.to, c.in, false);
         if (from[0].empty() || to[0].empty()) throw std::runtime_error("The map has nothing to cable " + c.from + " to " + c.to + " with");
         const auto plain = c.kind.find(':');
         if (readers[{c.from, c.out}] > 1 || c.from == "mains")      // the cabinet hangs on that outlet too
-            h.split(from[0], from[1], {from[2]}, plain == std::string::npos ? 8 : std::uint32_t(std::stoul(c.kind.substr(plain + 1))),
-                    plain == std::string::npos, c.kind == "newest" || c.kind.starts_with("packet:"));
+            h.split(from[0], from[1], {from[2]}, c.kind == "poses" ? std::uint32_t(sizeof(WalkEdit)) : plain == std::string::npos ? 8 : std::uint32_t(std::stoul(c.kind.substr(plain + 1))),
+                    c.kind != "poses" && plain == std::string::npos, c.kind == "newest" || c.kind.starts_with("packet:"));
         const std::string contract = c.kind == "poses" ? "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 256 empty skip"
                                    : c.kind == "newest" ? "bytes 8 slots 1 keep 1 type abstract-tensor empty skip"
                                    : c.kind == "every" ? "bytes 8 slots 8 type abstract-tensor empty skip"
                                    : c.kind.starts_with("packet:") ? "bytes " + c.kind.substr(7) + " slots 1 keep 1 empty skip"
                                    : c.kind.starts_with("queue:") ? "bytes " + c.kind.substr(6) + " slots 16 empty skip" : "";
         if (contract.empty()) throw std::runtime_error("A chip cable is newest, every or poses, not " + c.kind);
-        h.cable("@" + from[0] + "." + from[1] + ":" + from[2] + " > @" + to[0] + "." + to[1] + ":" + to[2], contract);
+        if (desk) {
+            if (c.kind != "poses") throw std::runtime_error("The desk takes poses from " + c.from + ", not " + c.kind);
+            h.desk_poses.push_back("@" + from[0] + "." + from[1] + ":" + from[2]);
+        } else h.cable("@" + from[0] + "." + from[1] + ":" + from[2] + " > @" + to[0] + "." + to[1] + ":" + to[2], contract);
     }
 }
 }  // namespace house_build

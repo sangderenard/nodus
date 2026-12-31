@@ -6,6 +6,8 @@
 //                   on the run it came and 0 on the others. out=true: field k out on pin k as an F64 tensor.
 //                   A field named `clock` gets the seconds since the row's last run.
 //   field_poses     a field of 16 numbers a pose out as the walker's pose edits (WalkEdit), each pose when it changes.
+//   field_mesh      a field of vertices, six numbers each (place and normal), out as the mesh message of the part drawn from it,
+//                   when it changes.
 //   lattice_surface a height field on lines of its own, from the table's fields: the closed mesh the Phong raster draws (its
 //                   port 28), and the same field on an even grid (height, stretch, 0, solid) for who draws it otherwise.
 #include "row_settings.h"
@@ -57,6 +59,21 @@ struct FieldPosesSettings {
         return true;
     }
 };
+struct FieldMeshSettings {
+    std::string field;
+    std::uint32_t first{},vertices{};      // the drawn part's vertices in the package
+    bool serialize(OutputArchive& o) const {
+        house::Writer w{o};
+        return house::open_settings(w,house::magic("HFMS"),1) && w(field)(first)(vertices).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        FieldMeshSettings s;
+        if (!house::open_settings(r,house::magic("HFMS"),1) || !r(s.field)(s.first)(s.vertices).ok) return false;
+        *this=std::move(s);
+        return true;
+    }
+};
 // The heights, their slopes and what is solid are lines*lines numbers, rows along +x at `lines_x` and columns along +z at
 // `lines_z`; heights stand on `base`. What reaches past the window is cut off at its edge, where the skirt goes down to
 // `bottom`. The mesh is in the drawn part's own frame, which stands at `origin` in the world.
@@ -87,5 +104,6 @@ struct LatticeSurfaceSettings {
 // lattice_surface's pins: 0 mesh update out, 1 even grid out (F64, even*even*4).
 ITool* make_field_tensors();
 ITool* make_field_poses();
+ITool* make_field_mesh();          // pin 0: mesh update out (the Phong raster's port 28)
 ITool* make_lattice_surface();
 } // namespace studio::machines

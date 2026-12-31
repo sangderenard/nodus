@@ -2062,6 +2062,8 @@ void lay_control_desk(HouseBuild& h) {
             if (!photo_desk.empty() && std::ranges::any_of(desk.faces,[](const auto& face) { return face.pose>0; }))
                 h.cable("@"+photo_desk+".photo_desk:stands > "+endpoint+"moved parts",
                         "bytes "+std::to_string(sizeof(WalkEdit))+" slots 64 empty skip");
+            for (const auto& poses : h.desk_poses)
+                h.cable(poses+" > "+endpoint+"moved parts","bytes "+std::to_string(sizeof(WalkEdit))+" slots 256 empty skip");
             if (!inventory.empty())
                 h.cable(endpoint+"pickup ray > "+to_inventory,ray_contract);
             else h.cable(endpoint+"pickup ray > "+to_walker,ray_contract);

@@ -140,6 +140,42 @@ private:
     std::vector<double> sent_;
 };
 
+// What the Phong raster's mesh port takes: which vertices, a revision nobody else counts, then six floats a vertex.
+std::vector<std::uint8_t> mesh_message(std::uint32_t first,std::uint32_t vertices,std::uint64_t revision,const std::vector<float>& data) {
+    revision|=std::uint64_t{1}<<63;
+    std::vector<std::uint8_t> out(16+data.size()*sizeof(float));
+    std::memcpy(out.data(),&first,4);
+    std::memcpy(out.data()+4,&vertices,4);
+    std::memcpy(out.data()+8,&revision,8);
+    std::memcpy(out.data()+16,data.data(),data.size()*sizeof(float));
+    return out;
+}
+
+class FieldMesh final : public ChipRow<FieldMeshSettings> {
+public:
+    const char* id_cstr() const noexcept override { return "field_mesh"; }
+    const char* name_cstr() const noexcept override { return "Field mesh"; }
+    std::int32_t row_port_count() const override { return 1; }
+    ToolRowPort row_port(std::int32_t pin) const override {
+        return pin ? ToolRowPort{} : ToolRowPort{ToolPortKind::Return,1.f,.5f,"mesh update",8};
+    }
+    void execute_stack(ToolStackContext& context) override {
+        context.succeeded=true;
+        const auto field=doubles_of(context,s_.field);
+        if (!context.row_ports || !field.count || field.count!=std::size_t(s_.vertices)*6) return;
+        const auto& port=*context.row_ports;
+        std::vector<float> now(field.data,field.data+field.count);
+        if (now==sent_ || !std::ranges::all_of(now,[](float v){return std::isfinite(v);}) || !port.can_publish(port.host,0,1)) return;
+        // A field nobody has written yet is no mesh: every normal has a length.
+        if (now[3]==0.f && now[4]==0.f && now[5]==0.f) return;
+        send(port,0,NODUS_DTYPE_U8,mesh_message(s_.first,s_.vertices,++revision_,now));
+        sent_=std::move(now);
+    }
+private:
+    std::vector<float> sent_;
+    std::uint64_t revision_{};
+};
+
 class LatticeSurface final : public ChipRow<LatticeSurfaceSettings> {
 public:
     const char* id_cstr() const noexcept override { return "lattice_surface"; }
@@ -238,13 +274,7 @@ private:
             wall(j,j+1,{-1.,0.,0.});
             wall(last+j+1,last+j,{1.,0.,0.});
         }
-        const std::uint64_t revision=(std::uint64_t{1}<<63)|++revision_;
-        std::vector<std::uint8_t> out(16+data.size()*sizeof(float));
-        std::memcpy(out.data(),&s_.first,4);
-        std::memcpy(out.data()+4,&s_.capacity,4);
-        std::memcpy(out.data()+8,&revision,8);
-        std::memcpy(out.data()+16,data.data(),data.size()*sizeof(float));
-        return out;
+        return mesh_message(s_.first,s_.capacity,++revision_,data);
     }
     std::array<std::vector<double>,6> in_;
     std::uint64_t revision_{};
@@ -252,5 +282,6 @@ private:
 } // namespace
 ITool* make_field_tensors() { return new FieldTensors; }
 ITool* make_field_poses() { return new FieldPoses; }
+ITool* make_field_mesh() { return new FieldMesh; }
 ITool* make_lattice_surface() { return new LatticeSurface; }
 } // namespace studio::machines
