@@ -268,7 +268,7 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
             if (!s.valid()) throw std::runtime_error(board + ": the projector's regions do not fit its picture");
             const int row = h.row(canvas, table, "room_projector", saved(s));
             int pin = 0;
-            for (const char* port : {"in occupant_eye", "in world", "in floor", "in levels", "in geometry", "out picture"}) out.ports[port] = {row, pin++};
+            for (const char* port : {"in occupant_eye", "in world", "in floor", "in levels", "in geometry", "in camera", "out picture"}) out.ports[port] = {row, pin++};
         } else throw std::runtime_error(board + ": a chip program has no step " + key);
     }
     if (passive && !photos.states.empty()) h.row(canvas, table, "board_controls", saved(photos));
@@ -310,6 +310,8 @@ void build_chip_machines(HouseBuild& h) {
         distribute_volts(h, canvas, strip + "/", "@" + strip + ".power_switch:load", loads, 0, loads.size());
     }
     const auto raster = h.raster_board();
+    std::string camera;
+    for (auto& line : h.lines_of("map_view_rack")) line >> std::quoted(camera);
     struct Cable { std::string from, out, to, in, kind; };
     std::vector<Cable> cables;
     std::map<std::pair<std::string, std::string>, int> readers;
@@ -324,6 +326,7 @@ void build_chip_machines(HouseBuild& h) {
     const auto end = [&](const std::string& board, const std::string& port, bool out) -> std::array<std::string, 3> {
         if (board == "walker") return {walker, "walk_collide", port};
         if (board == "mains") return {mains, "power_switch", port};
+        if (board == "camera") return {camera, "rack_camera", port};
         if (board == "raster")
             return {raster, "phong_raster", port == "claim" ? std::to_string(raster_claim_pin) : port == "mesh" ? "28" :
                     port.starts_with("panel ") ? std::to_string(raster_panel_pin + std::stoi(port.substr(6))) : port};

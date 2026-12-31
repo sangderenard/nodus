@@ -1668,9 +1668,22 @@ void lay_video(HouseBuild& h, const Rack* rack) {
         // The Phong raster row's camera, studio and map feeds to the matrix's first three sources. The slime feed (3) keeps
         // its DVI row (below): the raster row's slime frames reach it through the Phong board.
         if (rack && rack->raster >= 0)
-            for (int feed = 0; feed < 3 && feed < matrix.sources; ++feed)
-                edge(parent, rack->raster, pin(rack->raster_row, feed), matrix.holder, pin(matrix.row, matrix.input(feed)),
+            for (int feed = 0; feed < 3 && feed < matrix.sources; ++feed) {
+                const auto port = std::to_string(feed);
+                bool shared = false;                                 // a machine that watches this feed takes it beside the matrix
+                for (auto& line : h.lines_of("map_chip_cable")) {
+                    std::string from, out;
+                    line >> std::quoted(from) >> std::quoted(out);
+                    shared = shared || (from == "raster" && out == port);
+                }
+                if (shared) {
+                    const auto raster = h.raster_board();
+                    h.split(raster, "phong_raster", {port}, 8, true, true);
+                    h.cable("@" + raster + ".phong_raster:" + port + " > @" + board_name + ".*:" + video_inputs[feed],
+                            "bytes 8 slots 2 type abstract-tensor empty skip");
+                } else edge(parent, rack->raster, pin(rack->raster_row, feed), matrix.holder, pin(matrix.row, matrix.input(feed)),
                      tensor_fifo(2));
+            }
         // The ceiling projector's picture (the matrix's projector output) is the raster's port 16.
         if (rack && rack->raster >= 0 && matrix.sinks > 1) {
             edge(parent, matrix.holder, pin(matrix.row, matrix.output(1)), rack->raster, pin(rack->raster_row, 16), tensor_fifo(2));
@@ -2285,6 +2298,11 @@ void lay_view(HouseBuild& h, const Rack& rack) {
     for (auto& line : h.lines_of("map_creature_view")) {
         std::string rack, name;
         line >> std::quoted(rack) >> std::quoted(name);
+        steered.insert(name);
+    }
+    for (auto& line : h.lines_of("map_chip_machine")) {     // a chip machine that has a head steers it with its own program
+        std::string unit, name;
+        line >> std::quoted(unit) >> std::quoted(name);
         steered.insert(name);
     }
     for (std::size_t i = 0; i < setup.camera.heads.size(); ++i) {

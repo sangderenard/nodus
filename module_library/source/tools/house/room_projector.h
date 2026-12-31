@@ -5,7 +5,7 @@
 // straight down and fixed to the floor. It is a chip: its programs (shaders) are its settings, its ROM; the
 // world comes to it on a cable, from a map server.
 //
-// Pins in, each an F64 tensor, the newest kept:
+// Pins in, each an F64 tensor but the last, the newest kept:
 //   0 occupant   the eye x y z in the room (its middle, the pit's bottom), yaw, pitch
 //   1 world      where the room stands in the world x z, the belt's speed x z, and the world's height at the pit's bottom
 //   2 floor      rows*columns*4: height, stretch, 0, solid; rows along +x, columns along +z
@@ -14,7 +14,8 @@
 //                of, then for each triangle its three corners, its colour and 1 where it shines
 // The table's fields backface, fresnel, seam and shadow, where it has them, are the picture's settings: how far the wall's back
 // shows through a wall camera's view, how the side walls mirror, the light along the room's edges, and the occupant's shadow.
-// Pin out: 5, one picture with every screen and wall camera in its own region, a U8 tensor [height, width, 4], top row first:
+//   5 camera     what the second body outside sees: a U8 frame [height, width, 4], top row first, hung on the wall that opens
+// Pin out: 6, one picture with every screen and wall camera in its own region, a U8 tensor [height, width, 4], top row first:
 // one draw makes them all and one copy brings them out. A pass with no news draws nothing.
 #include "row_settings.h"
 
@@ -65,6 +66,6 @@ struct RoomProjectorSettings {
         return true;
     }
 };
-inline constexpr int room_projector_inputs=5;
+inline constexpr int room_projector_inputs=6;
 ITool* make_room_projector();
 } // namespace studio::machines

@@ -527,8 +527,10 @@ void WalkWorld::walk(double dt, double forward, double strafe, bool sprint, bool
     const bool stands = confine && confine->solved && grounded &&
         std::abs(confine->at(previous[0], previous[2])-(previous[1]-height())) < .06;
     if (confine && confine->solved) for (std::size_t axis = 0; axis < 2; ++axis) {
-        const double room = std::max(0., confine->free[2*axis+(velocity[axis] < 0)]-radius);
-        if (std::abs(velocity[axis])*dt > room) velocity[axis] = std::copysign(room/dt, velocity[axis]);
+        // Off the ground nobody is carried by it: it runs on beneath them, and a face it brings along pushes them.
+        const double runs = stands ? 0. : confine->belt[axis], against = velocity[axis]-runs;
+        const double room = std::max(0., confine->free[2*axis+(against < 0)]-radius);
+        if (std::abs(against)*dt > room) velocity[axis] = runs+std::copysign(room/dt, against);
     }
     Vec target = previous + Vec{velocity[0]*dt, 0, velocity[1]*dt};
     if (stands) {
