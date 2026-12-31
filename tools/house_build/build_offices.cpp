@@ -1750,7 +1750,8 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     lay_work_station(h, canvas);
     if (h.has("map_photo_state")) {
         // Each board says one layer's state a turn. Every one of them counts, so they queue: a broadcast keeps only the last.
-        head_stream(h,canvas,"Native equipment pose",device_port(h,head_photo_pose_port),sizeof(PhotoVisualState),true,false,false,false,0,64);
+        head_stream(h,canvas,"Native equipment pose",device_port(h,head_photo_pose_port),
+                    sizeof(studio::machines::PhotoVisualState),true,false,false,false,0,64);
     }
     // Where the player stands and looks, for the head's work view; the newest.
     if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
