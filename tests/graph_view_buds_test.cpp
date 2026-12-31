@@ -1,5 +1,5 @@
 // A unit's bud keeps what its tables were joined to (graph_view_buds.h): each cable from outside goes on from the table it came
-// to, thinner, over the shell and onto the bud's sphere. With an argument the tendrils' points are printed, to hold against
+// to, thinner, over the shell and onto the bud's ball, which stands clear of the shell with the tables in it. With an argument the tendrils' points are printed, to hold against
 // the page's (include/nodus_graph_buds_page.h).
 #undef NDEBUG
 #include <cassert>
@@ -30,6 +30,13 @@ int main(int argc, char**) {
     const Bud& bud = buds[0];
     std::vector<int> found_into, found_away;
     std::vector<V> ends;
+    const float high = length(bud.seat);                          // the ball stands clear of its soil, and the tables are in it
+    assert(high - ball_out > 1 + soil_out && bud.lifted.size() == unit.tables.size());
+    for (const V& t : bud.lifted) assert(length(t - bud.seat) < ball_out);
+    const V A = bud.seat * (1 / high);
+    const auto [side, up] = across(A);
+    const auto flat = [&, side = side, up = up](V p) { const V d = unit_of(p); const float far = std::acos(std::clamp(dot3(d, A), -1.f, 1.f)), q = std::atan2(dot3(d, up), dot3(d, side)); return std::array<float, 2>{far * std::cos(q), far * std::sin(q)}; };
+    std::vector<std::vector<std::array<float, 2>>> soil;           // each as it lies on the shell, seen from over the bud
     for (const Strip& s : bud.strips) {
         if (s.b0 <= 2.f) continue;
         assert(s.b1 < 3.f && s.b1 > s.b0 && s.w1 < s.w0);         // they reach out, thinner and thinner
@@ -39,15 +46,24 @@ int main(int argc, char**) {
         for (int t : unit.tables) if (length(s.pts.front() - shape.nodes[std::size_t(shape.leaf[std::size_t(t)])].p) == 1.f || std::equal(s.pts.front().begin(), s.pts.front().end(), shape.nodes[std::size_t(shape.leaf[std::size_t(t)])].p.begin())) table = t;
         assert(table >= 0);                                       // from the table itself
         (out ? found_away : found_into).push_back(table);
-        assert(std::fabs(length(s.pts.back() - bud.seat) - .15f) < 1e-4f);   // onto the bud's sphere
+        assert(std::fabs(length(s.pts.back() - bud.seat) - ball_out) < 1e-4f);   // onto the bud's ball
         for (std::size_t i = 1; i < s.pts.size(); ++i) {
-            assert(length(s.pts[i]) > .999f);                     // over the shell, never through it
+            assert(length(s.pts[i]) > .999f && (i > 26 || length(s.pts[i]) < 1.0005f + soil_out));   // on the shell, no higher than the soil
             assert(length(s.pts[i] - s.pts[i - 1]) < .25f);
         }
         for (const V& e : ends) assert(length(e - s.pts.back()) > .01f);     // no two at one place
         ends.push_back(s.pts.back());
+        soil.emplace_back();
+        for (std::size_t i = 0; i <= 26; ++i) soil.back().push_back(flat(s.pts[i]));
         if (argc > 1) for (const V& p : s.pts) std::printf("%.5f %.5f %.5f\n", p[0], p[1], p[2]);
     }
+    const auto turn = [](auto a, auto b, auto c) { return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]); };
+    int crossed = 0;
+    for (std::size_t a = 0; a < soil.size(); ++a) for (std::size_t b = a + 1; b < soil.size(); ++b) for (int i = 0; i < 26; ++i) for (int j = 0; j < 26; ++j) {
+        const auto p = soil[a][std::size_t(i)], q = soil[a][std::size_t(i) + 1], r = soil[b][std::size_t(j)], t = soil[b][std::size_t(j) + 1];
+        crossed += turn(p, q, r) * turn(p, q, t) < -1e-12f && turn(r, t, p) * turn(r, t, q) < -1e-12f;
+    }
+    assert(!crossed);
     for (auto* v : {&into, &away, &found_into, &found_away}) std::sort(v->begin(), v->end());
     assert(into == found_into && away == found_away);             // every one, and no other
     std::fprintf(stderr, "graph_view_buds_test: %zu cables kept, 0 failures\n", ends.size());

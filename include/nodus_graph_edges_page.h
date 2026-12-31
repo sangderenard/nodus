@@ -470,7 +470,9 @@ R"JS(function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=documen
     cam={turn:[a,b*c,b*d,-b,a*c,a*d,0,-d,c],x:w/2+view.x,y:H/2+view.y,r:(Math.min(w,H)/2-34)*view.k*(buds.length?.76:.92),k:view.k}; flat=null; stale=true; }
   const seen=q=>{ const m=cam.turn,x=m[0]*q[0]+m[3]*q[1]+m[6]*q[2],y=m[1]*q[0]+m[4]*q[1]+m[7]*q[2],z=m[2]*q[0]+m[5]*q[1]+m[8]*q[2],f=cam.r*EYE/(EYE-z); return [cam.x+x*f,cam.y+y*f,z]; };
   // How far the sleepers have gone in, and where a table is drawn now.
-  const slept=now=>calm?1:settle((now-kept.sleep)/2200), centre=(root.own?root.own[0].ball:ORIGIN).c, placed=(t,x)=>{ const d=kept.shape.deep(t), k=slept(overlay.now||performance.now()); return d?inward(x,d===2?1:d===3?k:1-k):x.p; };
+  const slept=now=>calm?1:settle((now-kept.sleep)/2200), centre=(root.own?root.own[0].ball:ORIGIN).c, liftedBy=new Map(buds.flatMap(b=>b.lifted?[...b.lifted].map(([t,to])=>[t,{b,to}]):[])),
+    // A table of a unit goes up into its bud; one asleep in a shell is drawn in.
+    placed=(t,x)=>{ const up=liftedBy.get(t); if(up){ const k=budStage(up.b,overlay.now||performance.now(),calm)[1], r=(up.b.up||0)*up.b.base[3]; return x.p.map((v,i)=>v+(up.to[i]+up.b.over[i]*r-v)*k); } const d=kept.shape.deep(t), k=slept(overlay.now||performance.now()); return d?inward(x,d===2?1:d===3?k:1-k):x.p; };
   const gpuTables=new Set(p.all.filter(t=>t.gpuWork));
   for(const e of paths) if(e.plugged&&e.ssbo){ gpuTables.add(e.a); gpuTables.add(e.b); }
   const capsules=capsuleSpheres(p,lay,buds);
@@ -544,8 +546,8 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
       n2.fillStyle='rgba('+(grad?grad.of.has(t)?mix(grad.of.get(t).x,RAINBOW):IDLE:mix(v[0]+(v[2]-v[0])*share,COST)).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     if(!focus&&NAMES.roots) cores.forEach(o=>{ if(cam.r>150) { label(o.name,o.seen[0],o.seen[1]+12,true,false); if(o.stack.all) label(o.stack.name,o.seen[0],o.seen[1]+29,true,false); } });
     // Mirrored tables, and each bud's own words.
-    buds.forEach(b=>{ const [g,s]=budStage(b,overlay.now||performance.now(),calm), at=q=>q.map((v,i)=>v+(b.seat[i]+(v-b.mid[i])*.26-v)*s), hot=!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table)); if(!hot) return;
-      n2.fillStyle=css(b.ink||MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if(NAMES.buds&&(b.hint||b.g.forming||g>=.62)&&(b.g.unit||b.g.kit||b.g.copy||b.g.forming||focus||buds.length<=4)){ const q=seen(b.g.unit?b.seat:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
+    buds.forEach(b=>{ const [g,s]=budStage(b,overlay.now||performance.now(),calm), stood=b.up?plus(b.seat,b.over,b.up*b.base[3]):b.seat, at=q=>q.map((v,i)=>v+(stood[i]+(v-b.mid[i])*(b.pack||.26)-v)*s), hot=!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table)); if(!hot) return;
+      n2.fillStyle=css(b.ink||MINT); b.dots.forEach(d=>{ if(d.born>g) return; const q=seen(at(d.p)); n2.beginPath(); n2.arc(q[0],q[1],2.4-1.2*s,0,7); n2.fill(); }); if(NAMES.buds&&(b.hint||b.g.forming||g>=.62)&&(b.g.unit||b.g.kit||b.g.copy||b.g.forming||focus||buds.length<=4)){ const q=seen(b.g.unit?stood:b.dots.length?b.mid:b.seat); label(b.name,q[0],q[1]-14,true,false); } });
     // The canvases' own names where their branches begin, the larger first; then the tables' where there is room.
     if(!focus){ const heads=[]; (function find(x){ if(x.kids){ if(x.holder) heads.push(x); x.kids.forEach(find); } })(root);
       heads.sort((a,b)=>!!b.slice-!!a.slice||b.size-a.size).forEach(x=>{ const q=seen(x.p); if(x.slice?NAMES.roots:NAMES.branches&&Math.sqrt(x.size)*room>=70) label(x.holder.name.split('/').pop().slice(0,28),q[0],q[1],true,x.slice); }); }
@@ -680,7 +682,7 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();
   const f=kept.focus, e=f&&f.path&&p.pathBy[f.path], t=f&&f.table&&p.byKey[f.table]; look3(); focus=e?{path:e}:t?{table:t}:null; light(); tell(); editor(); if(!focus&&find.value) search();
   let last=0; (function frame(now){ if(ui.gl.isContextLost()) return; if(!calm&&!kept.over&&!kept.held&&last){ view.yaw+=Math.min(.1,(now-last)/1000)*.05; look3(); } last=now;
-    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now;
+    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>{ b.flow=calm?[0,0,0,0]:budFlow(b,now); b.up=budRise(b,now,calm); }); overlay.now=now;
     for(const {t} of capsules){ const c=kept.capsules.get(t.key), closed=closure(c,now); if(c.last!==closed){c.last=closed; stale=true;} }
     const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); const phase=calm?0:(now/1000)%(2*Math.PI); scene.draw(w,H,dpr,cam,tween,[...centre,inn],phase);
     scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1],b=>{
