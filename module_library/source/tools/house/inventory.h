@@ -36,6 +36,8 @@ struct InventoryReceipt { std::int64_t ticket{}, result{}; };
 // A carried item taken into the hand (target: the item, from 0) comes into a slot if it has none.
 inline constexpr std::int64_t inventory_use = 1, inventory_choose = 2, inventory_hold = 5, inventory_put_back = 10,
                               inventory_tell = 11;   // the belongings record told again, to a reader that has just come
+inline constexpr std::int64_t inventory_spawn = 12, inventory_drop = 13, inventory_save = 14, inventory_catalogue = 15;
+inline constexpr std::int64_t inventory_catalogue_packet = -1;
 // The belongings record: actors, width, carried; the chosen slot of each actor, from 1; the item in each slot (actors x
 // width), from 1; then for each carried item its actor, its number and the authored item it looks like, all from 1.
 inline constexpr std::size_t inventory_belongings = 3;
@@ -49,6 +51,18 @@ struct HotbarSlots {
     std::array<std::int64_t,10> shown{};
     bool operator==(const HotbarSlots&) const = default;
 };
+// Carry stock counts without changing the native hotbar packet's width.
+// Ordinary items still send their original positive profile number.
+inline constexpr std::int64_t hotbar_stock_flag = std::int64_t{1} << 62;
+inline std::int64_t hotbar_stock(std::int64_t profile, std::uint32_t count) {
+    return hotbar_stock_flag | (std::int64_t(count) << 30) | profile;
+}
+inline std::int64_t hotbar_profile(std::int64_t entry) {
+    return entry & hotbar_stock_flag ? entry & ((std::int64_t{1} << 30) - 1) : entry;
+}
+inline std::string hotbar_stock_label(std::int64_t entry) {
+    return entry & hotbar_stock_flag ? std::to_string(std::uint32_t((entry ^ hotbar_stock_flag) >> 30)) : std::string{};
+}
 enum class InventoryField : std::uint32_t {
     held_by, installed, output_released, tool, requires_tool, tool_wear, selected, slots, workbench, count
 };
@@ -62,6 +76,8 @@ struct InventoryEdit {
         revision,        // item `index` now carries revision `text`
         mount_revision,  // seat `index` now takes revision `text`
         release,         // a manufactured unit for authored output profile `index`; same revision/unit text as append
+        stock_used,      // the percentage used from the placed pile at item `index`, 0 through 100
+        stock_quantity,  // number of interchangeable units in the carried item at index
     };
     Kind kind{set};
     InventoryField field{};
@@ -85,6 +101,12 @@ struct ActorUseRay {
     ActorAccess actor{};
 };
 static_assert(sizeof(ActorUseRay)==72);
+// A control selected in the rack photograph. The Automator resolves the
+// fitted part identity and checks reach using the player's live aim feed.
+struct PhotoControlUse {
+    std::array<char, 192> identity{};
+    std::int32_t steps{};
+};
 // Every actor's hand, as a machine that works by the tool held has heard of it.
 class ActorHands {
 public:
@@ -106,6 +128,20 @@ struct InventoryPickupTarget {
     std::int32_t pose{-1};
     std::array<double,3> center{}, normal{};
     double radius{};
+};
+struct InventoryPlacement {
+    std::uint32_t catalogue{};
+    std::array<double,3> half{}, origin{};
+};
+struct InventoryStockPile {
+    std::int32_t first_pose{};
+    std::uint8_t layers{}, used{};
+};
+struct InventoryPlacementBounds {
+    double min_x{}, max_x{}, min_z{}, max_z{};
+};
+struct InventoryDefinition {
+    std::string id, revision, title;
 };
 struct InventoryKnob { std::size_t board{}; int plate{-1}; bool requires_revised_plate{}; std::string revision; };
 struct InventoryMount { std::vector<std::size_t> boards; std::optional<std::size_t> plate; std::size_t variant_plate{}; };
@@ -148,6 +184,12 @@ struct InventoryConfig {
     // Fixed cover seat -> exact delivered wrench revision. Fasteners use the cover's existing release list.
     std::map<std::size_t,std::string> fixed_service;
     std::map<std::size_t,std::string> override_sockets, override_cards;
+    std::map<std::size_t,InventoryPlacement> developer;
+    std::map<std::size_t,InventoryStockPile> stock_piles;
+    std::vector<InventoryDefinition> catalogue;
+    bool shared_catalogue{};
+    InventoryPlacementBounds placement_floor;
+    std::vector<InventoryPlacementBounds> placement_obstacles;
     // What each field holds when the row starts, in InventoryField order (each the field's size): the tool kinds, what
     // is fitted at the start. Empty: every field starts at zero.
     std::vector<std::vector<std::int64_t>> initial;
@@ -158,7 +200,7 @@ inline bool inventory_service_revision(const std::string& revision) {
         revision.find_first_of("\0\t\r\n", 0, 4) == std::string::npos;
 }
 
-// The config's saved form (magic 'INVT', version 8): counts, then plain values, then the starting fields. The row's
+// The config's saved form (magic 'INVT', version 8 or 10 with authored placement and stock): counts, then plain values, then the starting fields. The row's
 // own format, for whoever lays the row; the row reads it back in inventory.cpp.
 namespace inventory_format {
 using U64 = std::uint64_t;
@@ -182,13 +224,23 @@ inline void put(house::Writer& w, const InventoryPickupTarget& t) {
 inline void put(house::Writer& w, const InventoryGameItem& item) {
     w(item.kind)(item.mode)(item.loaded);
 }
+inline void put(house::Writer& w, const InventoryPlacement& item) {
+    w(item.catalogue)(item.half)(item.origin);
+}
+inline void put(house::Writer& w, const InventoryStockPile& pile) {
+    w(pile.first_pose)(pile.layers)(pile.used);
+}
+inline void put(house::Writer& w, const InventoryPlacementBounds& b) {
+    w(b.min_x)(b.max_x)(b.min_z)(b.max_z);
+}
 template <class V> void put(house::Writer& w, const std::map<std::size_t,V>& m) {
     w(U64(m.size()));
     for (const auto& [k,v] : m) { put(w,k); put(w,v); }
 }
 inline bool save(const InventoryConfig& c, OutputArchive& out) {
     house::Writer w{out};
-    if (!house::open_settings(w, house::magic("INVT"), c.fixed_service.empty() ? 7 : 8)) return false;
+    const bool extended = !c.developer.empty() || !c.catalogue.empty() || !c.stock_piles.empty();
+    if (!house::open_settings(w, house::magic("INVT"), extended ? 10 : c.fixed_service.empty() ? 7 : 8)) return false;
     put(w,c.width); put(w,c.actors);
     put(w,c.release); put(w,c.rack_mounts); put(w,c.harness_plates);
     put(w,c.bench_parent); put(w,c.cover_of_fastener); put(w,c.panel_cover);
@@ -207,7 +259,16 @@ inline bool save(const InventoryConfig& c, OutputArchive& out) {
     w(c.next_game_shot);
     w(std::uint8_t(c.attributed_shots));
     put(w,c.guest_actions);
-    if (!c.fixed_service.empty()) put(w,c.fixed_service);
+    if (extended || !c.fixed_service.empty()) put(w,c.fixed_service);
+    if (extended) {
+        put(w,c.developer);
+        put(w,c.placement_floor);
+        w(U64(c.placement_obstacles.size()));
+        for (const auto& b : c.placement_obstacles) put(w,b);
+        w(std::uint8_t(c.shared_catalogue))(U64(c.catalogue.size()));
+        for (const auto& item : c.catalogue) w(item.id)(item.revision)(item.title);
+        put(w,c.stock_piles);
+    }
     return w.ok;
 }
 } // namespace inventory_format

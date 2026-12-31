@@ -74,6 +74,12 @@ bool read_machine_table(const std::string& path, MachineTable& out, std::string*
 // product. Set before the first table that adopts.
 void set_adoption_library(const std::string& root);
 
+// A row tool product alone, for whoever lays its row themselves: builds and loads the wrapper of the product `receipt` names
+// (once a process), the tool id it was loaded as ("" before that), and its row's settings: the field each column is.
+bool adopt_row_tool(const std::string& receipt, std::string* error);
+std::string adopted_tool(const std::string& receipt);
+std::vector<std::uint8_t> tool_fields(const std::map<std::string, std::string>& bind);
+
 // Register the table's rows in the process's tool registry, under ids "nodus.machine.<machine>.*". Once per kind:
 // every table of the kind uses the same rows.
 bool register_machine_rows(const MachineTable& table, std::string* error);

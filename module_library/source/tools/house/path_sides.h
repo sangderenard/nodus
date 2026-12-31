@@ -78,15 +78,40 @@ inline void install_player_sides(Card& card,const machines::MapRegions& regions,
         const auto box=std::ranges::find_if(card.object_occluders,[&](const Collider& candidate){
             return candidate.minimum==bounds.minimum && candidate.maximum==bounds.maximum;
         });
-        if(box==card.object_occluders.end())continue;
-        upright_sides(*box,[&](int axis,double sign,const Vec& center,Vec normal) {
+        Collider composite{};
+        const Collider* matched=box==card.object_occluders.end() ? nullptr : &*box;
+        if(!matched) {
+            constexpr double eps=1e-5;
+            Vec lo{1e30,1e30,1e30}, hi{-1e30,-1e30,-1e30};
+            int parts=0;
+            for(const auto& candidate:card.object_occluders) {
+                if(candidate.minimum[0]<bounds.minimum[0]-eps || candidate.maximum[0]>bounds.maximum[0]+eps ||
+                   candidate.minimum[1]<bounds.minimum[1]-eps || candidate.maximum[1]>bounds.maximum[1]+eps ||
+                   candidate.minimum[2]<bounds.minimum[2]-eps || candidate.maximum[2]>bounds.maximum[2]+eps) continue;
+                for(int k=0;k<3;++k) { lo[k]=std::min(lo[k],candidate.minimum[k]); hi[k]=std::max(hi[k],candidate.maximum[k]); }
+                ++parts;
+            }
+            if(parts>=2 &&
+               std::abs(lo[0]-bounds.minimum[0])<=eps && std::abs(hi[0]-bounds.maximum[0])<=eps &&
+               std::abs(lo[1]-bounds.minimum[1])<=eps && std::abs(hi[1]-bounds.maximum[1])<=eps &&
+               std::abs(lo[2]-bounds.minimum[2])<=eps && std::abs(hi[2]-bounds.maximum[2])<=eps) {
+                composite.pose=0;
+                composite.center=(lo+hi)*.5;
+                composite.radius=(hi-lo)*.5;
+                composite.axes={Vec{1.,0.,0.},Vec{0.,1.,0.},Vec{0.,0.,1.}};
+                composite.update(identity);
+                matched=&composite;
+            }
+        }
+        if(!matched)continue;
+        upright_sides(*matched,[&](int axis,double sign,const Vec& center,Vec normal) {
             if(axis==1)return;
             const char* side=axis==2 ? (sign>0?".front":".rear") : (sign>0?".right":".left");
             normal[1]=0.;
-            const double radius=std::min(box->radius[1],box->radius[2-axis]);
+            const double radius=std::min(matched->radius[1],matched->radius[2-axis]);
             const std::string identity=owner+side;
             if(!legacy_faces.contains(identity))
-                add({identity,owner,room,box->pose,center,unit(normal),radius});
+                add({identity,owner,room,matched->pose,center,unit(normal),radius});
         });
     }
     const auto surfaces=card.object_faces.size();

@@ -17,22 +17,30 @@ struct HotbarSettings {
     std::vector<std::string> names;                   // one an item
     std::vector<std::int32_t> picture;                // one an item: which picture; -1 none
     std::vector<std::uint8_t> rgba;                   // the pictures, one after the other, top row first
+    std::vector<std::string> developer_catalogue;
+    bool live_catalogue{};
     static constexpr std::uint32_t kMagic = house::magic("HHBR");
     std::size_t picture_bytes() const { return std::size_t(width) * height * 4; }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, kMagic, 1)) return false;
+        if (!house::open_settings(w, kMagic, live_catalogue ? 3 : developer_catalogue.empty() ? 1 : 2)) return false;
         w(actor)(width)(height)(picture)(rgba)(std::uint64_t(names.size()));
         for (const auto& n : names) w(n);
+        if (!live_catalogue && !developer_catalogue.empty()) w(developer_catalogue);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint64_t count{};
-        if (!house::open_settings(r, kMagic, 1) || !r(actor)(width)(height)(picture)(rgba)(count).ok || actor < 1 ||
+        std::uint32_t magic{}, version{};
+        if (!r(magic)(version).ok || magic != kMagic || version < 1 || version > 3 ||
+            !r(actor)(width)(height)(picture)(rgba)(count).ok || actor < 1 ||
             width > 1024 || height > 1024 || count != picture.size()) return false;
         names.assign(std::size_t(count), {});
         for (auto& n : names) r(n);
+        developer_catalogue.clear();
+        live_catalogue = version == 3;
+        if (version == 2 && (!r(developer_catalogue).ok || developer_catalogue.size() > 9)) return false;
         const auto pictures = picture_bytes() ? rgba.size() / picture_bytes() : 0;
         for (const auto p : picture) if (p < -1 || (p >= 0 && std::size_t(p) >= pictures)) return false;
         return r.ok;

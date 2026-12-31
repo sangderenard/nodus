@@ -651,6 +651,7 @@ PlayerFitting fit_players(NodusHeadlessGraph* root, const char* scene) {
             std::string identity;
             if (!(row >> std::quoted(identity))) throw std::runtime_error("Missing placement identity");
             if (identity.starts_with(result.holder + "/")) result.placement = identity;
+            else if (result.placement.empty() && identity == "Service cabinet") result.placement = identity;
         } else if (token == "inventory_chassis_poses") {
             std::size_t index{};
             if (!(row >> index)) throw std::runtime_error("Invalid chassis identity");
@@ -690,8 +691,8 @@ PlayerFitting fit_players(NodusHeadlessGraph* root, const char* scene) {
     }
     for (auto key : {"map_player_journeys", "map_occupancy", "map_player_seat_board", "map_retain_player_inventory"})
         if (!declared.contains(key)) throw std::runtime_error(std::string("Missing player declaration ") + key);
-    for (auto key : {"map_native_head_peer", "map_video_lab_vcr", "map_video_matrix", "map_compute_rack", "map_data_dish"})
-        if (declared.contains(key)) throw std::runtime_error("The player terminal needs the text-only cabinet");
+    for (auto key : {"map_video_lab_vcr", "map_data_dish"})
+        if (declared.contains(key)) throw std::runtime_error("Use --seated-house for cabinets with VCR or Data Dish");
     const auto directory = std::filesystem::path(scene).parent_path();
     const auto read_document = [&](const char* name, std::size_t limit) {
         std::ifstream input(directory / name, std::ios::binary);
@@ -752,11 +753,18 @@ PlayerFitting fit_players(NodusHeadlessGraph* root, const char* scene) {
             throw std::runtime_error("Ambiguous service instance " + part.identity);
         rack_owners.insert(part.identity);
     }
-    if (result.chassis_poses.size() != 1 || result.chassis_poses.begin()->second != poses)
+    if (!result.service.empty() &&
+        (result.chassis_poses.size() != 1 || result.chassis_poses.begin()->second != poses))
         throw std::runtime_error("Inventory and chassis pose ownership disagree");
     if (declared_racks != rack_owners) throw std::runtime_error("Player rack list does not match fitted chassis");
     for (const auto& face : result.targets) {
-        if (!nodes.contains(face.identity)) throw std::runtime_error("Missing item control target " + face.identity);
+        if (!nodes.contains(face.identity)) {
+            if (!face.identity.starts_with("developer_"))
+                throw std::runtime_error("Missing item control target " + face.identity);
+            result.item_instances.push_back(-1);
+            result.item_access.push_back(ControlPermission::unclassified);
+            continue;
+        }
         result.item_instances.push_back(ordinal.at(face.identity));
         const bool mounted = std::any_of(rack_owners.begin(), rack_owners.end(),
             [&](const auto& owner){ return face.identity == owner || face.identity.starts_with(owner + "/"); });
@@ -906,7 +914,26 @@ void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int na
     if (!library) throw std::runtime_error("Object Library is not installed");
     cable(graph,text + "instance query",parent_port(library) + "instance_query",record(8,4));
     cable(graph,parent_port(library) + "instance_reply",text + "instance reply","bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
-    cable(graph,parent_port(inventory.canvas) + "inventory_pose_changes",text + "inventory poses","bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+    NodusHeadlessGraph* poses_split_canvas = nullptr;
+    if (const int pose_table = nodus_headless_find_place(graph, "@Inventory poses", &poses_split_canvas);
+        pose_table >= 0 && poses_split_canvas) {
+        char pose_place[1024]{};
+        if (nodus_headless_place_of(poses_split_canvas, pose_table, pose_place, sizeof(pose_place)) < 0)
+            throw std::runtime_error("Cannot resolve inventory poses");
+        std::string pose_base(pose_place);
+        if (pose_base.starts_with('@')) pose_base.erase(0, 1);
+        const auto split_place = pose_base + "/split inventory_poses poses";
+        NodusHeadlessGraph* dummy = nullptr;
+        if (nodus_headless_find_place(graph, ("@" + split_place).c_str(), &dummy) >= 0) {
+            const auto split = find_board(graph, split_place, "port_split");
+            cable(graph, "@" + split_place + "." + std::to_string(split.row) + ":2", text + "inventory poses",
+                  "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        } else {
+            cable(graph,parent_port(inventory.canvas) + "inventory_pose_changes",text + "inventory poses","bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        }
+    } else {
+        cable(graph,parent_port(inventory.canvas) + "inventory_pose_changes",text + "inventory poses","bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+    }
     cable(graph,parent_port(inventory.canvas) + "inventory_receipt",text + "service receipt",record(sizeof(InventoryReceipt),1));
     // The shell's optional walk_order is the usual wake input on a Free
     // walker. A text player instead enters by HouseMap's edit wire and
@@ -927,8 +954,18 @@ void wire_players(NodusHeadlessGraph* graph, NodusHeadlessGraph* cabinet, int na
     cable(graph, map + "player_movement", text + "player movement", record(sizeof(MapActorMovement), 16));
     wire_player_travel(graph, text, map, walk);
     cable(graph, text + "request belongings", parent_port(inventory.canvas) + "inventory_order", record(sizeof(InventoryOrder), 64));
-    cable(graph, "@" + players.inventory + "." + std::to_string(inventory.row) + ":belongings",
-          text + "belongings", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+    {
+        const auto split_place = players.inventory + "/split inventory belongings";
+        NodusHeadlessGraph* dummy = nullptr;
+        if (nodus_headless_find_place(graph, ("@" + split_place).c_str(), &dummy) >= 0) {
+            const auto split = find_board(graph, split_place, "port_split");
+            cable(graph, "@" + split_place + "." + std::to_string(split.row) + ":2", text + "belongings",
+                  "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        } else {
+            cable(graph, "@" + players.inventory + "." + std::to_string(inventory.row) + ":belongings",
+                  text + "belongings", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        }
+    }
     const auto split = assigned("Player map readers", 2380, players.split, PortSplitSettings{8,2,1,1});
     using Codec = nodus::gpu::FrameTensorPacketTool;
     const auto codec = assigned("Player state packet", 2660, players.codec, Codec(0, 0, 64u*1024u*1024u, Codec::Mode::encode));

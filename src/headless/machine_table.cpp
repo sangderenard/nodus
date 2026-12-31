@@ -33,6 +33,8 @@ std::mutex adopted_mutex;
 std::string adoption_root;   // set_adoption_library; empty: the product's own folder
 std::map<std::string, std::string> adopted;
 
+}  // namespace
+
 std::string adopted_tool(const std::string& receipt) {
     std::lock_guard<std::mutex> lock(adopted_mutex);
     auto it = adopted.find(receipt);
@@ -83,6 +85,7 @@ std::vector<std::uint8_t> tool_fields(const std::map<std::string, std::string>& 
     return out.bytes;
 }
 
+namespace {
 std::vector<std::string> lines_of(const std::string& path) {
     std::ifstream in(path);
     std::vector<std::string> lines;

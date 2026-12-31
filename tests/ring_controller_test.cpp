@@ -95,7 +95,8 @@ std::vector<uint32_t> values_of(uint64_t packed) {
 std::string card_id, controller_id;
 
 // Machine 0's board: RING IN | unpack | ring card | pack | RING OUT, and a canvas IN port "desires" into the card.
-void card_board(NodusHeadlessGraph* machine, uint64_t controller) {
+// With `answers`, the card is a station the controller answers, on a canvas OUT port "answers".
+void card_board(NodusHeadlessGraph* machine, uint64_t controller, bool answers = false) {
     GP_CanvasModuleDesc desc{};
     desc.w = 420; desc.h = 320;
     std::snprintf(desc.label, sizeof(desc.label), "board");
@@ -105,7 +106,7 @@ void card_board(NodusHeadlessGraph* machine, uint64_t controller) {
                                             {2, 0, 1, 0, nullptr}};
     CHECK(board >= 0 && nodus_headless_set_module_rows(machine, board, rows, 5) &&
           nodus_headless_set_module_stack_contract(machine, board, 1));
-    const uint32_t head[2] = {0x31444352u, 1};
+    const uint32_t head[2] = {0x31444352u, answers ? 2u : 1u};
     uint8_t state[16];
     std::memcpy(state, head, sizeof(head));
     std::memcpy(state + sizeof(head), &controller, sizeof(controller));
@@ -121,6 +122,58 @@ void card_board(NodusHeadlessGraph* machine, uint64_t controller) {
         const int32_t i = nodus_headless_add_edge(machine, &e, 0);
         CHECK(i >= 0 && nodus_headless_configure_edge_fifo(machine, i, &fifo));
     }
+    if (!answers) return;
+    const GP_CanvasEdgeDesc said{board, card_port + 1, root, nodus_headless_declare_canvas_port(machine, "answers", 0, 0)};
+    const int32_t i = nodus_headless_add_edge(machine, &said, 0);
+    CHECK(i >= 0 && nodus_headless_configure_edge_fifo(machine, i, &fifo) &&
+          nodus_headless_set_module_empty_input(machine, board, 1) &&
+          nodus_headless_set_port_empty(machine, board, 0, nodus::kPortEmptySkip) &&
+          nodus_headless_set_port_empty(machine, board, card_port, nodus::kPortEmptySkip));
+}
+
+// A closed ring: a station asks its rack's controller and has the canvas's answer back, past a machine added after.
+void answered_case() {
+    NodusHeadlessGraph* room = nodus_headless_create();
+    nodus_headless_set_scheduler_mode(room, 1);
+    const int rack = nodus_headless_add_rack(room, "answering-rack", 1, unpack_id.c_str(), row_id.c_str(), pack_id.c_str());
+    char why[256]{};
+    CHECK(rack >= 0 && nodus_headless_add_rack_machine(room, rack, row_id.c_str(), why, sizeof(why)) == 3);
+    const auto state = row_state(kEmptyCanvas);
+    CHECK(nodus_headless_set_row_state(room, rack, 2, state.data(), state.size()) &&
+          nodus_headless_set_row_state(room, rack, 3, state.data(), state.size()));
+    NodusHeadlessGraph* station = nodus_headless_row_canvas(room, rack, 2);
+    convert(nodus_headless_row_canvas(room, rack, 3));
+    const uint64_t address = nodus_headless_row_address(room, rack, 2), controller = nodus_headless_row_address(room, rack, 4);
+    uint8_t held[20];
+    const uint32_t head[2] = {0x31544352u, 2};
+    std::memcpy(held, head, 8); std::memcpy(held + 8, &rack, 4); std::memcpy(held + 12, &address, 8);
+    CHECK(address && controller && nodus_headless_set_row_state(room, rack, 4, held, sizeof(held)));
+    card_board(station, controller, true);
+    const NodusHeadlessFifoConfig fifo = tensor_fifo();
+    const GP_CanvasEdgeDesc round{rack, 1, rack, 0};
+    const int32_t ring = nodus_headless_add_edge(room, &round, 0);
+    CHECK(ring >= 0 && nodus_headless_configure_edge_fifo(room, ring, &fifo) && nodus_headless_set_module_empty_input(room, rack, 1));
+    const auto req = nodus::canvas_hook::request(nodus::canvas_hook::Op::SetPortEmpty, 77, rack, -1, 0,
+                                                 nodus::kPortEmptySkip, "", nullptr, 0);
+    const uint64_t shape[1] = {req.size()};
+    const uint64_t t = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+    CHECK(t && nodus_tensor_write(t, 0, req.data(), req.size()) == static_cast<int64_t>(req.size()) &&
+          nodus_headless_canvas_port_publish(station, "desires", &t, sizeof(t)));
+    nodus::canvas_hook::Result r{0};
+    int ticks = 0;
+    for (; ticks < 40 && r.magic != nodus::canvas_hook::kResultMagic; ++ticks) {
+        nodus_headless_step(room, kDt);
+        uint64_t said = 0;
+        size_t w = 0;
+        if (nodus_headless_canvas_port_consume(station, "answers", &said, sizeof(said), &w) && w == sizeof(said) && said) {
+            nodus_tensor_read(said, 0, &r, sizeof(r));
+            nodus_tensor_destroy(said);
+        }
+    }
+    const bool ok = r.magic == nodus::canvas_hook::kResultMagic && r.status == 1 && r.tag == 77;
+    CHECK(ok);
+    std::printf("%s a station asked round the ring and had its answer after %d ticks\n", ok ? "ok  " : "FAIL", ticks);
+    nodus_headless_destroy(room);
 }
 
 }  // namespace
@@ -192,6 +245,7 @@ int main(int argc, char** argv) {
     std::printf("  (machine 1 counts; it skips the tick the request passes it)\n");
     CHECK(got.size() == 4 && got[0] == 6 && got[2] == 21 && got[3] == 31);
     nodus_headless_destroy(room);
+    answered_case();
     std::printf("%d failures\n", failures);
     return failures ? 1 : 0;
 }

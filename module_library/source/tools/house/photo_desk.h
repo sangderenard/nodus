@@ -43,6 +43,14 @@ struct PhotoPrint {
     std::uint64_t image{};                            // U8 [h, w, 3], top row first
 };
 
+struct WorkControl {
+    std::string machine, label;
+    std::array<double, 3> center{}, normal{};
+    std::array<double, 2> half{};
+    bool drag{};
+    std::string identity;
+};
+
 // One side of a machine, or of a rack (the package's photo_subject lines).
 struct PhotoSubject {
     std::string name, title, side;
@@ -143,9 +151,33 @@ ITool* make_photo_desk();   // the row "photo_desk": settings = PhotoDeskSetting
 // replaces its picture. Pin 0: prints in. Its table runs on its own (Free): the disk keeps nobody waiting.
 struct PhotoAlbumSettings {
     std::string folder;
+    std::vector<WorkControl> controls;
+    std::string pose_revision;
     static constexpr std::uint32_t kMagic = house::magic("HPHA");
-    bool serialize(OutputArchive& out) const { house::Writer w{out}; return house::open_settings(w, kMagic, 1) && w(folder).ok; }
-    bool deserialize(InputArchive& in) { house::Reader r{in}; return house::open_settings(r, kMagic, 1) && r(folder).ok; }
+    bool serialize(OutputArchive& out) const {
+        house::Writer w{out};
+        const unsigned version=pose_revision.empty()?(controls.empty()?1:2):3;
+        if (!house::open_settings(w, kMagic, version) || !w(folder).ok) return false;
+        if (version>=2) {
+            w(std::uint64_t(controls.size()));
+            for (const auto& c : controls) w(c.machine)(c.center)(c.normal)(c.half)(c.identity);
+        }
+        return version<3?w.ok:w(pose_revision).ok;
+    }
+    bool deserialize(InputArchive& in) {
+        house::Reader r{in};
+        std::uint32_t tag{}, version{};
+        if (!r(tag)(version)(folder).ok || tag != kMagic || version < 1 || version > 3) return false;
+        controls.clear();
+        pose_revision.clear();
+        if (version >= 2) {
+            std::uint64_t count{};
+            if (!r(count).ok || count > house::Reader::kMaxCount) return false;
+            controls.resize(std::size_t(count));
+            for (auto& c : controls) r(c.machine)(c.center)(c.normal)(c.half)(c.identity);
+        }
+        return version<3?r.ok:r(pose_revision).ok;
+    }
 };
 ITool* make_photo_album();
 }  // namespace studio::machines

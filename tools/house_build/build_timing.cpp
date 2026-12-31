@@ -534,6 +534,7 @@ std::string timing_product(const HouseBuild& h) {
 }
 std::string crystal_timing_product(const HouseBuild& h) {
     if (auto product = timing_product(h); !product.empty()) return product;
+    if (auto chips = h.lines_of("map_chip_timing"); !chips.empty()) return quoted(chips.front());
     auto lines = h.lines_of("map_render_timing");
     if (lines.empty()) return {};
     quoted(lines.front());

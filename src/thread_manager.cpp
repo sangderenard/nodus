@@ -1960,7 +1960,7 @@ void ThreadManager::execute_module_iteration(const TickRequest& req, int mod_idx
                             } else if (mine && address == mine) {
                                 raw_stack_pop_known_type(*module_stack, &address, address_type, sizeof(address), false);
                                 mod.addressing->delivered.fetch_add(1, std::memory_order_relaxed);
-                            } else {
+                            } else if (mine != nodus::kStackEveryAddress) {
                                 mod.addressing->skipped.fetch_add(1, std::memory_order_relaxed);
                                 inst = nullptr;   // not this row's: it does not run, the stack goes on as it is
                             }

@@ -580,23 +580,25 @@ int main(int argc, char** argv) {
         // The Level number: no further than the order allows or the program has; a program with no levels is never cut.
         CHECK(send(1, kStrip, 2) == Levels{0});
         CHECK(rig.library.set_level(kStrip, 1) && send(1, kStrip, 2) == Levels{1} && send(1, kStrip, 0) == Levels{0});
-        CHECK(rig.library.set_level(kStrip, 9) && send(1, kStrip, 9) == Levels{2} && send(1, kStrip, 1) == Levels{1});
+        CHECK(rig.library.set_level(kStrip, 9) && send(2, kStrip, 9) == (Levels{2, 2}) && send(1, kStrip, 1) == Levels{1});
         CHECK(!rig.library.set_level(kPlain, 1) && !rig.library.set_budget(kPlain, kMs) && send(1, kPlain, 2) == Levels{0});
-        CHECK(rig.said.size() == 5 && rig.said[3].target == kCpu && rig.said[3].program == kStrip && rig.said[3].level == 2 &&
-              rig.said[3].samples == 1 && rig.said[3].level_now == 9);
+        // Said of it: its first run, and the second in a row at level 2; the others each changed the level.
+        CHECK(rig.said.size() == 2 && rig.said[1].target == kCpu && rig.said[1].program == kStrip && rig.said[1].level == 2 &&
+              rig.said[1].samples == 1 && rig.said[1].level_now == 9);
 
-        // A budget: whole takes 50 ms, level 1 30 and level 2 10, and 20 are allowed. Each level is tried before the next.
+        // A budget: whole takes 50 ms, level 1 30 and level 2 10, and 20 are allowed. Each level is tried before the next,
+        // and twice: its first run there also pays for the change of level, so it is not counted.
         CHECK(rig.library.set_route(0, Library::RouteNumber::LookAgain, 0) && rig.library.set_budget(kTimed, 20 * kMs));
         rig.takes = {50 * kMs, 30 * kMs, 10 * kMs, 10 * kMs};
-        CHECK(send(6, kTimed, 2) == (Levels{0, 1, 2, 2, 2, 2}) && send(2, kTimed, 1) == (Levels{1, 1}) && send(1, kTimed, 0) == Levels{0});
+        CHECK(send(8, kTimed, 2) == (Levels{0, 1, 1, 2, 2, 2, 2, 2}) && send(2, kTimed, 1) == (Levels{1, 1}) && send(1, kTimed, 0) == Levels{0});
         const auto whole = rig.library.work_performance(Api::Volunteer, kCpu, kTimed, 1);
         const auto deep = rig.library.work_performance(Api::Volunteer, kCpu, kTimed, 1, 2);
-        CHECK(whole && whole->samples == 2 && whole->alone_ns >= 50 * kMs && deep && deep->samples == 4 && deep->alone_ns < 20 * kMs);
+        CHECK(whole && whole->samples == 1 && whole->alone_ns >= 50 * kMs && deep && deep->samples == 4 && deep->alone_ns < 20 * kMs);
         // It is quick again: found by looking, one level at a time, and then its orders leave whole.
         rig.takes = {1, 1, 1, 1};
         CHECK(send(6, kTimed, 2) == (Levels{2, 2, 2, 2, 2, 2}));
         CHECK(rig.library.set_route(0, Library::RouteNumber::LookAgain, 4));
-        CHECK(send(8, kTimed, 2) == (Levels{1, 1, 1, 1, 1, 0, 0, 0}));
+        CHECK(send(9, kTimed, 2) == (Levels{1, 1, 1, 1, 1, 1, 0, 0, 0}));
 
         // A worker that cannot strip says it ran them whole, and that is where their time is kept.
         rig.strips = false;
