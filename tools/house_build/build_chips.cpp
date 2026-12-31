@@ -48,6 +48,7 @@
 #include <iterator>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 
 namespace house_build {
 std::map<std::string, ChipControl> chip_controls(const HouseBuild& h) {
@@ -281,6 +282,9 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
     if (own_thread) h.own_clocks.push_back(board);
     return out;
 }
+constexpr bool desk_input(std::string_view port) { return port == "moved parts"; }
+static_assert(desk_input("moved parts"));
+static_assert(!desk_input("moved prats"));
 }  // namespace
 
 void build_chip_machines(HouseBuild& h) {
@@ -323,6 +327,7 @@ void build_chip_machines(HouseBuild& h) {
         Cable c;
         if (!(line >> std::quoted(c.from) >> std::quoted(c.out) >> std::quoted(c.to) >> std::quoted(c.in) >> c.kind))
             throw std::runtime_error("Invalid chip cable");
+        if (c.to == "desk" && !desk_input(c.in)) throw std::runtime_error("No port " + c.in + " on desk");
         ++readers[{c.from, c.out}];
         cables.push_back(std::move(c));
     }
