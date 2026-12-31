@@ -422,10 +422,7 @@ std::vector<RockerCircuit> rocker_circuits(const HouseBuild& h) {
     if (h.has("map_av_dish")) boards("map_antenna_driver", itself);   // without a dish the mast is the player's own radio
     boards("map_photo_desk", [](const auto& b) { return std::vector{b, b + " album"}; });
     boards("map_photo_rack", itself);
-    boards("map_video_lab_vcr", [](const auto& b) {
-        return std::vector{b + " mains", b + "/DVI", b + "/Capture", b + "/Refinement",
-                           b + "/Remote decision", b + "/Places", b + "/Decision clock"};
-    });
+    // Not the recorder (map_video_lab_vcr): its tap is in the player's own picture and waits for its capture board.
     for (auto& line : h.lines_of("map_fabricator")) {
         std::string owner;
         if (line >> std::quoted(owner) && rocker_board(h, owner).empty())
@@ -702,7 +699,19 @@ void place_flock(house_build::HouseBuild& build) {
     }
 }
 
-void save_blank_map(house_build::HouseBuild& build, const char* destination) {
+void save_map(NodusHeadlessGraph* map, const char* destination, const char* map_builder) {
+    auto row_builder = std::filesystem::absolute(map_builder).parent_path() / "nodus_row_build";
+#if defined(_WIN32)
+    row_builder += ".exe";
+#endif
+    char why[512]{};
+    if (nodus_headless_fuse_itself(map, NODUS_REPO_ROOT, row_builder.generic_string().c_str(), nullptr, why, sizeof(why)) < 0)
+        throw std::runtime_error(std::string("Cannot configure automatic map fusing: ") + why);
+    if (!nodus_headless_save_file(map, destination))
+        throw std::runtime_error(std::string("Cannot save map ") + destination);
+}
+
+void save_blank_map(house_build::HouseBuild& build, const char* destination, const char* map_builder) {
     // A map starts from the existing walker, with just the declarations this mode uses.
     static const std::set<std::string> keys{
         "map_machine", "map_walk_board", "physics", "input", "output", "surface",
@@ -747,8 +756,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination) {
         peer.replace_extension(".head.canvas");
         house_build::build_device_peer(build, peer);
     }
-    if (!nodus_headless_save_file(root.get(), destination))
-        throw std::runtime_error(std::string("Cannot save blank map ") + destination);
+    save_map(root.get(), destination, map_builder);
 }
 
 }  // namespace
@@ -777,7 +785,7 @@ int main(int argc, char** argv) {
             h.ordered.emplace_back(key, rest);
         }
         if (mode == "--blank-map") {
-            save_blank_map(h, argv[4]);
+            save_blank_map(h, argv[4], argv[0]);
             std::printf("blank map saved: %s\n", argv[4]);
             return 0;
         }
@@ -977,7 +985,7 @@ int main(int argc, char** argv) {
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
         }
         report_non_chips(h);
-        if (!nodus_headless_save_file(h.top, argv[4])) throw std::runtime_error(std::string("Cannot save ") + argv[4]);
+        save_map(h.top, argv[4], argv[0]);
         if(network_head) {
             fs::create_directories(peer_file.parent_path());
             build_device_peer(h,peer_file);

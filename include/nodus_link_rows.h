@@ -112,6 +112,8 @@ private:
 enum class EndpointState : int32_t { Waiting = 0, Linked = 1, Closed = 2, Failed = 3 };
 struct EndpointReport {
     EndpointState state = EndpointState::Waiting;
+    LinkId connection{};                    // opaque identity shared by both ends of the current connection
+    Role role = Role::Host;
     uint16_t listen_port = 0;
     uint64_t account = 0;
     LinkStats link;                         // of the current (or last) link

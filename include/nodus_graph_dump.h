@@ -319,8 +319,18 @@ struct GraphDump {
         for (const auto& c : snapshot.copies)
             add(copies, "{\"name\":" + json_text(c.name) + ",\"stage\":" + std::to_string(c.stage) + ",\"rows\":" + std::to_string(c.libraries) + ",\"done\":" + std::to_string(c.done) +
                             ",\"built\":" + std::to_string(c.built) + ",\"child\":" + std::to_string(c.child) + ",\"pid\":" + std::to_string(c.pid) + ",\"said\":" + json_text(c.said) + "}");
+        std::string links;
+        for (const auto& link : snapshot.links) {
+            constexpr char hex[] = "0123456789abcdef";
+            std::string connection, counts;
+            for (const auto byte : link.connection) { connection += hex[byte >> 4]; connection += hex[byte & 15]; }
+            for (const auto count : link.counts) add(counts, std::to_string(count));
+            add(links, "{\"table\":" + std::to_string(link.table) + ",\"role\":" + std::to_string(link.role) +
+                       ",\"connection\":" + json_text(connection) + ",\"counts\":[" + counts + "]}");
+        }
         out = {std::move(list), std::move(wires), looking + std::string(",\"groups\":[") + groups + "],\"units\":[" + units + "]" + fusing + ",\"kits\":[" + kits + "],\"copies\":[" + copies + "],\"joinable\":" +
-               std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; }))};
+               std::to_string(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& t) { return (t.head.flags & timing_table_joinable) != 0; })) +
+               (links.empty() ? "" : ",\"connections\":[" + links + "]")};
         return true;
     }
 
@@ -515,7 +525,8 @@ function summary(p){ return p.all.length+' tables, '+p.canvases.length+' canvase
   p.total.toFixed(2)+' s of table time in '+p.run.toFixed(1)+' s'+
   (p.status==='partial'?' — partial checkpoint (the session may have stopped abruptly)':'')+
   (p.checkpoint?' at '+p.checkpoint:'')+(p.ticks?' — '+p.ticks+' ticks':'')+
-  (p.partial_topology?' — some topology unavailable':'')+lookingText(p); }
+  (p.partial_topology?' — some topology unavailable':'')+
+  (p.unmatchedLinks?.length?' — Remote graph unavailable for '+p.unmatchedLinks.join(', '):'')+lookingText(p); }
 // The cost of the measuring, already taken out of every table's time.
 function lookingText(p){ const l=p.looking, f=p.fusing, doing=f?' · FUSING ITSELF: '+fusingName(f):''; if(!l||!p.ticks) return doing;
   return doing+' — measuring took '+(1e6*l.s/p.ticks).toFixed(0)+' us a tick ('+(p.run>0?100*l.s/p.run:0).toFixed(2)+'% of the time), not counted in the tables, and '+(1e3*l.observe).toFixed(1)+' ms a reading, between ticks'; }
@@ -527,6 +538,8 @@ function between(a,b){ const p=structuredClone(b); deduct(p,a);
   (p.peers||[]).forEach(q=>{ const o=(a.peers||[]).find(x=>x.name===q.name); if(!o||q.run<=o.run||q.ticks<o.ticks||q.canvases.length!==o.canvases.length) return; deduct(q,o); q.link=q.link.map((v,i)=>Math.max(0,v-o.link[i])); }); return p; }
 function deduct(p,a){ const b=p, less=(v,w)=>Math.max(0,v-w);
   p.run=less(b.run,a.run); p.ticks=less(b.ticks,a.ticks); if(p.looking&&a.looking) p.looking.s=less(b.looking.s,a.looking.s);
+  const before=new Map((a.connections||[]).map(x=>[x.connection,x.counts]));
+  for(const link of p.connections||[]){ const counts=before.get(link.connection); if(counts) link.counts=link.counts.map((n,i)=>less(n,counts[i])); }
   const path=(e,o,at)=>{ const r=e[at],q=o&&o[at]; if(!r||!q||r[1]<q[1]) return; const mean=r[7]*r[1]-q[7]*q[1]; [1,2,3,4,5,6,8,15,16,17,18,19].forEach(i=>r[i]=less(r[i],q[i])); r[7]=r[1]?Math.max(0,mean/r[1]):0; };
   p.canvases.forEach((c,i)=>{ const o=a.canvases[i]; if(!o) return; c.tables.forEach((t,m)=>{ const u=o.tables[m]; if(u&&u.name===t.name){ t.s=less(t.s,u.s); t.o=less(t.o||0,u.o||0); t.runs=less(t.runs,u.runs); } });
     c.edges.forEach((e,k)=>path(e,o.edges[k],4)); }); p.wires.forEach((w,k)=>path(w,a.wires[k],6)); }

@@ -178,6 +178,11 @@ private:
         const auto less = [](auto& value, auto before) { value -= std::min(value, before); };
         out.ticks = now.ticks - std::min(now.ticks, was.ticks);
         for (size_t i = 0; i < out.link.counts.size(); ++i) less(out.link.counts[i], peer.link_first.counts[i]);
+        for (auto& link : now.links) {
+            const auto old = std::find_if(was.links.begin(), was.links.end(), [&](const auto& l) { return l.connection == link.connection; });
+            if (old != was.links.end())
+                for (size_t i = 0; i < link.counts.size(); ++i) less(link.counts[i], old->counts[i]);
+        }
         for (size_t i = 0; i < now.tables.size(); ++i) {
             less(now.tables[i].head.runs, was.tables[i].head.runs);
             less(now.tables[i].head.wall_seconds, was.tables[i].head.wall_seconds);

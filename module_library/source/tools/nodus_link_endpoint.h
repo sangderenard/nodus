@@ -311,6 +311,8 @@ private:
         asked_ = peer_knows_ = peer_unpacks_ = peer_packs_ = false;
         kept_out_.clear(); kept_in_.clear(); skip_ = 0;
         link_ = std::move(l);
+        report_.connection = link_->id();
+        report_.role = link_->role();
         const bool web = !udp_, asked = !offered_.empty();
         if (web && (asked ? sealed_ : options_.seal != 0)) {
             const Key k = asked ? seal_key_ : seal_key(key_, link_->id());

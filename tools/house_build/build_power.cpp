@@ -627,9 +627,13 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
             if (branch==whole.branches.end()) throw std::runtime_error("No power receptacle for "+delivery.board);
             delivery.branch=branch->id;
         }
-        board_deliveries.push_back(std::move(delivery));
+        const auto existing = std::ranges::find(board_deliveries, board, &HousePowerDelivery::board);
+        if (existing == board_deliveries.end())
+            board_deliveries.push_back(std::move(delivery));
+        else if (existing->branch != delivery.branch || existing->rack_owner != delivery.rack_owner)
+            throw std::runtime_error("Conflicting mains supplies for " + board);
     };
-    for (const char* key : {"map_sheet_motion","map_panel_order","map_freight_board","map_hal_panel","map_resident_rack","map_avatar_learning"})
+    for (const char* key : {"map_sheet_motion","map_panel_order","map_assembler_job","map_freight_board","map_hal_panel","map_resident_rack","map_avatar_learning"})
         for (auto& line : h.lines_of(key)) {
             if (std::string_view(key)=="map_avatar_learning") quoted_word(line);   // the player's name, then its carrier
             const auto board=quoted_word(line);
@@ -915,7 +919,10 @@ void lay_energy_controller(HouseBuild& h, const Backbone& bb, const PlantSeat& p
 
 }  // namespace
 
+void restore_raster_job_rows(HouseBuild& h);
+
 void build_power(HouseBuild& h) {
+    restore_raster_job_rows(h);
     const auto backbone = lay_backbone(h);
     const auto generator = lay_generator_card(h);
     lay_dyno_cell(h);

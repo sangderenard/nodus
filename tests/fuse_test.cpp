@@ -18,10 +18,46 @@ static int failures = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %d %s\n", __LINE__, #c); ++failures; } } while (0)
 using Clock = std::chrono::steady_clock;
 
-// Each part by its name, or all of them: line, rollback, nested, cases, wide, boards, finder.
+// Each part by its name, or all of them: keeper, line, rollback, nested, cases, wide, boards, finder.
 int main(int argc, char** argv) {
     const auto part = [&](const char* name) { return argc < 2 || !std::strcmp(argv[1], name); };
     const std::string repo = NODUS_REPO_ROOT;
+    if (part("keeper")) {
+        auto* map = nodus_headless_create();
+        CHECK(map != nullptr);
+        if (!map) return 1;
+        char why[512]{};
+        const int keeper = nodus_headless_fuse_itself(map, "old checkout", "old builder", "old table", why, sizeof(why));
+        CHECK(keeper >= 0);
+        if (keeper >= 0) {
+            const std::string saved = "nodus fuse keeper 1\nrepo old checkout\nbuilder old builder\nquiet 17\nhold old table\n";
+            const uint64_t length = saved.size();
+            std::vector<uint8_t> state(sizeof(length) + saved.size());
+            std::memcpy(state.data(), &length, sizeof(length));
+            std::memcpy(state.data() + sizeof(length), saved.data(), saved.size());
+            CHECK(nodus_headless_set_row_state(map, keeper, 0, state.data(), state.size()));
+            CHECK(nodus_headless_set_module_paused(map, keeper, 1));
+            CHECK(nodus_headless_fuse_itself(map, "new checkout", "new builder", "old table", why, sizeof(why)) == keeper);
+            size_t bytes = 0;
+            nodus_headless_get_row_state(map, keeper, 0, nullptr, 0, &bytes);
+            state.resize(bytes);
+            CHECK(nodus_headless_get_row_state(map, keeper, 0, state.data(), state.size(), &bytes));
+            CHECK(bytes >= sizeof(length));
+            if (bytes >= sizeof(length)) {
+                const std::string result(state.begin() + sizeof(length), state.end());
+                CHECK(result.find("\nrepo new checkout\nbuilder new builder\n") != std::string::npos);
+                CHECK(result.find("\nquiet 17\n") != std::string::npos);
+                CHECK(result.find("\nhold old table\n") != std::string::npos);
+            }
+            int32_t paused = 0;
+            CHECK(nodus_headless_get_module_paused(map, keeper, &paused) && paused == 1);
+        }
+        nodus_headless_destroy(map);
+        if (argc > 1) {
+            std::printf("fuse_test keeper: %d failures\n", failures);
+            return failures ? 1 : 0;
+        }
+    }
     auto* g = nodus_headless_create();
     const auto build = [&](const char* name) {
         char id[1024] = {};

@@ -504,6 +504,8 @@ extern "C" NodusHeadlessGraph* nodus_headless_create(void) {
         // rows under their category, and a load makes the blank row of it, which the row's saved state configures.
         nodus::gpu::register_law_categories(tool_registry_global());
         nodus::gpu::register_cpu_law_category(tool_registry_global());
+        // Saved canvases can name these rows even when no link has been opened yet.
+        nodus::link::register_shared_rows(tool_registry_global());
     });
     // Graphs coexist: each canvas runs on its own scheduler with its own tables, tick state and sim frame count
     // (ThreadManager::TickRequest::canvas, GP_TableContext::owner_canvas), so a graph made while another canvas exists
@@ -4861,6 +4863,23 @@ void observe_costs(NodusHeadlessGraph* g, TimingObservation& observed, std::chro
         std::chrono::steady_clock::now() - began).count());
 }
 
+// Connection topology comes from the live transport, even with nobody looking through that link.
+void see_links(NodusHeadlessGraph* g, nodus::canvas_hook::TimingSnapshot& snapshot) {
+    if (snapshot.canvases.empty()) return;
+    for (const auto& id : g->registered_links) {
+        const int32_t table = module_by_label(g, "link " + id + " bulk send");
+        if (table < 0 || uint32_t(table) >= snapshot.canvases.front().module_count) continue;
+        nodus::link::EndpointReport report;
+        if (!nodus::link::link_endpoint_report(id, &report) || report.state != nodus::link::EndpointState::Linked) continue;
+        nodus::canvas_hook::TimingLink link{table, uint32_t(report.role), report.connection, {}};
+        if (!nodus::canvas_hook::valid_timing_link(link, snapshot.canvases.front().module_count)) continue;
+        uint64_t counters[16]{};
+        nodus::link::link_report_counters(report, counters);
+        std::copy_n(counters + 2, link.counts.size(), link.counts.begin());
+        snapshot.links.push_back(link);
+    }
+}
+
 // `force`: now, busy canvases as they last were. `begin`: from now on, as soon as all of them have been read.
 void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::time_point now,
                              bool force = false, bool begin = false) noexcept {
@@ -4883,6 +4902,7 @@ void report_graph_checkpoint(NodusHeadlessGraph* g, std::chrono::steady_clock::t
         see_units(g, observed.ordinals, observed.snapshot, observed.still);
         see_kits(g, observed.ordinals, observed.snapshot);
         see_copies(g, observed.snapshot);
+        see_links(g, observed.snapshot);
         observed.wires(g);
         observe_costs(g, observed, began);
         if (!observed.snapshot.canvases.empty())
@@ -6137,6 +6157,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 see_units(g, observed.ordinals, observed.snapshot, observed.still);
                 see_kits(g, observed.ordinals, observed.snapshot);
                 see_copies(g, observed.snapshot);
+                if (h.tag & nodus::graph_peer::kLookLinkTopology) see_links(g, observed.snapshot);
                 observed.wires(g);
                 if (observed.meter) {
                     observe_costs(g, observed, began);
@@ -6218,6 +6239,7 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
                 nodus::graph_peer::Peer peer;
                 result.value = g->graph_report ? g->graph_report->peer(h.row, peer, h.a == -3 ? std::optional<int32_t>(h.module) : std::nullopt) : 0;
                 result.status = 1;
+                if (!(h.tag & nodus::graph_peer::kLookLinkTopology)) peer.snapshot.links.clear();
                 if (h.row >= 0 && h.row < result.value && !nodus::graph_peer::encode_peer(result, peer, payload)) payload.clear();
             }
         } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::InstanceKit) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Hold)) {
