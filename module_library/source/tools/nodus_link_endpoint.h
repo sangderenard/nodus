@@ -57,8 +57,8 @@ public:
     explicit LinkEndpoint(LinkHostConfig c) : maximum_(c.maximum_bulk_bytes) {
         key_ = c.key; prefix_ = c.prefix;
         ListenerConfig lc; lc.port = c.port; lc.prefix = c.prefix; lc.key = c.key;
-        if (c.id.starts_with("play-") || c.prefix.starts_with("play-")) {
-            if (c.id != c.prefix || !play_link_name(c.id)) throw std::invalid_argument("invalid play link");
+        if (c.id.starts_with("play-") || c.prefix.starts_with("play-") || c.id.starts_with("run-") || c.prefix.starts_with("run-")) {
+            if (c.id != c.prefix || !leased_link_name(c.id)) throw std::invalid_argument("invalid leased link");
             play_ = true;
             // The public front closes each idle socket after 60 s, even
             // when its partner is busy and the seat has renewed its lease.
