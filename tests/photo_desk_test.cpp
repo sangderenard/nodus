@@ -154,7 +154,7 @@ void one_picture() {
     p.run(*row);
     const auto order = decode_photo_order(doubles(p, 3));
     assert(order && order->ticket == 1 && order->stands.size() == 10 && order->parts == studio().subjects[0].parts);
-    assert(order->width == 2150 && near(double(order->width) / order->height, .48 / .09, .01));
+    assert(order->width == 4301 && near(double(order->width) / order->height, .48 / .09, .01));
     const auto middle = studio_set::moved(order->subject, studio().subjects[0].middle);
     assert(near(middle[0], 5.55) && near(middle[0], order->eye[0]) && near(middle[1], order->eye[1]));
     assert(middle[2] < order->eye[2] && near(middle[1], 3.9 + .05));     // its foot is on the table
@@ -182,7 +182,7 @@ void one_picture() {
     p.run(*row);
     const auto print = p.take<PhotoPrint>(6);
     assert(std::string(print.name.data()) == "lab/rack_a/amp" && std::string(print.side.data()) == "front");
-    assert(near(print.scale * 2150., .48 * 1.0 + .48 * .12, 2e-4) && print.middle == studio().subjects[0].middle && print.distance > .5);
+    assert(near(print.scale * 806., .09 * 1.12, 1e-6) && print.middle == studio().subjects[0].middle && print.distance > .5);
     album(print);
 
     // The back of the same machine is turned to the camera.
@@ -206,7 +206,7 @@ void one_picture() {
     while (!p.outputs[2].empty()) nodus_tensor_destroy(p.take<std::uint64_t>(2));
     std::optional<PhotoOrder> rack;
     while (!p.outputs[3].empty()) rack = decode_photo_order(doubles(p, 3));
-    assert(rack && rack->height == 4096 && rack->parts == studio().subjects[3].parts);
+    assert(rack && rack->height == 8192 && rack->parts == studio().subjects[3].parts);
     assert(near(rack->stands.front().second[12], 8.6 - 5.55) && near(rack->stands.front().second[14], 5. - .77));
     assert(near(studio_set::moved(rack->subject, {28., 0., 12.})[1], 3.));
     p.send(0, words("clear"));
