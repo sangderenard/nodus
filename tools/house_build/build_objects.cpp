@@ -23,13 +23,16 @@
 #include "house/bench_cable_stock.h"
 #include "nodus_shell_contract.h"
 #include "house/phong_board.h"
+#include "house/field_init.h"
 #include "house/photo_desk.h"
+#include "house/photo_settings.h"
 #include "house/photo_sync.h"
 #include "house/pond_ground.h"
 #include "house/studio_lights.h"
 #include "house/hdr_board.h"
 #include "house/light_board.h"
 #include "house/camera_rack.h"
+#include "house/camera_spool.h"
 #include "house/card_asker.h"
 #include "house/creature_eyes.h"
 #include "house/heavens_atmosphere.h"
@@ -1251,10 +1254,53 @@ std::string photo_rack_board(HouseBuild& h) {
     if (auto lines = h.lines_of("map_photo_rack"); !lines.empty()) lines.front() >> std::quoted(board);
     return board;
 }
-// The photo rack's card: the row between the desk's shutter and the renderer, which also switches the studio's lamps.
-void lay_photo_rack(HouseBuild& h, const std::string& board) {
+// A camera that takes the house's photos: the table of its head, and the table its spool (house/camera_spool.h) runs in,
+// which is its Wi-Fi card (map_camera_wifi) when it has one. `head` is its place among the camera rack's heads; the
+// carried camera has none there, and is exposed with the studio camera's lens.
+struct CameraSeat {
+    std::string owner, board, spool;
+    std::int32_t head{};
+    bool carried{};
+    std::array<double, 6> pose{};
+};
+constexpr char kStudioCamera[] = "photo_studio/studio_camera";
+std::vector<CameraSeat> camera_seats(HouseBuild& h) {
+    std::vector<CameraSeat> seats;
+    std::ifstream input(h.package / "camera-heads.txt");
+    CameraSeat seat;
+    for (std::int32_t k = 0; input >> std::quoted(seat.owner) >> std::quoted(seat.board); ++k) {
+        for (auto& value : seat.pose) input >> value;
+        if (!input) throw std::runtime_error("The camera head of " + seat.owner + " is invalid");
+        seat.head = k;
+        seat.spool = seat.board + " spool";
+        seats.push_back(seat);
+    }
+    // A creature view looks through the eyes of a living thing: nobody photographs with it.
+    for (auto& line : h.lines_of("map_creature_view")) {
+        std::string rack, board;
+        line >> std::quoted(rack) >> std::quoted(board);
+        std::erase_if(seats, [&](const auto& s) { return s.board == board; });
+    }
+    const auto studio = std::ranges::find(seats, kStudioCamera, &CameraSeat::owner);
+    if (studio == seats.end()) return {};
+    const auto lens = *studio;
+    for (auto& line : h.lines_of("map_camera_wifi")) {
+        std::string owner, card;
+        bool carried{};
+        if (!(line >> std::quoted(owner) >> std::quoted(card) >> carried) || card.empty())
+            throw std::runtime_error("The Wi-Fi card of the camera " + owner + " is invalid");
+        if (carried) seats.push_back({owner, card + " head", card, lens.head, true, lens.pose});
+        else if (const auto found = std::ranges::find(seats, owner, &CameraSeat::owner); found != seats.end()) found->spool = card;
+        else throw std::runtime_error("The Wi-Fi camera " + owner + " has no head");
+    }
+    if (seats.size() > 8) throw std::runtime_error("The photo rack takes eight cameras");
+    return seats;
+}
+// The photo rack's card: the row between the cameras' shutters and the renderer, which also switches the studio's lamps.
+void lay_photo_rack(HouseBuild& h, const std::string& board, int cameras) {
     using namespace studio::machines;
     PhotoSyncSettings sync;
+    sync.cameras = cameras;
     std::int32_t outputs{};
     for (auto& line : h.lines_of("photo_rack_lamp")) {
         auto& l = sync.lamps.emplace_back();
@@ -1273,6 +1319,69 @@ void lay_photo_rack(HouseBuild& h, const std::string& board) {
     h.machine_power_board(canvas, table, board, always_on(), {});
     lay_timing_card(h, canvas, table, timing, "dt", crystal);
     h.row(canvas, table, "photo_sync", saved(sync));
+}
+// The photo rack's control units (map_photo_settings): each one's knobs are its table's fields, and what they are set to
+// goes to the camera the selector names (house/photo_settings.h).
+void lay_photo_settings(HouseBuild& h, const std::vector<CameraSeat>& seats) {
+    using namespace studio::machines;
+    struct Unit { std::string board, selector; PhotoSettingsSettings controls; };
+    std::vector<Unit> units;
+    for (auto& line : h.lines_of("map_photo_settings")) {
+        auto& u = units.emplace_back();
+        if (!(line >> std::quoted(u.board) >> std::quoted(u.selector)) || u.board.rfind('/') == std::string::npos)
+            throw std::runtime_error("The photo control unit " + u.board + " is invalid");
+    }
+    if (units.empty()) return;
+    for (auto& line : h.lines_of("photo_setting")) {
+        std::string board;
+        PhotoControl c;
+        int whole{};
+        std::size_t positions{};
+        if (!(line >> std::quoted(board) >> std::quoted(c.field) >> std::quoted(c.name) >> c.start >> whole >> positions) || positions > 64)
+            throw std::runtime_error("The photo control " + c.field + " is invalid");
+        c.whole = std::uint8_t(whole);
+        c.positions.resize(positions);
+        for (auto& value : c.positions) line >> std::quoted(value);
+        const auto unit = std::ranges::find(units, board, &Unit::board);
+        if (!line || unit == units.end()) throw std::runtime_error("The photo control " + c.field + " belongs to no unit");
+        unit->controls.controls.push_back(std::move(c));
+    }
+    std::vector<std::string> cameras;
+    for (auto& line : h.lines_of("photo_setting_camera")) line >> std::quoted(cameras.emplace_back());
+    const auto selecting = std::ranges::find_if(units, [](const Unit& u) { return !u.selector.empty(); });
+    if (selecting == units.end() || cameras.empty() || cameras.size() > 8 || units.size() > 8)
+        throw std::runtime_error("The photo control units have no camera selector");
+    const std::string lines = "bytes 8 slots 2 type abstract-tensor dtype 7 empty skip", route = "@" + selecting->board + ".photo_settings_route:";
+    for (const auto& u : units) {
+        const auto machine = u.board.substr(0, u.board.rfind('/'));
+        auto* canvas = h.machine(h.place_parent(machine), machine, nullptr);
+        const int table = h.table(canvas, u.board);
+        std::string fields;
+        FieldInitSettings starts;
+        for (const auto& c : u.controls.controls) {
+            fields += "field " + c.field + " float64 1\n";
+            starts.set_one(c.field, c.start);
+        }
+        if (!u.selector.empty()) {
+            fields += "field " + u.selector + " float64 1\n";
+            starts.set_one(u.selector, 0.);
+        }
+        h.table_class(canvas, table, std::string("nodus.table-class.v1\nclass PhotoSettings\n") + kPowerBoardFields + fields);
+        h.machine_power_board(canvas, table, u.board, always_on(), {{"field_init", saved(starts)}});
+        h.row(canvas, table, "board_controls");
+        h.row(canvas, table, "photo_settings", saved(u.controls));
+        if (!u.selector.empty())
+            h.row(canvas, table, "photo_settings_route",
+                  saved(PhotoSettingsRouteSettings{u.selector, std::int32_t(units.size()), std::int32_t(cameras.size())}));
+    }
+    for (std::size_t k = 0; k < units.size(); ++k)
+        h.cable("@" + units[k].board + ".photo_settings:settings > " + route + "lines_" + std::to_string(k), lines);
+    for (std::size_t k = 0; k < cameras.size(); ++k) {
+        const auto seat = std::ranges::find_if(seats, [&](const CameraSeat& s) {
+            return cameras[k] == (s.carried ? "player-camera" : s.owner);
+        });
+        if (seat != seats.end()) h.cable(route + "camera_" + std::to_string(k) + " > @" + seat->board + ".camera_head:photo settings", lines);
+    }
 }
 void lay_photo_desk(HouseBuild& h) {
     const auto board = photo_desk_board(h);
@@ -1315,22 +1424,18 @@ void lay_photo_desk(HouseBuild& h) {
         if (item == parts.end() || !item->tool) throw invalid("handheld camera inventory tool");
         desk.handheld = item - parts.begin() + 1;
     }
-    desk.head = -1;
-    std::string firing_head;
-    if (std::ifstream input(h.package / "camera-heads.txt"); input) {
-        std::string owner, camera_board;
-        for (std::int32_t k = 0; input >> std::quoted(owner) >> std::quoted(camera_board); ++k) {
-            std::array<double, 6> pose{};
-            for (auto& value : pose) input >> value;
-            if (!input) throw invalid("camera head");
-            if (owner != "photo_studio/studio_camera") continue;
-            desk.head = k;
-            firing_head = camera_board;
-            std::copy_n(pose.begin(), 3, desk.eye.begin());
-            std::copy_n(pose.begin() + 3, 3, desk.direction.begin());
+    const auto seats = camera_seats(h);
+    const auto studio_seat = std::ranges::find(seats, kStudioCamera, &CameraSeat::owner);
+    if (studio_seat == seats.end()) throw invalid("studio camera");
+    desk.head = studio_seat->head;
+    std::copy_n(studio_seat->pose.begin(), 3, desk.eye.begin());
+    std::copy_n(studio_seat->pose.begin() + 3, 3, desk.direction.begin());
+    if (h.has("map_studio_spectral_photo"))
+        for (const auto& seat : seats) {
+            auto& c = desk.cameras.emplace_back(PhotoCamera{seat.owner, seat.head, {}, {}, std::uint8_t(seat.carried)});
+            std::copy_n(seat.pose.begin(), 3, c.eye.begin());
+            std::copy_n(seat.pose.begin() + 3, 3, c.direction.begin());
         }
-    }
-    if (desk.head < 0) throw invalid("studio camera");
     if (desk.units.empty()) throw invalid("studio");
     for (auto& line : h.lines_of("studio_cord")) {
         auto& c = desk.cords.emplace_back();
@@ -1393,7 +1498,7 @@ void lay_photo_desk(HouseBuild& h) {
     }
     h.cable(at + "stands > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
     h.cable(at + "camera head > @" + camera + ".rack_camera:4", tensors);
-    const auto head = "@" + firing_head + ".camera_head:";
+    const auto head = "@" + studio_seat->board + ".camera_head:";
     const std::string shutter = head + "photo order", picture = head + "photo taken",
                       photos = "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 4 empty skip";
     if (spectral.empty()) {
@@ -1426,17 +1531,6 @@ void lay_photo_desk(HouseBuild& h) {
         recipe >> std::ws;
         if (!recipe.eof() && !(recipe >> std::quoted(filament_descriptor)))
             throw invalid("Fresnel chips");
-        NodusHeadlessGraph* head_canvas = nullptr;
-        const auto head_table = nodus_headless_find_place(h.top, ("@" + firing_head).c_str(), &head_canvas);
-        if (head_table < 0 || !head_canvas) throw invalid("Spectral camera head");
-        int head_row = -1;
-        for (int r = 0; r < nodus_headless_get_module_row_count(head_canvas, head_table); ++r) {
-            GP_CanvasModuleRowInfo info{};
-            char id[512]{};
-            if (nodus_headless_get_module_row(head_canvas, head_table, r, &info, id, sizeof(id)) &&
-                std::string_view(id).starts_with("camera_head")) { head_row = r; break; }
-        }
-        if (head_row < 0) throw invalid("Spectral shutter row");
         const auto row_library = h.home / "spectral-module-library";
         const auto python_card = [&](NodusHeadlessGraph* canvas, const std::string& name, const std::string& source) {
             const auto table = h.table(canvas, name);
@@ -1451,9 +1545,11 @@ void lay_photo_desk(HouseBuild& h) {
                 throw invalid(name);
             return table;
         };
-        const auto worker = python_card(head_canvas, firing_head + " Spectral exposure", descriptor);
         const NodusHeadlessFifoConfig bytes{8, 2, 0, nodus_headless_abstract_tensor_type_id(), 2, 7, 0};
-        wire(head_canvas, {head_table, board_port(head_row, 6), worker, 0}, bytes, "Spectral shutter");
+        char error[512]{};
+        // The dimmer's filaments, to every camera.
+        NodusHeadlessGraph* dimmer_canvas = nullptr;
+        int filaments = -1;
         if (!filament_descriptor.empty()) {
             constexpr std::array groups{"photo_studio/key_left", "photo_studio/key_right", "photo_studio/background"};
             auto channels = h.lines_of("photo_rack_fresnel");
@@ -1464,23 +1560,22 @@ void lay_photo_desk(HouseBuild& h) {
                 if (!(channels[k] >> std::quoted(group) >> channel) || group != groups[k] || channel != k + 1)
                     throw invalid("Fresnel dimmer channel");
             }
-            const std::string dimmer = "photo_studio/photo_rack/dimmer";
-            auto* dimmer_canvas = h.machine(h.place_parent(dimmer), dimmer, nullptr);
+            const std::string dimmer = "photo_studio/photo_rack/dimmer", states = dimmer + " Fresnel chips/split";
+            dimmer_canvas = h.machine(h.place_parent(dimmer), dimmer, nullptr);
             const auto chip = python_card(dimmer_canvas, dimmer + " Fresnel chips", filament_descriptor);
             port_in(canvas, "house.photo_dim", table, studio_lights, 0, packets(sizeof(StudioLampOrder), 8));
-            port_out(head_canvas, "house.photo_exposure_started", head_table, head_row, 9,
-                     packets(sizeof(std::uint64_t), 4));
-            char error[512]{};
             if (nodus_headless_connect_across(canvas, table, board_port(studio_lights, 4), dimmer_canvas, chip, 0,
-                    "Fresnel supply and dimmer controls", &bytes, error, sizeof(error)) < 0 ||
-                nodus_headless_connect_across(dimmer_canvas, chip, 1, head_canvas, head_table, board_port(head_row, 8),
-                    "Firing camera filament state", &bytes, error, sizeof(error)) < 0)
-                throw std::runtime_error(std::string("Cannot wire Fresnel dimmer and filament chips: ") + error);
+                    "Fresnel supply and dimmer controls", &bytes, error, sizeof(error)) < 0)
+                throw std::runtime_error(std::string("Cannot wire the Fresnel dimmer: ") + error);
+            h.split_table(dimmer_canvas, states, 8, true, true);
+            NodusHeadlessGraph* found = nullptr;
+            filaments = nodus_headless_find_place(h.top, ("@" + states).c_str(), &found);
+            if (filaments < 0 || found != dimmer_canvas) throw invalid("Fresnel filament split");
+            wire(dimmer_canvas, {chip, 1, filaments, board_port(0, 0)}, bytes, "Fresnel filament states");
         }
-        if (retouch_descriptor.empty()) {
-            wire(head_canvas, {worker, 1, head_table, board_port(head_row, 7)}, bytes, "Spectral image return");
-        } else {
-            std::string hdr_board;
+        std::string hdr_board;
+        NodusHeadlessGraph* rack_canvas = nullptr;
+        if (!retouch_descriptor.empty()) {
             for (auto& line : h.lines_of("map_compute_board")) {
                 std::string board_name, tool;
                 if ((line >> std::quoted(board_name) >> std::quoted(tool)) && tool == "nodus.studio.hdr") {
@@ -1488,34 +1583,107 @@ void lay_photo_desk(HouseBuild& h) {
                     break;
                 }
             }
-            NodusHeadlessGraph* rack_canvas = nullptr;
-            if (hdr_board.empty() || nodus_headless_find_place(h.top, ("@" + hdr_board).c_str(), &rack_canvas) < 0 ||
-                !rack_canvas)
+            if (hdr_board.empty() || nodus_headless_find_place(h.top, ("@" + hdr_board).c_str(), &rack_canvas) < 0 || !rack_canvas)
                 throw invalid("HDR rack board for Marble Studio retouch");
-            const auto retouch = python_card(rack_canvas, hdr_board + " retouch", retouch_descriptor);
-            char error[512]{};
-            if (nodus_headless_connect_across(head_canvas, worker, 1, rack_canvas, retouch, 0,
-                    "Marble Studio completed HDR", &bytes, error, sizeof(error)) < 0 ||
-                nodus_headless_connect_across(rack_canvas, retouch, 1, head_canvas, head_table, board_port(head_row, 7),
-                    "Marble Studio retouched image", &bytes, error, sizeof(error)) < 0)
-                throw std::runtime_error(std::string("Cannot wire Marble Studio HDR retouch: ") + error);
         }
-        h.cable("@" + board + ".studio_lights:lamp levels > " + head + "lamp levels",
-                "bytes 8 slots 2 type abstract-tensor dtype 7 empty skip");
-        if (h.has("map_record_geometry")) {
-            auto dishes = h.lines_of("map_data_dish");
-            std::string dish;
-            if (dishes.size() != 1 || !(dishes.front() >> std::quoted(dish)) || filament_descriptor.empty())
-                throw invalid("archived camera geometry and shutter timing");
-            const auto settings = saved(CameraHeadSettings{true});
-            if (!nodus_headless_set_row_state(head_canvas, head_table, head_row, settings.data(), settings.size()))
-                throw invalid("archived camera head settings");
-            h.cable("@" + dish + ".data_dish:source geometry reference > " + head + "archive reference",
-                    "bytes 16 slots 1 keep 1 empty skip");
+        const auto sync_board = photo_rack_board(h);
+        const auto pin = [](std::size_t camera, int k) { return std::to_string(camera ? 6 + 4 * int(camera - 1) + k : k); };
+        for (std::size_t k = 0; k < seats.size(); ++k) {
+            const auto& seat = seats[k];
+            const bool studio = seat.owner == kStudioCamera;
+            const auto of = studio ? std::string{} : "/" + seat.owner;
+            if (seat.carried) {
+                // The carried camera's own head, exposed with the studio camera's lens.
+                auto* held = h.machine(h.place_parent(seat.owner), seat.owner, nullptr);
+                const int t = h.table(held, seat.board);
+                std::vector<double> pose(seat.pose.begin(), seat.pose.end());
+                pose.push_back(seat.head);
+                h.table_class(held, t, std::string("nodus.table-class.v1\nclass StudioCameraHead\n") + kPowerBoardFields + "field pose float64 7\n");
+                h.machine_power_board(held, t, seat.board, always_on(), {{"field_init", saved(FieldInitSettings{}.set("pose", pose))}});
+                h.row(held, t, "camera_head");
+            }
+            NodusHeadlessGraph* head_canvas = nullptr;
+            const auto head_table = nodus_headless_find_place(h.top, ("@" + seat.board).c_str(), &head_canvas);
+            if (head_table < 0 || !head_canvas) throw invalid("Spectral camera head " + seat.board);
+            int head_row = -1;
+            for (int r = 0; r < nodus_headless_get_module_row_count(head_canvas, head_table); ++r) {
+                GP_CanvasModuleRowInfo info{};
+                char id[512]{};
+                if (nodus_headless_get_module_row(head_canvas, head_table, r, &info, id, sizeof(id)) &&
+                    std::string_view(id).starts_with("camera_head")) { head_row = r; break; }
+            }
+            if (head_row < 0) throw invalid("Spectral shutter row of " + seat.board);
+            const auto worker = python_card(head_canvas, seat.board + " Spectral exposure", descriptor);
+            wire(head_canvas, {head_table, board_port(head_row, 6), worker, 0}, bytes, "Spectral shutter");
+            if (filaments >= 0) {
+                port_out(head_canvas, ("house.photo_exposure_started" + of).c_str(), head_table, head_row, 9,
+                         packets(sizeof(std::uint64_t), 4));
+                if (nodus_headless_connect_across(dimmer_canvas, filaments, board_port(0, int(k) + 1), head_canvas, head_table,
+                        board_port(head_row, 8), "Firing camera filament state", &bytes, error, sizeof(error)) < 0)
+                    throw std::runtime_error(std::string("Cannot wire the filament state: ") + error);
+            }
+            if (!rack_canvas) {
+                wire(head_canvas, {worker, 1, head_table, board_port(head_row, 7)}, bytes, "Spectral image return");
+            } else {
+                const auto retouch = python_card(rack_canvas, hdr_board + " retouch" + of, retouch_descriptor);
+                if (nodus_headless_connect_across(head_canvas, worker, 1, rack_canvas, retouch, 0,
+                        "Marble Studio completed HDR", &bytes, error, sizeof(error)) < 0 ||
+                    nodus_headless_connect_across(rack_canvas, retouch, 1, head_canvas, head_table, board_port(head_row, 7),
+                        "Marble Studio retouched image", &bytes, error, sizeof(error)) < 0)
+                    throw std::runtime_error(std::string("Cannot wire Marble Studio HDR retouch: ") + error);
+            }
+            const auto here = "@" + seat.board + ".camera_head:";
+            h.cable("@" + board + ".studio_lights:lamp levels > " + here + "lamp levels",
+                    "bytes 8 slots 2 type abstract-tensor dtype 7 empty skip");
+            if (studio && h.has("map_record_geometry")) {
+                auto dishes = h.lines_of("map_data_dish");
+                std::string dish;
+                if (dishes.size() != 1 || !(dishes.front() >> std::quoted(dish)) || filament_descriptor.empty())
+                    throw invalid("archived camera geometry and shutter timing");
+                const auto settings = saved(CameraHeadSettings{true});
+                if (!nodus_headless_set_row_state(head_canvas, head_table, head_row, settings.data(), settings.size()))
+                    throw invalid("archived camera head settings");
+                h.cable("@" + dish + ".data_dish:source geometry reference > " + here + "archive reference",
+                        "bytes 16 slots 1 keep 1 empty skip");
+            }
+            // Its spool: the desk's orders wait in the camera, which fires the lamps and its head one picture at a time.
+            // The studio camera's takes the desk's set pictures as well.
+            const int requesters = studio ? 2 : 1;
+            const int spool_table = h.table(head_canvas, seat.spool);
+            h.table_class(head_canvas, spool_table, std::string("nodus.table-class.v1\nclass CameraSpool\n") + kPowerBoardFields);
+            h.machine_power_board(head_canvas, spool_table, seat.spool, always_on(), {});
+            const int spool_row = h.row(head_canvas, spool_table, "camera_spool", saved(CameraSpoolSettings{requesters}));
+            port_out(head_canvas, ("house.camera_spool/" + seat.owner).c_str(), spool_table, spool_row, 2 * requesters + 2,
+                     packets(sizeof(CameraSpoolState), 4));
+            const auto spool = "@" + seat.spool + ".camera_spool:", lane = std::to_string(requesters - 1), number = std::to_string(k);
+            if (studio) {
+                h.cable(at + "photo order > " + spool + "order_0", tensors);
+                h.cable(spool + "taken_0 > " + at + "photo", photos);
+            }
+            h.cable(at + "camera order " + number + " > " + spool + "order_" + lane, tensors);
+            h.cable(spool + "taken_" + lane + " > " + at + "camera photo " + number, photos);
+            if (sync_board.empty()) {
+                h.cable(spool + "shutter > " + here + "photo order", tensors);
+                h.cable(here + "photo taken > " + spool + "photo", photos);
+            }
         }
+        if (!sync_board.empty()) {
+            lay_photo_rack(h, sync_board, int(seats.size()));
+            const auto sync = "@" + sync_board + ".photo_sync:";
+            for (std::size_t k = 0; k < seats.size(); ++k) {
+                const auto here = "@" + seats[k].board + ".camera_head:", spool = "@" + seats[k].spool + ".camera_spool:";
+                h.cable(spool + "shutter > " + sync + pin(k, 0), tensors);
+                h.cable(sync + pin(k, 1) + " > " + here + "photo order", tensors);
+                h.cable(here + "photo taken > " + sync + pin(k, 2), photos);
+                h.cable(sync + pin(k, 3) + " > " + spool + "photo", photos);
+            }
+            h.cable(sync + "lamp levels > @" + board + ".studio_lights:rack levels", tensors);
+        }
+        lay_photo_settings(h, seats);
+        return;
     }
     if (const auto rack = photo_rack_board(h); !rack.empty() && !lamps.lamps.empty()) {
-        lay_photo_rack(h, rack);
+        lay_photo_rack(h, rack, 1);
         const auto sync = "@" + rack + ".photo_sync:";
         h.cable(at + "photo order > " + sync + "photo order", tensors);
         h.cable(sync + "shutter > " + shutter, tensors);
