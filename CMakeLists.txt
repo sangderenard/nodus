@@ -1729,6 +1729,12 @@ target_link_libraries(canvas_tables_static PUBLIC ${NODUS_LINK_LIBS})  # contrac
 target_link_libraries(canvas_tables_static PUBLIC Eigen3::Eigen PNG::PNG Freetype::Freetype HarfBuzz::HarfBuzz)
 if(NODUS_ENABLE_TORCH AND TARGET Torch::Torch)
   target_link_libraries(canvas_tables_static PUBLIC Torch::Torch)
+  if(MSVC AND TARGET c10 AND TARGET torch_cpu)
+    # Runtime row builds link the canvas archive by filename, without its CMake interface.
+    set_property(SOURCE src/plugin_manager.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+      "NODUS_ROW_LIBTORCH_C10=\"$<TARGET_LINKER_FILE:c10>\""
+      "NODUS_ROW_LIBTORCH_CPU=\"$<TARGET_LINKER_FILE:torch_cpu>\"")
+  endif()
 endif()
 if(NODUS_ENABLE_TORCH AND TARGET nodus_persisted_torch_includes)
   target_link_libraries(canvas_tables_static PUBLIC nodus_persisted_torch_includes)
