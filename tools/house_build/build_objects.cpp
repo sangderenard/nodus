@@ -685,7 +685,7 @@ struct Part {
     std::array<double,3> rest_origin{};
     bool has_rest_origin{};
     std::vector<std::size_t> release;
-    std::optional<std::size_t> bench_parent, panel_cover, pcb_plate, pickup_bin;
+    std::optional<std::size_t> bench_parent, panel_cover, pcb_plate, pickup_bin, worn_by;
     struct MountVariant { std::size_t plate{}; int pose{}; std::string revision; };
     std::optional<MountVariant> mount_variant;
     struct KnobMount { std::size_t board{}; int plate{}; std::string revision; bool requires_revised_plate{}; };
@@ -751,6 +751,12 @@ std::vector<Part> read_parts(HouseBuild& h) {
         std::size_t index{};
         if (!(row >> index)) throw std::runtime_error("Invalid portable inventory item");
         at(index).portable = true;
+    }
+    // Who carries it at first, and so whose machine gives it its pose: on a back, on its stand, or out of sight.
+    for (auto& row : h.lines_of("inventory_worn")) {
+        std::size_t index{}, actor{};
+        if (!(row >> index >> actor) || !at(index).portable || at(index).worn_by) throw std::runtime_error("Invalid worn inventory item");
+        at(index).worn_by = actor;
     }
     for (auto& row : h.lines_of("inventory_game_item")) {
         std::size_t index{};
@@ -1070,6 +1076,14 @@ void lay_inventory(HouseBuild& h) {
             (part.knob_mount && !part.knob_mount->requires_revised_plate) || part.cover)
             installed[i] = std::int64_t(i + 1);
         if (part.output_item && !part.programmer_socket && part.output_producer.empty()) released[i] = 1;
+        if (part.worn_by) {
+            if (*part.worn_by >= actors) throw std::runtime_error("Nobody can wear " + part.identity);
+            const auto slots = std::span(start[std::size_t(F::slots)]).subspan(*part.worn_by * width, width);
+            const auto free = std::ranges::find(slots, 0);
+            if (free == slots.end()) throw std::runtime_error("No slot for " + part.identity);
+            *free = std::int64_t(i + 1);
+            start[std::size_t(F::held_by)][i] = std::int64_t(*part.worn_by + 1);
+        }
     }
     if (h.has("map_slime_particles")) {
         std::optional<std::size_t> card, scalar, batch;
@@ -1113,6 +1127,10 @@ void lay_inventory(HouseBuild& h) {
             h.cable("@"+walker+".walk_collide:player service use > @"+board+".inventory:inventory_service_order",
                     "bytes "+std::to_string(sizeof(studio::machines::InventoryServiceOrder))+" slots 64 empty skip");
         }
+    }
+    for (const auto& reader : h.inventory_readers) {
+        h.split(board, "inventory", {reader.port}, 8, true, true);
+        h.cable("@" + board + ".inventory:" + reader.port + " > " + reader.to, reader.contract);
     }
     // The number keys: the player's Game I/O chip (build_offices, laid before) chooses the slot.
     for (auto& reader : h.lines_of("map_joystick_reader")) {
@@ -1175,7 +1193,7 @@ void lay_inventory(HouseBuild& h) {
         for (std::size_t i=0;i<parts.size();++i) {
             const auto& part=parts[i];
             auto& placed=poses.parts.emplace_back();
-            placed.pose=part.pose;
+            placed.pose=part.worn_by ? -1 : part.pose;
             placed.panel_cover=part.panel_cover.has_value() || part.cover || !part.chip_board.empty();
             placed.output_item=part.output_item;
             if (part.bench_parent) placed.parent=std::int64_t(*part.bench_parent);
@@ -1805,6 +1823,14 @@ void lay_control_desk(HouseBuild& h) {
     };
     const auto circuits=rocker_circuits(h);
     const auto chips=chip_controls(h);
+    // A latch that lets go of what someone carries: it goes back to where it is kept.
+    std::map<std::string,studio::machines::InventoryOrder> releases;
+    for (auto& line : h.lines_of("map_item_release")) {
+        std::string control;
+        std::int64_t item{}, actor{};
+        if (!(line >> std::quoted(control) >> item >> actor) || inventory.empty() || !releases.try_emplace(control,studio::machines::InventoryOrder{0,actor,7,item}).second)
+            throw std::runtime_error("Invalid item release "+control);
+    }
     const auto action_index=[](const auto& names,const std::string& action) {
         const auto found=std::ranges::find(names,action);
         return found==names.end()?-1:int(found-names.begin());
@@ -1872,6 +1898,11 @@ void lay_control_desk(HouseBuild& h) {
             face.board=found->second;
         else if (machine=="dyno_cell_chip:dyno_cell" && dyno_board>=0)
             face.board=dyno_board;
+        else if (const auto release=releases.find(identity); release!=releases.end()) {
+            if(drag)continue;
+            face.field="release";
+            route(face,"@"+inventory+".inventory:inventory_order",release->second);
+        }
         else if (const auto chip=chips.find(identity); chip!=chips.end()) {
             BoardControl press{};
             std::memcpy(&press,chip->second.press.data(),sizeof(press));

@@ -6,7 +6,7 @@
 //   map_chip_machine "<unit>" "<board>" "<program>"                the unit as placed, its table's name, its program's file
 //   map_rack_strip   "<strip>" "<board>" ...                       a rack's power strip on the floor outlet, and the boards plugged into it
 //   map_chip_cable   "<board>" "<port>" "<board>" "<port>" <kind>  kind newest: a reader behind gets only the newest;
-//                    every: each one; packet:<bytes> the newest plain message; queue:<bytes> each one; poses: the walker's pose edits. A board may also be "walker" or "raster"
+//                    every: each one; packet:<bytes> the newest plain message; queue:<bytes> each one; poses: the walker's pose edits. A board may also be "walker", "raster" or "inventory"
 //   map_chip_control "<control>" "<board>" "<field>" <op> <value> <lo> <hi>   what a press does to the board's field
 //   timing_crystal   the crystal on each board
 //
@@ -22,6 +22,7 @@
 //   packet <field> <bytes>                  port <field>_packet: the field as a plain message
 //   message <field> <bytes> <skip>          port <field>: a plain message's float64s after the first <skip>
 //   video                                   port picture, port shown: the newest picture handed on, as a screen's own socket does
+//   window <field> <first>                  port <field>: a longer tensor's numbers from its <first> on, whole numbers or not
 //   seat                                    port <commands> <receivers swapped> <receipts> <orders>: signal_relay's player_seat
 //   surface <first> <capacity> <lines> <even> <low x z> <high x z> <base> <bottom> <origin x y z>
 //                                           port <mesh update> <even grid>
@@ -213,6 +214,11 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
             s.fields.emplace_back();
             if (!(words >> s.fields[0] >> s.packet >> s.skip)) throw std::runtime_error(board + ": invalid message");
             out.ports["in " + s.fields[0]] = {h.row(canvas, table, "field_tensors", saved(s)), 0};
+        } else if (key == "window") {
+            FieldTensorsSettings s;
+            s.fields.emplace_back();
+            if (!(words >> s.fields[0] >> s.skip) || !s.skip) throw std::runtime_error(board + ": invalid window");
+            out.ports["in " + s.fields[0]] = {h.row(canvas, table, "field_tensors", saved(s)), 0};
         } else if (key == "seat") {
             const int row = h.row(canvas, table, "signal_relay", saved(SignalRelay{SignalRelay::player_seat, std::uint32_t(sizeof(studio::PlayerCommand)),
                                                                                   std::uint32_t(sizeof(studio::WalkOrder)), 8, 3, 0, true}));
@@ -295,6 +301,8 @@ void build_chip_machines(HouseBuild& h) {
     }
     std::string walker;
     for (auto& line : h.lines_of("map_walk_board")) line >> std::quoted(walker);
+    std::string inventory;
+    for (auto& line : h.lines_of("map_inventory_board")) line >> std::quoted(inventory);
     std::string mains;      // the map's own way in: the floor outlet its cabinet is plugged into
     for (auto& line : h.lines_of("map_blank_power")) line >> std::quoted(mains);
     for (auto& line : h.lines_of("map_rack_strip")) {
@@ -330,6 +338,7 @@ void build_chip_machines(HouseBuild& h) {
     const auto end = [&](const std::string& board, const std::string& port, bool out) -> std::array<std::string, 3> {
         if (board == "walker") return {walker, "walk_collide", port};
         if (board == "mains") return {mains, "power_switch", port};
+        if (board == "inventory" && out) return {inventory, "inventory", port};
         if (board == "raster")
             return {raster, "phong_raster", port == "claim" ? std::to_string(raster_claim_pin) : port == "mesh" ? "28" :
                     port.starts_with("panel ") ? std::to_string(raster_panel_pin + std::stoi(port.substr(6))) : port};
@@ -345,7 +354,7 @@ void build_chip_machines(HouseBuild& h) {
         const auto from = end(c.from, c.out, true), to = desk ? std::array<std::string, 3>{"desk", "", ""} : end(c.to, c.in, false);
         if (from[0].empty() || to[0].empty()) throw std::runtime_error("The map has nothing to cable " + c.from + " to " + c.to + " with");
         const auto plain = c.kind.find(':');
-        if (readers[{c.from, c.out}] > 1 || c.from == "mains")      // the cabinet hangs on that outlet too
+        if (c.from != "inventory" && (readers[{c.from, c.out}] > 1 || c.from == "mains"))      // the cabinet hangs on that outlet too
             h.split(from[0], from[1], {from[2]}, c.kind == "poses" ? std::uint32_t(sizeof(WalkEdit)) : plain == std::string::npos ? 8 : std::uint32_t(std::stoul(c.kind.substr(plain + 1))),
                     c.kind != "poses" && plain == std::string::npos, c.kind == "newest" || c.kind.starts_with("packet:"));
         const std::string contract = c.kind == "poses" ? "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 256 empty skip"
@@ -355,8 +364,11 @@ void build_chip_machines(HouseBuild& h) {
                                    : c.kind.starts_with("queue:") ? "bytes " + c.kind.substr(6) + " slots 16 empty skip" : "";
         if (contract.empty()) throw std::runtime_error("A chip cable is newest, every or poses, not " + c.kind);
         if (desk) {
-            if (c.kind != "poses") throw std::runtime_error("The desk takes poses from " + c.from + ", not " + c.kind);
+            if (c.in != "moved parts" || c.kind != "poses")
+                throw std::runtime_error("The desk takes poses at its moved parts, not " + c.kind + " at " + c.in + " from " + c.from);
             h.desk_poses.push_back("@" + from[0] + "." + from[1] + ":" + from[2]);
+        } else if (c.from == "inventory") {
+            h.inventory_readers.push_back({c.out, "@" + to[0] + "." + to[1] + ":" + to[2], contract});
         } else h.cable("@" + from[0] + "." + from[1] + ":" + from[2] + " > @" + to[0] + "." + to[1] + ":" + to[2], contract);
     }
 }

@@ -2717,6 +2717,15 @@ target_compile_features(walk_confine_test PRIVATE cxx_std_20)
 target_compile_definitions(walk_confine_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME walk_confine_test COMMAND walk_confine_test)
 
+add_executable(field_tensors_test tests/field_tensors_test.cpp
+  module_library/source/tools/house/chip_rows.cpp)
+target_include_directories(field_tensors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(field_tensors_test PRIVATE nodus_tensor_core)
+target_compile_features(field_tensors_test PRIVATE cxx_std_20)
+target_compile_definitions(field_tensors_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME field_tensors_test COMMAND field_tensors_test)
+
 add_executable(nodus_text_adventure_lay tools/text_adventure_lay.cpp src/frame_tensor_packet_tool.cpp
   module_library/source/tools/house/walk_world.cpp)
 target_include_directories(nodus_text_adventure_lay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)

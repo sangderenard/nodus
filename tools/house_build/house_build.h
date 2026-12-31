@@ -131,6 +131,8 @@ struct HouseBuild {
     std::map<std::string, std::string> paddles;
     std::set<std::string> strip_fed;       // boards whose line comes from their own rack's strip, not from the cabinet's UPS (build_chips)
     std::vector<std::string> own_clocks;   // boards that run once a tick on a thread of their own, whatever has come (build_cables)
+    struct InventoryReader { std::string port, to, contract; };
+    std::vector<InventoryReader> inventory_readers;           // what machines take from the inventory, which is laid after them (build_chips.cpp)
     std::vector<std::string> desk_poses;       // where moving bodies that carry buttons send their poses (build_chips.cpp)
     // Says which row ports have more than one cable: only the first of them carries anything.
     void report_doubled_cables() const;
