@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 
 namespace studio::machines {
 namespace {
@@ -36,7 +37,9 @@ public:
         if (!ctx.row_ports || next_ == settings_.shots.size()) return;
         if (!checked_) {
             checked_=true;
-            if (has_bake()) { next_=settings_.shots.size(); return; }
+            read_baked_faces();
+            skip_baked_faces();
+            if (next_ == settings_.shots.size()) return;
         }
         const auto& ports = *ctx.row_ports;
         ask(ports);
@@ -53,7 +56,8 @@ public:
                     if (shot.patch.sequence) {
                         std::fprintf(stderr, "[face-photo] bake incomplete: %s key %d did not expose\n",
                                      shot.patch.layer.data(), shot.patch.key);
-                        next_=settings_.shots.size();
+                        const auto failed = filename(shot);
+                        do advance(); while (next_ < settings_.shots.size() && filename(settings_.shots[next_]) == failed);
                     } else {
                         std::fprintf(stderr, "[face-photo] no photograph of %s\n", shot.print.name.data());
                         advance();
@@ -73,23 +77,38 @@ public:
         }
     }
 private:
-    bool has_bake() const {
-        if (settings_.album.empty() || settings_.revision.empty() || settings_.shots.empty()) return false;
-        const auto& base=settings_.shots.back().print;
-        const auto name=photo_file_name(base.name.data(),base.side.data());
+    static std::string filename(const FacePhotoShot& shot) {
+        return shot.patch.sequence
+            ? photo_file_name(shot.patch.photo.data(), shot.patch.side.data())
+            : photo_file_name(shot.print.name.data(), shot.print.side.data());
+    }
+    void read_baked_faces() {
+        if (settings_.album.empty() || settings_.revision.empty()) return;
         const auto album=std::filesystem::path(std::u8string(settings_.album.begin(),settings_.album.end()));
-        std::ifstream file(album/(name+".png"),std::ios::binary);
-        if (!file) return false;
-        const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
-        const auto image=png::read(bytes,false);
-        if (!image || !std::ranges::any_of(image->text,[this](const auto& entry) {
-            return entry.first=="pose-revision" && entry.second==settings_.revision;
-        })) return false;
-        const auto folder=album/photo_layers(name,settings_.revision);
-        return std::ranges::all_of(settings_.shots,[&](const auto& shot) {
+        for (const auto& shot : settings_.shots) {
+            if (shot.patch.sequence) continue;
+            const auto name = filename(shot);
+            std::ifstream file(album/(name+".png"),std::ios::binary);
+            if (!file) continue;
+            const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
+            const auto image=png::read(bytes,false);
+            if (image && std::ranges::any_of(image->text,[this](const auto& entry) {
+                return entry.first=="pose-revision" && entry.second==settings_.revision;
+            })) baked_faces_.insert(name);
+        }
+        for (const auto& shot : settings_.shots) {
+            if (!shot.patch.sequence) continue;
+            const auto name = filename(shot);
+            if (!baked_faces_.contains(name)) continue;
+            const auto folder = album/photo_layers(name, settings_.revision);
             std::error_code error;
-            return !shot.patch.sequence || std::filesystem::is_regular_file(folder/(std::to_string(shot.patch.sequence)+".png"),error);
-        });
+            if (!std::filesystem::is_regular_file(folder/(std::to_string(shot.patch.sequence)+".png"),error))
+                baked_faces_.erase(name);
+        }
+    }
+    void skip_baked_faces() {
+        while (next_ < settings_.shots.size() && baked_faces_.contains(filename(settings_.shots[next_])))
+            ++next_;
     }
     void ask(const ToolRowPortAccess& ports) {
         if (next_==settings_.shots.size() || sent_ || !ports.can_publish(ports.host,0,1)) return;
@@ -102,9 +121,10 @@ private:
               ports.publish(ports.host,0,&handle,sizeof(handle));
         if (!sent_) nodus_tensor_destroy(handle);
     }
-    void advance() { ++next_; sent_ = false; }
+    void advance() { ++next_; sent_ = false; skip_baked_faces(); }
     FacePhotoSettings settings_;
     PhotoPrint print_{};
+    std::set<std::string> baked_faces_;
     std::size_t next_{};
     bool sent_{}, checked_{};
 };

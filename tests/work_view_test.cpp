@@ -4,6 +4,9 @@
 #include "house/photo_shelf.cpp"
 #include "house/work_view.cpp"
 #include "house_row_test_ports.h"
+#undef HOUSE_ROW_PLUGIN
+#define HOUSE_ROW_PLUGIN(EXPR)
+#include "face_photo.cpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -50,6 +53,55 @@ std::vector<std::uint8_t> shown(Ports& p) {
     assert(nodus_tensor_read(t, 0, v.data(), v.size()) == std::int64_t(v.size()));
     nodus_tensor_destroy(t);
     return v;
+}
+void check_partial_photo_album(const std::filesystem::path& folder) {
+    const auto home = folder.u8string();
+    FacePhotoSettings config;
+    config.album.assign(home.begin(), home.end());
+    config.revision = "1234";
+    Saved album_state;
+    const PhotoAlbumSettings settings{config.album, {}, config.revision};
+    assert(settings.serialize(album_state));
+    std::unique_ptr<ITool> album(make_photo_album());
+    assert(album->deserialize(album_state));
+    picture(*album, "first rack", "front", 0, {0, 1, 0}, 8, 8, 90);
+    picture(*album, "other rack", "rear", 180, {0, 1, 0}, 8, 8, 90);
+    const auto shot = [](const char* name, const char* side, std::uint64_t ticket) {
+        FacePhotoShot out;
+        std::strcpy(out.print.name.data(), name);
+        std::strcpy(out.print.side.data(), side);
+        PhotoOrder order;
+        order.width = order.height = 16;
+        order.vertical_fov = 45;
+        order.ticket = ticket;
+        out.request = encode_photo_order(order);
+        return out;
+    };
+    auto patch = shot("", "", 3);
+    std::strcpy(patch.patch.photo.data(), "other rack");
+    std::strcpy(patch.patch.side.data(), "rear");
+    patch.patch.sequence = 3;
+    config.shots = {shot("first rack", "front", 1), shot("new rack", "front", 2),
+                    patch, shot("other rack", "rear", 4)};
+    Saved saved;
+    assert(config.serialize(saved));
+    FacePhoto camera;
+    assert(camera.deserialize(saved));
+    Ports ports;
+    ports.available[0] = true;
+    const auto ticket = [&] {
+        const auto order = ports.take<std::uint64_t>(0);
+        double words[2]{};
+        assert(nodus_tensor_read(order, 0, words, sizeof(words)) == sizeof(words));
+        nodus_tensor_destroy(order);
+        return std::uint64_t(words[1]);
+    };
+    ports.run(camera);
+    assert(ticket() == 2);   // The ready face keeps its own print when a second face is missing.
+    ports.send(1, PhotoTaken{2, 0});
+    ports.run(camera);
+    ports.run(camera);
+    assert(ticket() == 3);   // The rear face's base exists but its pose patch still needs exposure.
 }
 }  // namespace
 
@@ -105,7 +157,11 @@ int main() {
     s.send(0, p.take<PhotoAsk>(WorkView::out_ask));
     s.run(*shelf);
     std::vector<std::string> names;
-    while (!s.outputs[1].empty()) { const auto print = s.take<PhotoPrint>(1); names.push_back(print.name.data()); p.send(WorkView::in_print, print); }
+    while (!s.outputs[1].empty()) {
+        const auto print = s.take<PhotoWorkPrint>(1);
+        names.push_back(print.photo.name.data());
+        p.send(WorkView::in_print, print);
+    }
     assert((names == std::vector<std::string>{"lab/rack/high", "lab/rack/low", ""}));
     shown(p);
     p.send(WorkView::in_input, keys({}));
@@ -162,6 +218,7 @@ int main() {
     assert(p.take<NodusShellInputV2>(WorkView::out_input).devices.keys[0] == std::uint64_t(1) << signals::key_d);
     assert(p.take<std::uint64_t>(WorkView::out_picture) == next);
     nodus_tensor_destroy(next);
+    check_partial_photo_album(folder / "cache");
     std::filesystem::remove_all(folder);
     std::puts("work_view_test ok");
 }

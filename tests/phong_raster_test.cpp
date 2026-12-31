@@ -115,12 +115,10 @@ int main(int argc, char** argv) {
                   back->direction==order.direction && back->up==order.up && back->vertical_fov==40. && back->ev==-.25 && back->studio==order.studio &&
                   back->subject==order.subject && back->parts==order.parts && back->stands==order.stands,"round trip"))return 1;
         auto background=order;
-        background.idle=true;
-        const auto patient=decode_photo_order(encode_photo_order(background));
         background.window=PhotoWindow{8,8,16,6};
         const auto cropped=decode_photo_order(encode_photo_order(background));
-        if(!check(!back->idle && patient && patient->idle && !patient->window && patient->stands==order.stands &&
-                  cropped && cropped->idle && cropped->window==background.window,"background orders"))return 1;
+        if(!check(!back->window && cropped && cropped->window==background.window &&
+                  cropped->stands==order.stands,"cropped orders"))return 1;
         const auto refused=[&](std::size_t at,double value) {
             auto bad=words;bad[at]=value;
             return !decode_photo_order(bad);
@@ -782,6 +780,7 @@ int main(int argc, char** argv) {
         if(!row.deserialize(loaded))return 1;
         house_test::Ports pins;
         pins.available[raster_photo_pin]=true;
+        pins.available[raster_work_photo_pin]=true;
         pins.access.connected=[](void*,int) -> int32_t { return 0; };   // no geometry feed to wait on
         const auto packet=[&](int pin,const std::vector<std::uint8_t>& bytes) {
             const std::uint64_t shape[]{bytes.size()};
@@ -790,11 +789,11 @@ int main(int argc, char** argv) {
         };
         packet(6,std::vector<std::uint8_t>(small.property.begin(),small.property.end()));packet(7,small.mesh);packet(8,small.materials["pbr"]);packet(9,small.materials["phong"]);
         packet(10,small.materials["enamel"]);packet(11,small.materials["texstack"]);
-        const auto send=[&](const std::vector<double>& words) {
+        const auto send=[&](const std::vector<double>& words, int pin = raster_photo_order_pin) {
             const std::uint64_t shape[]{words.size()};
             const auto token=nodus_tensor_create(NODUS_DTYPE_F64,1,shape);
             if(token && nodus_tensor_write(token,0,words.data(),words.size()*sizeof(double))==std::int64_t(words.size()*sizeof(double)))
-                pins.send(raster_photo_order_pin,token);
+                pins.send(pin,token);
         };
         const auto tick=[&]() {
             RawStackFrame frame{};raw_stack_init_frame(frame,4096);
@@ -807,9 +806,9 @@ int main(int argc, char** argv) {
         order.width=320;order.height=180;order.eye={0.,4.,9.};
         const double length=std::sqrt(1.+.35*.35);
         order.direction={0.,-.35/length,-1./length};order.vertical_fov=55.;order.subject=one;
-        const auto answered=[&](std::uint64_t ticket,std::vector<std::uint8_t>* picture) {
-            if(pins.outputs[raster_photo_pin].empty())return false;
-            const auto taken=pins.take<PhotoTaken>(raster_photo_pin);
+        const auto answered=[&](std::uint64_t ticket,std::vector<std::uint8_t>* picture, int pin = raster_photo_pin) {
+            if(pins.outputs[pin].empty())return false;
+            const auto taken=pins.take<PhotoTaken>(pin);
             if(taken.ticket!=ticket)return false;
             if(!picture)return taken.image==0;
             NodusTensorDesc desc{};
@@ -839,6 +838,17 @@ int main(int argc, char** argv) {
         order.ticket=3;order.parts={{1,2}};order.subject[12]=3.;order.subject[13]=1.;
         send(encode_photo_order(order));tick();
         if(!check(answered(3,&with),"no picture with a subject") || !check(with!=plain,"the subject is not in the picture"))return 1;
+        // Both cameras can shutter in the same turn. Each receives its own tensor, and the work photo
+        // leaves the player's staged subject in the studio.
+        send(encode_photo_order(order));
+        auto work=order;
+        work.parts.clear();
+        send(encode_photo_order(work),raster_work_photo_order_pin);
+        tick();
+        if(!check(answered(3,&again) && pins.outputs[raster_work_photo_pin].empty(),"studio shutter priority"))return 1;
+        tick();
+        if(!check(pins.outputs[raster_photo_pin].empty() && answered(3,&again,raster_work_photo_pin) &&
+                  again==with,"work photo keeps the staged subject and owns its reply"))return 1;
         order.ticket=4;order.parts.clear();
         send(encode_photo_order(order));tick();
         if(!check(answered(4,&again),"no picture after removal") || !check(again==plain,"the removed subject left its mark"))return 1;

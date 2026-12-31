@@ -82,6 +82,25 @@ void timing() {
     p.run(*clock,&table.object);
     assert(present==0.);
 }
+void integer_photo_selector() {
+    auto observer = std::unique_ptr<ITool>(make_board_controls());
+    BoardPhotoState state;
+    std::strcpy(state.field.data(), "layers");
+    std::strcpy(state.visual.layer.data(), "lab/compute/phong.knob_layers");
+    state.kind = BoardPhotoState::selector;
+    state.keys = 4;
+    load(*observer, BoardPhotoSettings{{state}});
+    std::int64_t setting = 1;
+    Table table{{{"layers", {&setting, 1, "int64"}}}};
+    Ports ports;
+    ports.available[1] = true;
+    ports.run(*observer, &table.object);
+    assert(ports.take<PhotoVisualState>(1).key == 1);
+    setting = 3; // The board's own result after its panel handles a switch command.
+    ports.run(*observer, &table.object);
+    const auto changed = ports.take<PhotoVisualState>(1);
+    assert(changed.key == 3 && std::string_view(changed.layer.data()) == state.visual.layer.data());
+}
 void controls() {
     auto desk=std::unique_ptr<ITool>(make_control_desk());
     auto buttons=std::unique_ptr<ITool>(make_board_controls());
@@ -239,6 +258,7 @@ void memory() {
 }
 
 int main() {
+    integer_photo_selector();
     timing();
     controls();
     memory();

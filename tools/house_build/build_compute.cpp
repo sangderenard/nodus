@@ -206,6 +206,13 @@ struct Layout {
     bool switched_supply = false;   // supplied by a rear rocker on another table
     bool power_before_input = false;
 };
+void fitted_compute_power(HouseBuild& h, const std::string& board, Layout& spec) {
+    if (const auto circuit = rocker_circuit(h, board)) {
+        spec.switched_supply = true;
+        spec.power_before_input = true;
+        if (circuit->tables.front() == board) spec.rocker = circuit->closed;
+    }
+}
 // The power latch of a compute board: always on (the rack's boards are fed from the rack itself).
 Bytes board_latch() { return latch_settings(3, 1., 0., 1); }
 
@@ -658,6 +665,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     std::vector<StillRaster> still_rasters;
     for (const auto& [name, tool] : c.boards) {
         Layout spec;
+        fitted_compute_power(h, name, spec);
         std::vector<std::string> jobs;   // per work row of spec.work: the job it holds, if it is a work row
         int first = 0, t = -1;
         if (tool == "nodus.volunteer.library") {
@@ -817,6 +825,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             // save is the one system call, the exec row the host declares (still_save_row, NODUS_EXEC_ROWS). A row the
             // build cannot bind is left out and printed as a note; the table then holds the contacts and the rows that bind.
             Layout still;
+            fitted_compute_power(h, name + " Still capture", still);
             still.work.push_back(row_of("still_contact", StillContactSettings{0}));
             const bool render = tool_exists(h, still_render_row);
             const bool save = tool_exists(h, still_save_row);
@@ -950,6 +959,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if(rack.archive)settings.refinement_archive=rack.archive->workspace.archive;
             for (const auto* row_name : phong_row_names) spec.work.push_back(row_of(row_name, settings));
             if (!h.lines_of("map_slime_core").empty()) spec.work.push_back({"slime_dvi", {}});
+            const auto photos = board_photos(h, name, [](const std::string& field) {
+                return phong_class.find("field " + field + " int64 1\n") != std::string::npos;
+            });
+            if (!photos.states.empty()) spec.work.push_back(row_of("board_controls", photos));
             t = board(h, R, name, phong_class, spec, &first);
             rack.phong = t;
             rack.phong_name = name;
@@ -1083,6 +1096,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         for (int k = 0; k < 4; ++k) shape.stride[k] = std::uint32_t(sizes[k] / 4 / shape.render_records);
         shape.catalogue_bytes = std::size_t(sizes[4]) + 4096;
         Layout spec;
+        fitted_compute_power(h, placement, spec);
         spec.bios.push_back(row_of("matlib_file", studio::machines::MatlibFileSettings{}));
         for (const char* file : files) {
             const auto path = (material_package/file).u8string();
@@ -2246,6 +2260,7 @@ void lay_view(HouseBuild& h, const Rack& rack) {
     int camera_table = -1, camera_row = -1;
     {
         Layout spec;
+        if (const auto circuit = rocker_circuit(h, camera_board)) spec.rocker = circuit->closed;
         spec.work.push_back(row_of("rack_camera", setup.camera));
         int first = 0;
         camera_table = board(h, camera, camera_board, cls("PlayerCamera",
@@ -2314,6 +2329,8 @@ void lay_view(HouseBuild& h, const Rack& rack) {
     int filter_table = -1, filter_row = 0;
     {
         Layout filter_spec;
+        const auto circuit = rocker_circuit(h, filter_board);
+        if (circuit) filter_spec.rocker = circuit->closed;
         filter_spec.work.push_back(row_of("rack_filter", RackFilterSettings{instances, setup.has_layout ? h.package.string() : std::string{}}));
         filter_table = board(h, filter, filter_board, cls("GeometryFilter"), filter_spec, &filter_row);
         for (auto& mode : h.lines_of("map_table_mode")) {
@@ -2332,6 +2349,8 @@ void lay_view(HouseBuild& h, const Rack& rack) {
             Layout chip_spec;
             chip_spec.inputs = 6;
             chip_spec.outputs = 1;
+            chip_spec.switched_supply = circuit.has_value();
+            chip_spec.power_before_input = chip_spec.switched_supply;
             chip_spec.work.push_back({deploy_chip(h, house_rows() / "rack_sampled_visibility.pyrow", h.library, "the Geometry Filter"), {}});
             const int chip_table = board(h, filter, filter_board + " visibility chip", cls("GeometryFilterChip"), chip_spec);
             if (!nodus_headless_set_module_empty_input(filter, chip_table, 1) ||
@@ -2361,6 +2380,7 @@ void lay_view(HouseBuild& h, const Rack& rack) {
             for (const auto* field : importance_fields) fields += std::string("field ") + field + " float64 " + std::to_string(emissive_batch) + "\n";
             fields += importance_batch_fields;
             Layout spec;
+            spec.switched_supply = rocker_circuit(h, "Emissive importance").has_value();
             spec.work.push_back({"rack_importance_in", {}});
             spec.work.push_back({tool, {}});
             spec.work.push_back({"rack_importance_out", {}});
