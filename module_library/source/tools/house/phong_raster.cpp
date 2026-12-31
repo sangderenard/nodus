@@ -346,10 +346,18 @@ GLuint link_program(Gl& gl, const char* vertex, const char* fragment) {
 }
 
 V3 cross_of(const V3& a, const V3& b) { return V3{a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]}; }
+// A view's right axis. Looking along its own up (a camera straight down on a table), it is +X made square to the view,
+// or +Z where the view runs along X.
+V3 view_right(const V3& forward, const V3& up) {
+    if (std::abs(forward[0]*up[0]+forward[1]*up[1]+forward[2]*up[2]) <= .9999) return unit(cross_of(forward,up));
+    const V3 across = std::abs(forward[0]) < .9 ? V3{1.,0.,0.} : V3{0.,0.,1.};
+    const double along = across[0]*forward[0]+across[1]*forward[1]+across[2]*forward[2];
+    return unit(V3{across[0]-along*forward[0],across[1]-along*forward[1],across[2]-along*forward[2]});
+}
 // The Studio's matrices, as the old view built them (eye_view, camera_projection, orthographic_light).
 M4 eye_view(const V3& eye, const V3& forward, const V3& up = {0.,1.,0.}) {
     const V3 z{-forward[0],-forward[1],-forward[2]};
-    const V3 x = unit(cross_of(up,z)), y = cross_of(z,x);
+    const V3 x = view_right(forward,up), y = cross_of(z,x);
     M4 view{};
     view[0] = view[5] = view[10] = view[15] = 1.f;
     for (int row = 0; row < 3; ++row) {
@@ -4074,7 +4082,7 @@ void main() {
         }
         // The camera's basis, as eye_view builds it, scaled to the frustum (the field of view is vertical).
         const V3 forward = unit(camera.direction), z{-forward[0],-forward[1],-forward[2]};
-        const V3 right = unit(cross_of(camera.up,z)), up = cross_of(z,right);
+        const V3 right = view_right(forward,camera.up), up = cross_of(z,right);
         const double tangent = std::tan(camera.fov*std::numbers::pi/360.);
         const auto& p = *sky_program_;
         gl_.UseProgram(p.id);

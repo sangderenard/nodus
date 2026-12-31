@@ -2174,7 +2174,7 @@ ViewSetup read_view_setup(HouseBuild& h, bool has_phong) {
         for (std::string owner, board_name; input >> std::quoted(owner) >> std::quoted(board_name);) {
             std::array<double, 6> pose{};
             if (!(input >> pose[0] >> pose[1] >> pose[2] >> pose[3] >> pose[4] >> pose[5]) ||
-                std::abs(pose[3] * pose[3] + pose[4] * pose[4] + pose[5] * pose[5] - 1.) > 1e-4 || std::abs(pose[4]) > .999)
+                std::abs(pose[3] * pose[3] + pose[4] * pose[4] + pose[5] * pose[5] - 1.) > 1e-4)
                 throw std::runtime_error("Invalid placed Studio camera head");
             v.camera.heads.push_back(pose);
             v.head_boards.push_back(board_name);

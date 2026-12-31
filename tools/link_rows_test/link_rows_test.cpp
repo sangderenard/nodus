@@ -83,6 +83,11 @@ static void play_admission(ToolRegistry& reg) {
     constexpr uint64_t account = 18446744073709551614ull;
     CHECK(play_link_name(seat) && !play_link_name("house") && !play_link_name(seat + "a") &&
           !play_link_name(seat.substr(0, 38) + "01") && !play_link_name(seat.substr(0, 38) + "4294967296"), "seat grammar");
+    const std::string run = "run-1234567890abcdef1234567890abcdef-0";
+    CHECK(run_link_name(run) && leased_link_name(run) && leased_link_name(seat) && !play_link_name(run) &&
+          !run_link_name(seat) && !run_link_name(run + "a") && !run_link_name("run-1234567890ABCDEF1234567890abcdef-0") &&
+          !run_link_name(run.substr(0, 37) + "01") && !run_link_name(run.substr(0, 37) + "4294967296") &&
+          !leased_link_name("house") && !leased_link_name("runs-1234567890abcdef1234567890abcdef-0"), "run grammar");
     CHECK(!arm_play_link("proof.link.host", first, account, now() + 30, false), "ordinary host was armed");
     LinkHostConfig cfg;
     cfg.id = cfg.prefix = seat;

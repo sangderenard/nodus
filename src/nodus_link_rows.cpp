@@ -366,13 +366,13 @@ EndpointTransport link_endpoint_transport(const std::string& id) {
 
 bool arm_play_link(const std::string& id, const LinkId& link, uint64_t account, uint64_t until, bool renew) {
     auto ep = find_endpoint(id);
-    if (!ep || !play_link_name(id)) return false;
+    if (!ep || !leased_link_name(id)) return false;
     std::lock_guard<std::mutex> lock(ep->mutex());
     return ep->arm_play(link, account, until, renew);
 }
 bool disarm_play_link(const std::string& id, const LinkId& link) {
     auto ep = find_endpoint(id);
-    if (!ep || !play_link_name(id)) return false;
+    if (!ep || !leased_link_name(id)) return false;
     std::lock_guard<std::mutex> lock(ep->mutex());
     return ep->disarm_play(link);
 }
