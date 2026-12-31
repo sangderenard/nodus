@@ -55,6 +55,12 @@ inline std::uint64_t playback_session(const PlaybackEvent& event) {
     else std::memcpy(&session,event.calibre.data(),sizeof(session));
     return session;
 }
+inline std::uint64_t playback_seat_kind(const PlaybackEvent& event) {
+    std::uint64_t seat_kind{};
+    if (event.kind == PlaybackEvent::live_enter)
+        std::memcpy(&seat_kind, event.calibre.data() + sizeof(std::uint64_t), sizeof(seat_kind));
+    return seat_kind;
+}
 inline PlaybackEvent playback_mode_event(PlaybackEvent::Kind kind,const PlaybackPresented& view,std::uint64_t session) {
     PlaybackEvent event{kind,0,view,{}};std::memcpy(event.calibre.data(),&session,sizeof(session));return event;
 }

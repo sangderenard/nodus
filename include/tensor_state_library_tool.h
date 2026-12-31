@@ -8,6 +8,7 @@
 #include "opengl_device_identity.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -109,7 +110,7 @@ public:
     // Each settles as {card, request[3], 0, Ok or Invalid}.
     const char* id_cstr() const noexcept override {return "nodus.tensor.state.library";}
     const char* name_cstr() const noexcept override {return "Tensor state library";}
-    ToolCaps caps() const override {return ToolCaps::None;}
+    ToolCaps caps() const override;
     int32_t port_count() const override {return 3;}
     ToolPortSpec port_spec(int32_t index) const override {
         if(index==0||index==1)return {ToolPortKind::Argument,1};
@@ -125,8 +126,8 @@ public:
     // The volunteer cycle (case a11b5c9b1be74c9b9fb684790f7fd5a3): "the state library on a table that outputs work
     // and inputs state returns from the work". Besides its U64[12] requests the row takes, on its table's Input row:
     //   U64[8] work packet {card, base, invocations, work id, Y invocations, target, program, level}: queued (rule 3);
-    //   U64[7] (no level word) is level 0: the work is never stripped. The level word is the deepest level the work may
-    //   be stripped to for speed; how far it is stripped is the Level number above;
+    //   U64[7] (no level word) is level 0: the work is never stripped. The level word is the adaptive ceiling, or a
+    //   fixed level when kFixedWorkLevel is set (gpu_work_row_tool.h). Both are bounded by the program's levels;
     //   U64[6] (no program word) is program 0, any job on the target device;
     //   U64[N,12] batch (gpu_work_row_tool.h VolunteerSlots): each receipt slot finishes its work, or re-queues it
     //   when it failed (rule 2: retry, no re-checking); each null slot is filled with queued work, its target kept
@@ -317,6 +318,7 @@ public:
             std::size_t first{},bytes{},state_bytes{};
         };
         std::unordered_map<std::uint64_t,Resident> buffers_;
+        bool reported_resident_ = false;
     };
     std::optional<TensorStateLibrary::Spec> describe_state(
         std::uint64_t card,std::uint64_t address) const;
@@ -381,6 +383,7 @@ private:
         std::uint64_t card,std::size_t device,
         std::span<const Candidate> candidates) const;
     mutable std::mutex mutex_;
+    std::atomic<unsigned> resident_gl_banks_{0};
     std::vector<std::unique_ptr<void,decltype(&gp_mem_backend_release)>> contexts_;
     std::vector<std::optional<OpenGLDeviceIdentity>> device_identities_;
     std::unique_ptr<TensorStateLibrary> library_;
@@ -463,6 +466,9 @@ private:
     void pass_over_locked(const WorkPacket& packet,std::uint64_t target);
     // (target, program): orders in a row cut there for the budget, and orders in a row that went to another worker.
     std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t> cut_since_,passed_;
+    // (target, program) of batches: the level its last answer ran at, and those whose look has not yet had its answer.
+    std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t> ran_at_;
+    std::set<std::pair<std::uint64_t,std::uint64_t>> again_;
     std::map<std::uint64_t,std::uint32_t> lean_;         // target -> per mille, where it is not 1000
     // (target, program): that worker answered that it has not the level an order was cut to, so it is sent this program whole.
     std::set<std::pair<std::uint64_t,std::uint64_t>> whole_only_;

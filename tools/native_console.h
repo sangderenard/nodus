@@ -1442,6 +1442,17 @@ private:
 
     // run_canvas ConsoleServer._apply_action, on the stepping thread.
     Json apply_action(const Json& request) {
+        // How this instance, or one it looks at, fuses and encapsidates itself (instance_policy.h). It names no part of the
+        // canvas by its place in it, so it does not go by the revision.
+        if (const Json* op = request.t == Json::T::Obj ? request.get("op") : nullptr; op && op->t == Json::T::Str && op->s == "instance_policy") {
+            const Json* order = request.get("order");
+            if (!order || order->t != Json::T::Str || order->s.empty() || order->s.size() > 4096 || order->s.find('\0') != std::string::npos || request.keys().size() != 2)
+                throw ValueError("instance_policy takes op and order, 1 to 4096 bytes");
+            std::vector<char> said(256 * 1024);
+            const bool done = nodus_headless_instance_policy(c_.g, order->s.c_str(), said.data(), int32_t(said.size())) != 0;
+            return Json::object().set("handled", Json::boolean(done)).set("revision", Json::integer(revision_))
+                .set("canvas", Json::string(c_.canvas_name)).set("said", Json::string(said.data()));
+        }
         const Json* expected = request.t == Json::T::Obj ? request.get("expected_revision") : nullptr;
         if (!expected || !expected->is_int()) throw ValueError("expected_revision is required");
         if (expected->big || expected->t != Json::T::Int || expected->i != revision_)
@@ -1490,8 +1501,44 @@ private:
             const int32_t r = nodus_headless_ui_key(c_.g, int32_t(values[0].i), int32_t(values[1].i), int32_t(values[2].i), int32_t(values[3].i));
             if (r < 0) throw RuntimeError("native canvas UI key could not synchronize edges");
             handled = r != 0;
+        } else if (op == "play_arm" || op == "play_disarm") {
+            // This action enters only via the authenticated console on the host thread.
+            // Link tickets and portal credentials never enter the saved canvas.
+            // It arms any leased link: a Play seat (play-...) or a run on the shared graph (run-...). A run's optional
+            // name is what the graph reader shows for it.
+            const Json id = value_or("id", Json::null()), pair = value_or("link_id", Json::null());
+            std::string link;
+            if (id.t != Json::T::Str || id.s.find('\0') != std::string::npos ||
+                pair.t != Json::T::Str || pair.s.size() != 32 || pair.s.find_first_not_of("0123456789abcdef") != std::string::npos ||
+                !decode_hex(pair.s, link)) throw ValueError("expected a play seat id and 16-byte lowercase hex link_id");
+            const auto* bytes = reinterpret_cast<const uint8_t*>(link.data());
+            if (op == "play_disarm") {
+                if (!exactly({"op", "expected_revision", "id", "link_id"})) throw ValueError("invalid play_disarm fields");
+                handled = nodus_headless_disarm_play_link(c_.g, id.s.c_str(), bytes) != 0;
+            } else {
+                const Json key = value_or("key_file", Json::null()), account = value_or("account", Json::null());
+                const Json until = value_or("expires_at", Json::null()), renew = value_or("renew", Json::boolean(false));
+                const Json label = value_or("name", Json::null());
+                if (label.t != Json::T::Null && (label.t != Json::T::Str || label.s.empty() || label.s.size() > 200 ||
+                                                 label.s.find_first_of(std::string("\0\r\n", 3)) != std::string::npos))
+                    throw ValueError("name must be one line of at most 200 bytes");
+                if (!subset({"op", "expected_revision", "id", "link_id", "key_file", "account", "expires_at", "renew", "name"}) ||
+                    key.t != Json::T::Str || key.s.empty() || key.s.find('\0') != std::string::npos || account.t != Json::T::Str ||
+                    account.s.empty() || account.s.front() == '0' || until.t != Json::T::Int || until.big || until.i <= 0 ||
+                    renew.t != Json::T::Bool) throw ValueError("invalid play_arm fields");
+                uint64_t number{};
+                const auto end = account.s.data() + account.s.size();
+                const auto parsed = std::from_chars(account.s.data(), end, number);
+                if (parsed.ec != std::errc{} || parsed.ptr != end) throw ValueError("account must be an unsigned decimal string");
+                handled = nodus_headless_arm_leased_link(c_.g, id.s.c_str(), key.s.c_str(), bytes, number, uint64_t(until.i), renew.b,
+                                                         label.t == Json::T::Str ? label.s.c_str() : nullptr) != 0;
+                if (handled && std::find(c_.link_ids.begin(), c_.link_ids.end(), id.s) == c_.link_ids.end()) c_.link_ids.push_back(id.s);
+            }
+            if (!handled) throw RuntimeError("play admission refused");
+            return Json::object().set("handled", Json::boolean(true)).set("revision", Json::integer(revision_))
+                .set("canvas", Json::string(c_.canvas_name)).set("link", link_report(id.s));
         } else if (op == "link_host" || op == "link_dial" || op == "link_udp" || op == "link_send" || op == "link_report" || op == "link_renew" ||
-                   op == "link_keep" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "link_options" || op == "cross_cable" || op == "worker_offer" || op == "rows_offer" || op == "table_shift" || op == "hub_offer" || op == "hub_cable") {
+                   op == "link_keep" || op == "link_close" || op == "graph_share" || op == "graph_view" || op == "link_buffer" || op == "link_options" || op == "cross_cable" || op == "worker_offer" || op == "rows_offer" || op == "table_shift" || op == "hub_offer" || op == "hub_cable") {
             const Json* idv = request.get("id");
             static const auto valid = [](const std::string& s) {
                 if (s.empty() || s.size() > 60) return false;
@@ -1532,8 +1579,15 @@ private:
                 return Json::object().set("handled", Json::boolean(true)).set("revision", Json::integer(revision_))
                     .set("canvas", Json::string(c_.canvas_name)).set("link", link_report(id));
             }
-            handled = apply_link(op, id, request, subset, value_or);
-            if (std::find(c_.link_ids.begin(), c_.link_ids.end(), id) == c_.link_ids.end() && op != "link_send") c_.link_ids.push_back(id);
+            if (op == "link_close") {
+                if (!exactly({"op", "expected_revision", "id"})) throw ValueError("link_close takes op, expected_revision, id");
+                if (!nodus_headless_close_link(c_.g, id.c_str())) throw ValueError("link is not registered on this canvas");
+                std::erase(c_.link_ids, id);
+                handled = true;
+            } else {
+                handled = apply_link(op, id, request, subset, value_or);
+                if (std::find(c_.link_ids.begin(), c_.link_ids.end(), id) == c_.link_ids.end() && op != "link_send") c_.link_ids.push_back(id);
+            }
         } else if (op == "meta_group" || op == "meta_report" || op == "meta_destroy") {
             if (op == "meta_group") {
                 if (!exactly({"op", "expected_revision", "edges", "channel_group"}))

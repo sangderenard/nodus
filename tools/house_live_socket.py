@@ -3,7 +3,7 @@
 ``/api/live/ws`` carries, as RFC 6455 messages:
 
 page to house
-    text ``{"identity", "credential", "session"}``   the enrolled player this socket drives
+    text ``{"identity", "session"}``                the player authenticated by the upgrade cookie
     text ``{"geometry_after": n}``                   send every geometry packet after sequence n
     binary, eight little-endian f64                  one control frame (the /api/live/control record)
 
@@ -22,7 +22,6 @@ import importlib.util
 import json
 import math
 from pathlib import Path
-import secrets
 import socket
 import struct
 import threading
@@ -93,6 +92,8 @@ def serve(handler, transport, camera_of, control_packet):
                 with transport.lock:
                     transport.changed.wait_for(lambda: transport.generation != seen or closed.is_set(), 1.0)
                     seen = transport.generation
+                    if player and transport.browser_actor_sessions.get(player["identity"]) != player["owner"]:
+                        break
                     camera = camera_of(player["session"], player["identity"]) if player else None
                     after, epoch = geometry["after"], geometry["epoch"]
                     panel = getattr(transport, "phong_panel", None)
@@ -140,7 +141,7 @@ def serve(handler, transport, camera_of, control_packet):
                     break
                 with transport.lock:
                     owner = transport.browser_actor_sessions.get(player["identity"])
-                    if owner is None or owner[1] != player["session"]:
+                    if owner != player["owner"]:
                         break
                     transport.publish("playback_events",
                                       control_packet(player["identity"], control, player["session"]))
@@ -157,10 +158,9 @@ def serve(handler, transport, camera_of, control_packet):
                         identity = body["identity"].encode("utf-8")
                         session = int(body["session"])
                         owner = transport.browser_actor_sessions.get(identity)
-                        if (owner is None or owner[1] != session or not isinstance(body["credential"], str)
-                                or not secrets.compare_digest(owner[0], body["credential"])):
+                        if owner is None or owner[1] != session or not handler.owns(owner, body):
                             break
-                        player.update(identity=identity, session=session)
+                        player.update(identity=identity, session=session, owner=owner)
                     transport.generation += 1
                     transport.changed.notify_all()
     except (OSError, ValueError, KeyError, TypeError, AttributeError):

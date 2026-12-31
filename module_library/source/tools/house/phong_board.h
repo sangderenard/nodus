@@ -151,7 +151,7 @@ struct PhongWorkState {
 };
 
 enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_bounce, phong_redraw, phong_ev, phong_softness,
-                                  phong_lane, phong_shader, phong_layers, phong_marks };
+                                  phong_lane, phong_shader, phong_layers, phong_marks, phong_manual_quality };
 // The SHADER switch: which scene shader draws a feed, and so which buffers its frame needs. Studio is Marble Studio
 // Phong; Base and Cartoon are the live shaders (spectral-analyzer live_*.glsl), drawn only when the package carries
 // them (engine_toy house_compute PHONG_SHADERS is the same list).
@@ -187,6 +187,9 @@ inline constexpr PhongLevel phong_level_steps[]{
     {"msaa,blur",1.},{"specular",1.},{"fast shader",1.},{"shadows",1.},{"",.75},{"",.5},{"sky occlusion",.5}
 };
 inline constexpr std::uint64_t phong_levels = sizeof(phong_level_steps)/sizeof(*phong_level_steps);
+// The saved manual_quality column and selector: Auto at zero, then fixed levels 0 through phong_levels.
+// Older saved values, 0 for Adaptive and 1 for Manual/full quality, retain their meaning.
+inline constexpr std::int64_t phong_quality_last = phong_levels+1;
 // The MARKS switch's positions: what the cartoon shader draws its shade with. `mix` is how much of each of its eight
 // marks (pen strokes, dots, big dots, leopard, cheetah, zebra, tiger, giraffe: spectral-analyzer live_cel.frag.glsl);
 // `by_part` gives each part one mark drawn from the mix, otherwise they lie together; `strength` is how dark they are.

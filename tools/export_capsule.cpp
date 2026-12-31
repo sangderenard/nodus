@@ -29,7 +29,7 @@ bool inside(NodusHeadlessGraph* canvas, NodusHeadlessGraph* owner) {
 std::string place(NodusHeadlessGraph* canvas, int module) {
     char identity[1024]{};
     require(nodus_headless_module_identity(canvas, module, identity, sizeof(identity)) > 0,
-            "A rack boundary has an unnamed table");
+            "An object boundary has an unnamed table");
     return "@" + std::string(identity);
 }
 
@@ -81,8 +81,16 @@ void export_capsule(const char* source, const char* owner, const char* scratch, 
     auto original = load(source);
     NodusHeadlessGraph* parent = nullptr;
     const int holder = nodus_headless_find_place(original.get(), owner, &parent);
-    require(holder >= 0 && parent, "The House does not contain that machine holder");
-    auto* subtree = nodus_headless_row_canvas(parent, holder, 0);
+    require(holder >= 0 && parent, "The map does not contain that object holder");
+    NodusHeadlessGraph* subtree = nullptr;
+    const int32_t rows = nodus_headless_get_module_row_count(parent, holder);
+    require(rows >= 0, "Cannot list the object's rows");
+    for (int32_t row = 0; row < rows; ++row) {
+        if (auto* held = nodus_headless_row_canvas(parent, holder, row)) {
+            require(!subtree, "The holder owns several canvases. Select the object that owns one canvas.");
+            subtree = held;
+        }
+    }
     require(subtree && nodus_headless_save_file(subtree, scratch), "Cannot export the held canvas");
     auto result = load(scratch);
     int internal = 0, external = 0;
@@ -96,23 +104,22 @@ void export_capsule(const char* source, const char* owner, const char* scratch, 
         const auto from_name = place(from, fm);
         const auto to_name = place(to, tm);
         NodusCableContract contract{};
-        require(nodus_headless_get_wire_contract(original.get(), wire, &contract), "Cannot read a rack wire contract");
+        require(nodus_headless_get_wire_contract(original.get(), wire, &contract), "Cannot read an object wire contract");
         if (!has_from || !has_to) {
             const auto port_name = "boundary_" + std::to_string(++external);
             NodusHeadlessGraph* end = nullptr;
             const int module = nodus_headless_find_place(result.get(), (has_from ? from_name : to_name).c_str(), &end);
-            require(module >= 0 && end, "Cannot locate a rack boundary socket");
+            require(module >= 0 && end, "Cannot locate an object boundary socket");
             expose_boundary(result.get(), end, module, has_from ? fc : tc, port_name, has_from, contract);
             std::cout << port_name << ' ' << from_name << ':' << fc << " > " << to_name << ':' << tc << '\n';
             continue;
         }
         fm = nodus_headless_find_place(result.get(), from_name.c_str(), &from);
         tm = nodus_headless_find_place(result.get(), to_name.c_str(), &to);
-        require(fm >= 0 && tm >= 0, "A rack wire endpoint did not survive the canvas export");
+        require(fm >= 0 && tm >= 0, "An object wire endpoint did not survive the canvas export");
         install_wire(result.get(), from, fm, fc, to, tm, tc, contract);
         ++internal;
     }
-    require(internal > 0, "No internal tree wires were found");
     require(nodus_headless_save_file(result.get(), destination), "Cannot save the portable machine canvas");
     std::cout << "Saved " << internal << " internal wires; " << external << " external boundaries\n";
 }
@@ -120,7 +127,7 @@ void export_capsule(const char* source, const char* owner, const char* scratch, 
 
 int main(int argc, char** argv) {
     if (argc != 5) {
-        std::cerr << "Usage: nodus_export_capsule HOUSE @MACHINE SCRATCH_CANVAS OUTPUT_CANVAS\n";
+        std::cerr << "Usage: nodus_export_capsule MAP @OBJECT SCRATCH_CANVAS OUTPUT_CANVAS\n";
         return 2;
     }
     try {

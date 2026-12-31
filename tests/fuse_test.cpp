@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 static int failures = 0;
@@ -164,6 +165,63 @@ int main(int argc, char** argv) {
         CHECK(came == sent && !wrong);
         std::printf("%.1f times the speed\n", apart / one);
         CHECK(fuse({line[0]}) < 0);                                    // it is paused: it has no work of its own now
+        // The whole network as one console program: it ends when idle, input starts it again, and it is where it was.
+        std::string said;
+        const auto order = [&](const std::string& text) {
+            std::vector<char> out(1 << 16);
+            const bool done = nodus_headless_instance_policy(g, text.c_str(), out.data(), int32_t(out.size())) != 0;
+            said = out.data();
+            return done;
+        };
+        const std::string at = "0 " + std::to_string(fused);
+        const auto until = [&](auto&& f) {
+            for (const auto end = Clock::now() + std::chrono::seconds(20); Clock::now() < end; std::this_thread::sleep_for(std::chrono::milliseconds(1))) { step(); if (f()) return true; }
+            return false;
+        };
+        const auto stands = [&](const char* how) { return order("say") && said.find("capsule " + at + " " + how) != std::string::npos; };
+        const auto idle = [&] { const auto t = Clock::now(); for (int i = 0; i < 3000; ++i) step(); return std::chrono::duration<double, std::micro>(Clock::now() - t).count() / 3000; };
+        const double still = idle();
+        if (order("capsules set idle 400\ncapsules on")) {
+            CHECK(until([&] { return stands("dormant auto"); }));
+            const double asleep = idle();
+            for (int round = 0; round < 3; ++round) {
+                const auto t = Clock::now();
+                give();
+                CHECK(until([&] { return came == sent; }) && !wrong && stands("running auto"));
+                if (came != sent) std::printf("%d sent, %d back\n%s\n", sent, came, said.c_str());
+                std::printf("woken by input, its answer after %.0f ms\n", std::chrono::duration<double, std::milli>(Clock::now() - t).count());
+                for (int i = 0; i < 300; ++i) { give(); CHECK(until([&] { return came == sent; }) && !wrong); }
+                std::printf("as its own program %d sent, %d back, %d wrong\n", sent, came, wrong);
+                CHECK(until([&] { return stands("dormant auto"); }));
+            }
+            // Put to sleep with tensors waiting inside it, its output full: they come out when it goes on, the newest last.
+            const auto first_of = [&] {
+                uint64_t h = 0;
+                size_t n = 0;
+                double v = -1;
+                if (!nodus_headless_canvas_port_consume(g, "made", &h, sizeof(h), &n) || !h) return v;
+                nodus_tensor_read(h, 0, &v, 8);
+                nodus_tensor_destroy(h);
+                return v - added;
+            };
+            for (int i = 0; i < 400; ++i) { if (i % 8 == 0) give(); nodus_headless_step(g, 1. / 60.); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            CHECK(order("capsules rest"));
+            for (int i = 0; i < 3000 && !stands("dormant auto"); ++i) { nodus_headless_step(g, 1. / 60.); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+            CHECK(stands("dormant auto"));
+            size_t held = 0;
+            nodus_headless_get_row_state(g, fused, 0, nullptr, 0, &held);
+            give();
+            double last = -1;
+            int out = 0;
+            for (const auto end = Clock::now() + std::chrono::seconds(10); Clock::now() < end && std::abs(last - (sent - 1)) > 1e-6;) {
+                nodus_headless_step(g, 1. / 60.);
+                for (double v; (v = first_of()) > -.5; last = v, ++out) CHECK(v > last);
+            }
+            CHECK(std::abs(last - (sent - 1)) < 1e-6);
+            std::printf("slept with %zu bytes of state, %d came out after\n", held, out);
+            came = sent; wrong = 0;
+            std::printf("nothing to do: %.1f us a tick here, %.1f us asleep\n", still, asleep);
+        } else { std::printf("FAIL encapsidating: %s\n", said.c_str()); ++failures; }
         CHECK(nodus_headless_unfuse_tables(g, fused));
         measure("apart again");
         CHECK(came == sent && !wrong);
@@ -242,11 +300,14 @@ int main(int argc, char** argv) {
         hd.w = 260; hd.h = 120;
         std::snprintf(hd.label, sizeof(hd.label), "nested pair");
         const int32_t holder = nodus_headless_add_module(top, &hd);
-        const GP_CanvasModuleRowDesc held[] = {{1, 0, 0, 1, holder_row}};
-        CHECK(holder >= 0 && nodus_headless_set_module_rows(top, holder, held, 1) && nodus_headless_set_module_stack_contract(top, holder, 1) &&
-              nodus_headless_set_row_state(top, holder, 0, frame.data(), frame.size()));
-        NodusHeadlessGraph* inner = nodus_headless_row_canvas(top, holder, 0);
-        CHECK(inner && inner != top);
+        // The table holds two canvases; the pair is in its second. The first has other rows at the same places.
+        const GP_CanvasModuleRowDesc held[] = {{1, 0, 0, 1, holder_row}, {1, 0, 0, 1, holder_row}};
+        CHECK(holder >= 0 && nodus_headless_set_module_rows(top, holder, held, 2) && nodus_headless_set_module_stack_contract(top, holder, 1) &&
+              nodus_headless_set_row_state(top, holder, 0, frame.data(), frame.size()) && nodus_headless_set_row_state(top, holder, 1, frame.data(), frame.size()));
+        NodusHeadlessGraph *first = nodus_headless_row_canvas(top, holder, 0), *inner = nodus_headless_row_canvas(top, holder, 1);
+        CHECK(first && first != top && inner && inner != top && inner != first);
+        g = first;
+        table("widen, in the first canvas", widen, false); table("narrow, in the first canvas", narrow, false);
         g = inner;      // `table` and `lay` work on g
         const int32_t n1 = table("narrow 1", narrow, false), w2 = table("widen 2", widen, false);
         lay(n1, 1, w2, 0);
@@ -282,6 +343,17 @@ int main(int argc, char** argv) {
         CHECK(came == sent && !wrong);
         CHECK(sends >= 0 && takes >= 0 && nodus_headless_unfuse_tables(top, takes) && nodus_headless_unfuse_tables(top, sends));
         measure("nested, apart again");
+        CHECK(came == sent && !wrong);
+        NodusHeadlessGraph* where[] = {top, inner, inner, top};
+        const int32_t which[] = {w1, n1, w2, n2};
+        why[0] = 0;
+        const int32_t across = nodus_headless_fuse_group(top, where, which, 4, repo.c_str(), nullptr, 0, why, sizeof(why));
+        std::printf("across the canvases, the inside pair in its table's second: fused as table %d %s\n", across, why);
+        CHECK(across >= 0);
+        measure("across the canvases");
+        CHECK(came == sent && !wrong);
+        CHECK(across >= 0 && nodus_headless_unfuse_tables(top, across));
+        measure("and apart");
         CHECK(came == sent && !wrong);
         CHECK(tensors() == held_before);
         nodus_headless_destroy(top);

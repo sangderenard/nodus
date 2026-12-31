@@ -17,6 +17,11 @@
 
 namespace studio::machines {
 
+struct PhotoWindow {
+    int x{}, y{}, width{}, height{}; // top-left coordinates in the full sensor
+    bool operator==(const PhotoWindow&) const = default;
+};
+
 struct PhotoOrder {
     std::uint64_t ticket{};
     int width{}, height{};                                        // both 0: set the machine up, take no picture
@@ -32,6 +37,7 @@ struct PhotoOrder {
     bool underlight_off{};                                      // optional end word, on the requested floor shot
     bool player_view{};
     int player_quality{};                                      // 0 uses the commissioned test settings
+    std::optional<PhotoWindow> window;
 };
 
 struct PlayerPhotoPose {
@@ -57,6 +63,9 @@ inline constexpr int raster_photo_pin = 50;
 // Then the monitors: port raster_panel_pin + k takes the picture of the package's k-th panel_screen line (a pixel frame,
 // U8 [h, w, 4], top row first). The line ends with whose picture it is, for the house builder's cables.
 inline constexpr int raster_panel_pin = 51, raster_panel_count = 8;
+inline constexpr int raster_cable_meter_pin = raster_panel_pin + raster_panel_count;
+// The machines' claims on their own spaces (confine_claim.h).
+inline constexpr int raster_claim_pin = raster_cable_meter_pin + 1;
 inline constexpr std::size_t photo_head = 39;
 
 inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
@@ -73,6 +82,10 @@ inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
     }
     if (o.player_view) out.push_back(2. + o.player_quality);
     else if (o.underlight_off) out.push_back(1.);
+    if (o.window) {
+        const auto& w = *o.window;
+        out.insert(out.end(), {5., double(w.x), double(w.y), double(w.width), double(w.height)});
+    }
     return out;
 }
 
@@ -93,10 +106,21 @@ inline std::optional<PhotoOrder> decode_photo_order(std::span<const double> in) 
     const auto parts = std::size_t(in[at]), stands = std::size_t(in[at + 1]);
     at += 2;
     const auto end = at + 2 * parts + 17 * stands;
-    if (in.size() != end && !(in.size() == end + 1 && whole(in.back(), 4.) && in.back() >= 1.)) return {};
-    o.underlight_off = in.size() != end && in.back() == 1.;
-    o.player_view = in.size() != end && in.back() >= 2.;
-    if (o.player_view) o.player_quality = int(in.back()) - 2;
+    if (end > in.size()) return {};
+    auto extra = in.subspan(end);
+    if (!extra.empty() && whole(extra.front(), 4.) && extra.front() >= 1.) {
+        o.underlight_off = extra.front() == 1.;
+        o.player_view = extra.front() >= 2.;
+        if (o.player_view) o.player_quality = int(extra.front()) - 2;
+        extra = extra.subspan(1);
+    }
+    if (!extra.empty()) {
+        if (extra.size() != 5 || extra[0] != 5. || o.player_view ||
+            !whole(extra[1], o.width) || !whole(extra[2], o.height) ||
+            !whole(extra[3], o.width - extra[1]) || !whole(extra[4], o.height - extra[2]) ||
+            extra[3] == 0. || extra[4] == 0.) return {};
+        o.window = PhotoWindow{int(extra[1]), int(extra[2]), int(extra[3]), int(extra[4])};
+    }
     for (std::size_t i = 0; i < parts; ++i, at += 2) {
         if (!whole(in[at], 4e9) || !whole(in[at + 1], 4e9) || in[at + 1] == 0.) return {};
         o.parts.emplace_back(std::uint32_t(in[at]), std::uint32_t(in[at + 1]));

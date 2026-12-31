@@ -1,8 +1,10 @@
 #include "row_process.h"
 
 #include "common/tensors/abstraction/tensor_abi.h"
+#include "plugin_manager.h"
 #include "row_guard.h"
 #include "table_object.h"
+#include "tool_registry.h"
 #include "value_types.h"
 
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -21,6 +24,7 @@
 namespace nodus {
 class RowProcess {};
 std::string why_not_apart(ITool&, const std::string&, size_t) { return "rows run apart only on Windows so far"; }
+std::string why_not_asleep(ITool& row, const std::string& library, size_t bytes) { return why_not_apart(row, library, bytes); }
 std::shared_ptr<RowProcess> start_row_process(const std::string&, std::string& why) { why = "rows run apart only on Windows so far"; return {}; }
 RowInstance row_apart(std::shared_ptr<RowProcess>) { return {nullptr, [](ITool*) {}}; }
 bool is_row_apart(const ITool*) { return false; }
@@ -540,6 +544,19 @@ private:
     std::vector<Named<ToolRowControl>> controls_;
 };
 
+// The built rows a merged row makes from the catalogue (fuse_source.h), as their libraries: they go with it. False when
+// one is missing or has none; a row that is not merged has none.
+bool rows_of_merged(const std::string& library, std::vector<std::string>& out) {
+    const HMODULE dll = GetModuleHandleA(library.c_str());
+    const auto names = dll ? reinterpret_cast<const char* const* (*)()>(GetProcAddress(dll, "nodus_fused_rows")) : nullptr;
+    if (!names) return false;
+    for (const char* const* n = names(); *n; ++n) {
+        const auto* entry = tool_registry_global().find(tool_registry_global().resolve(*n));
+        if (!entry || entry->library_path.empty()) return false;
+        if (std::find(out.begin(), out.end(), entry->library_path) == out.end()) out.push_back(entry->library_path);
+    }
+    return true;
+}
 // What a library asks of others, from its own loaded image: the parts of the house that are not in the row's process.
 std::string shares_with_house(const std::string& library) {
     const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleA(library.c_str()));
@@ -556,7 +573,12 @@ std::string shares_with_house(const std::string& library) {
         for (const auto* t = reinterpret_cast<const IMAGE_THUNK_DATA*>(base + d->OriginalFirstThunk); t->u1.AddressOfData; ++t) {
             if (IMAGE_SNAP_BY_ORDINAL(t->u1.Ordinal)) continue;
             const char* name = reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + t->u1.AddressOfData)->Name;
-            if (std::strstr(name, "tool_registry_global")) return "it makes other rows from the house's catalogue";
+            if (std::strstr(name, "tool_registry_global")) {
+                std::vector<std::string> rows;
+                if (!rows_of_merged(library, rows)) return "it makes other rows from the house's catalogue";
+                for (const auto& row : rows) if (std::string no = shares_with_house(row); !no.empty()) return std::filesystem::path(row).stem().string() + " in it: " + no;
+                continue;
+            }
             for (const char* graphics : {"gl_context", "create_opengl", "opengl_storage", "vulkan"})
                 if (std::strstr(name, graphics)) return "it uses the house's graphics memory";
         }
@@ -564,6 +586,17 @@ std::string shares_with_house(const std::string& library) {
     return {};
 }
 
+bool hears_from_outside(const std::string& library) {
+    const auto* base = reinterpret_cast<const uint8_t*>(GetModuleHandleA(library.c_str()));
+    if (!base) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + reinterpret_cast<const IMAGE_DOS_HEADER*>(base)->e_lfanew);
+    const auto& table = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (table.VirtualAddress)
+        for (const auto* d = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + table.VirtualAddress); d->Name; ++d)
+            for (const char* outside : {"ws2_32.dll", "winhttp.dll", "wininet.dll", "winmm.dll", "hid.dll"})
+                if (!_stricmp(reinterpret_cast<const char*>(base + d->Name), outside)) return true;
+    return false;
+}
 }  // namespace
 
 std::string why_not_apart(ITool& row, const std::string& library, size_t object_bytes) {
@@ -575,9 +608,22 @@ std::string why_not_apart(ITool& row, const std::string& library, size_t object_
     return shares_with_house(library);
 }
 
+std::string why_not_asleep(ITool& row, const std::string& library, size_t object_bytes) {
+    if (std::string no = why_not_apart(row, library, object_bytes); !no.empty()) return no;
+    std::vector<std::string> all;
+    (void)rows_of_merged(library, all);
+    all.push_back(library);
+    for (const auto& one : all) if (hears_from_outside(one)) return "it hears from outside the graph, and asleep it would not";
+    return {};
+}
+
 std::shared_ptr<RowProcess> start_row_process(const std::string& library, std::string& why) {
+    std::string all = library;
+    std::vector<std::string> rows;
+    (void)rows_of_merged(library, rows);
+    for (const auto& row : rows) all += "\n" + row;
     auto p = std::make_shared<RowProcess>();
-    return p->start(library, why) ? p : nullptr;
+    return p->start(all, why) ? p : nullptr;
 }
 RowInstance row_apart(std::shared_ptr<RowProcess> process) {
     return RowInstance(new RowApart(std::move(process)), [](ITool* t) { delete t; });
@@ -595,6 +641,7 @@ struct Host {
     RawStackFrame frame{};
     std::unordered_map<uint64_t, uint64_t> mine, theirs;   // the house's handle -> the copy here, and back
     std::vector<uint64_t> arrived;                          // copies filled this run and not handed on since
+    std::vector<uint64_t> let_go;                           // the house's handles whose copy's number went to another tensor
     bool only_reads = false;
     std::unique_ptr<TableObject> fields;   // the table's shared fields here; where they are stays the same between runs
 
@@ -622,6 +669,8 @@ struct Host {
         if (!here) {
             here = nodus_tensor_create(d.dtype, d.rank, d.shape);
             if (!here) throw std::runtime_error("no memory for a tensor in its process");
+            // The library gives a number again: the copy that had it ended in this very run, and so did the house's own.
+            if (const auto was = theirs.find(here); was != theirs.end()) { let_go.push_back(was->second); mine.erase(was->second); }
             mine[theirs_id] = here;
             theirs[here] = theirs_id;
         }
@@ -714,7 +763,12 @@ struct Host {
         out.value(uint32_t(controls));
         for (int32_t i = 0; i < controls; ++i) { const auto c = row->row_control(i); out.value(c); out.text(c.label); }
     }
-    void load(const std::string& library) {
+    void load(const std::string& libraries) {
+        std::string library, row_library;
+        std::istringstream all(libraries);
+        std::getline(all, library);
+        for (char id[512]; std::getline(all, row_library);)
+            if (!gp_plugin_load_from_path(row_library.c_str(), id, int(sizeof(id)))) throw std::runtime_error("a row in it does not load in its own process: " + row_library);
         const HMODULE dll = LoadLibraryA(library.c_str());
         if (!dll) throw std::runtime_error(windows_error("loading its library in its own process"));
         const auto make = reinterpret_cast<ITool* (*)()>(GetProcAddress(dll, "create_tool"));
@@ -778,6 +832,7 @@ struct Host {
     }
     void ended(Out& out, uint32_t& count) {   // the house's handles whose copy here the row has destroyed
         NodusTensorDesc d{};
+        for (const uint64_t id : std::exchange(let_go, {})) { out.value(id); ++count; }
         for (auto it = theirs.begin(); it != theirs.end();) {
             if (nodus_tensor_describe(it->first, &d) == NODUS_OK) { ++it; continue; }
             out.value(it->second);

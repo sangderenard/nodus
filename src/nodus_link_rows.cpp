@@ -54,6 +54,13 @@
 #undef NODUS_PLUGIN_FACTORY_NAME
 #undef NODUS_PLUGIN_DESTROY_NAME
 #undef NODUS_PLUGIN_SOURCE_NAME
+#define NODUS_PLUGIN_FACTORY_NAME nodus_root_concentrator_create
+#define NODUS_PLUGIN_DESTROY_NAME nodus_root_concentrator_destroy
+#define NODUS_PLUGIN_SOURCE_NAME nodus_root_concentrator_source
+#include "../module_library/source/tools/root_concentrator.cpp"
+#undef NODUS_PLUGIN_FACTORY_NAME
+#undef NODUS_PLUGIN_DESTROY_NAME
+#undef NODUS_PLUGIN_SOURCE_NAME
 #define NODUS_PLUGIN_FACTORY_NAME nodus_graph_share_create
 #define NODUS_PLUGIN_DESTROY_NAME nodus_graph_share_destroy
 #define NODUS_PLUGIN_SOURCE_NAME nodus_graph_share_source
@@ -192,6 +199,8 @@ void shared_rows(ToolRegistry& registry) {
         e.factory = [make, destroy] { return std::unique_ptr<ITool, std::function<void(ITool*)>>(make(), destroy); };
         registry.register_tool(std::move(e));
     };
+    graph_row("nodus.root.concentrator", "Root concentrator", nodus_root_concentrator_source(),
+              []() -> ITool* { return new RootConcentratorTool("nodus.root.concentrator"); }, nodus_root_concentrator_destroy);
     graph_row("nodus.graph.sort", "Graph records", nodus_graph_sort_source(),
               []() -> ITool* { return new GraphSortTool("nodus.graph.sort"); }, [](ITool* t) { nodus_graph_sort_destroy(t); });
     graph_row("nodus.graph.share", "Share this graph", nodus_graph_share_source(),
@@ -346,6 +355,26 @@ bool link_endpoint_report(const std::string& id, EndpointReport* out) {
     std::lock_guard<std::mutex> g(ep->mutex());
     if (out) *out = ep->report();
     return true;
+}
+
+EndpointTransport link_endpoint_transport(const std::string& id) {
+    auto endpoint = find_endpoint(id);
+    if (!endpoint) return EndpointTransport::Unresolved;
+    std::lock_guard<std::mutex> lock(endpoint->mutex());
+    return endpoint->transport();
+}
+
+bool arm_play_link(const std::string& id, const LinkId& link, uint64_t account, uint64_t until, bool renew) {
+    auto ep = find_endpoint(id);
+    if (!ep || !leased_link_name(id)) return false;
+    std::lock_guard<std::mutex> lock(ep->mutex());
+    return ep->arm_play(link, account, until, renew);
+}
+bool disarm_play_link(const std::string& id, const LinkId& link) {
+    auto ep = find_endpoint(id);
+    if (!ep || !leased_link_name(id)) return false;
+    std::lock_guard<std::mutex> lock(ep->mutex());
+    return ep->disarm_play(link);
 }
 
 bool set_link_buffer(const std::string& id, uint64_t out, uint64_t in) {

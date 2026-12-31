@@ -50,6 +50,41 @@ static void pump(LinkListener& l, Link* a, Link* b, int ms) {
     while (Clock::now() < end) { l.poll(now_s()); if (a) a->poll(); if (b) b->poll(); }
 }
 
+static void idle_websockets(const Key& key) {
+    ListenerConfig cfg; cfg.prefix = kPrefix; cfg.key = key;
+    cfg.idle_ping = std::chrono::milliseconds(25);
+    LinkListener listener(cfg);
+    const auto tickets = tickets_for(key, new_link_id(), 42);
+    auto peer = dial(listener, tickets.control, tickets.bulk);
+    auto host = peer ? wait_take(listener, peer.get()) : nullptr;
+    CHECK(host && peer, "idle pair not admitted");
+    if (!host || !peer) return;
+    // Observe both real sockets after the dialer reads a ping and before
+    // the following poll flushes its empty masked pong (2 + 4 bytes).
+    WsStream *control = nullptr, *bulk = nullptr;
+    peer->wrap([&](std::unique_ptr<Stream> socket, Channel lane) {
+        (lane == Channel::Control ? control : bulk) = dynamic_cast<WsStream*>(socket.get());
+        return socket;
+    });
+    CHECK(control && bulk, "expected native WebSockets");
+    if (!control || !bulk) return;
+    int c = 0, b = 0;
+    auto end = Clock::now() + std::chrono::seconds(2);
+    while ((c < 2 || b < 2) && Clock::now() < end && !peer->closed() && !host->closed()) {
+        host->poll(); peer->poll();
+        c += control->queued_bytes() == 6;
+        b += bulk->queued_bytes() == 6;
+    }
+    peer->poll(); host->poll();
+    CHECK(c >= 2 && b >= 2 && !peer->closed() && !host->closed(), "idle pongs control=%d bulk=%d", c, b);
+    for (auto* link : {peer.get(), host.get()}) {
+        const auto& s = link->stats();
+        CHECK(!s.control_sent && !s.control_received && !s.bulk_streams_sent && !s.bulk_streams_received &&
+              !s.protocol_violations, "WebSocket traffic leaked into the link");
+    }
+    std::printf("idle masked pongs control=%d bulk=%d\n", c, b);
+}
+
 static void control_both_ways(Link& from, Link& to, LinkListener& l, uint32_t count, const char* label) {
     uint32_t sent = 0, got = 0; bool order = true;
     auto end = Clock::now() + std::chrono::seconds(10);
@@ -246,6 +281,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "vector") == 0) return print_vector();
     const bool wss = argc == 5 && std::strcmp(argv[1], "wss") == 0;   // link_test wss <python> <tls_relay.py> <scratch-dir>
     Key key{}; random_bytes(key.data(), key.size());
+    idle_websockets(key);
     ListenerConfig cfg; cfg.prefix = kPrefix; cfg.key = key;
     LinkListener listener(cfg);
     std::printf("listener 127.0.0.1:%u prefix %s\n", listener.port(), kPrefix.c_str());

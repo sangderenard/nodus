@@ -283,17 +283,19 @@ void recording_path_policy(HouseBuild& h) {
     }
     if(path.empty() || !nodus_headless_apply_path_policy(h.top,path.data(),int32_t(path.size())))
         throw std::runtime_error("Cannot apply the recording path policy");
+}
+
+// The boards that asked for a clock of their own, in every map: whatever else it has.
+void give_own_clocks(HouseBuild& h) {
     // The recorder's machine runs once a frame on a thread of its own, whether a frame came or not: it waits for encoders, and
     // it goes on to the next of the map's places when one has finished.
-    for (auto& line : h.lines_of("map_video_lab_vcr")) {
-        std::string name;
-        line >> std::quoted(name);
-        const auto slash = name.rfind('/');
+    for (auto& line : h.lines_of("map_video_lab_vcr")) line >> std::quoted(h.own_clocks.emplace_back());
+    for (const auto& name : h.own_clocks) {
         NodusHeadlessGraph* g = nullptr;
-        const int m = slash == std::string::npos ? -1 : nodus_headless_find_place(h.top, ("@" + name).c_str(), &g);
-        if (m < 0 || !g) throw std::runtime_error("The recorder " + name + " is not laid");
+        const int m = nodus_headless_find_place(h.top, ("@" + name).c_str(), &g);
+        if (m < 0 || !g) throw std::runtime_error(name + " is not laid and has no clock to be given");
         const auto skip = [&](int contact) {
-            if (!nodus_headless_set_port_empty(g, m, contact, nodus::kPortEmptySkip)) throw std::runtime_error("Cannot let the recorder run without input");
+            if (!nodus_headless_set_port_empty(g, m, contact, nodus::kPortEmptySkip)) throw std::runtime_error("Cannot let a board with its own clock run without input");
         };
         for (int e = 0; e < nodus_headless_get_edge_count(g); ++e) {
             GP_CanvasEdgeDesc edge{}; int type{};
@@ -304,7 +306,7 @@ void recording_path_policy(HouseBuild& h) {
             if (nodus_headless_wire_ends(h.top, w, &a, &am, &ac, &b, &bm, &bc) && b == g && bm == m) skip(bc);
         }
         if (!nodus_headless_set_module_exec_mode(g, m, 3) || !nodus_headless_set_module_free_clock(g, m, 1))
-            throw std::runtime_error("Cannot give the recorder its clock");
+            throw std::runtime_error("Cannot give " + name + " its clock");
     }
 }
 
@@ -485,6 +487,7 @@ void build_cables(HouseBuild& h) {
     rest_unfed_cards(h);
     interactive_tables(h,h.top);
     recording_path_policy(h);
+    give_own_clocks(h);
     if (!refused.empty()) {
         std::string all = std::to_string(refused.size()) + " declared cables refused:";
         for (const auto& r : refused) all += "\n  " + r;

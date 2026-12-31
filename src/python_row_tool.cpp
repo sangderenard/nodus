@@ -603,6 +603,7 @@ bool generate_plugin_source(const Descriptor& descriptor, std::string* source, s
     out << "    const char* name_cstr() const noexcept override { return \"" << cpp_escape(descriptor.tool_name) << "\"; }\n";
     out << "    void initialize(const ToolInitContext&) override { std::string e; if (!interpreter_.initialize(&e)) throw std::runtime_error(e); }\n";
     out << "    void shutdown() override { interpreter_.shutdown(); }\n";
+    out << "    ToolCaps caps() const override { return ToolCaps::PythonInterpreter; }\n";
     out << "    void tick(double, HostAPI&) override {}\n";
     out << "    void render(RenderContext&) override {}\n";
     // An interpreted row reads its inputs and never keeps or destroys them (ToolTensorRole::Borrower): in a table with
@@ -619,10 +620,12 @@ bool generate_plugin_source(const Descriptor& descriptor, std::string* source, s
            "        if (c.object && (!c.stack.raw || !c.stack.raw->byte_count)) {\n"
            "            const auto result = interpreter_.execute_table(*c.object, &e);\n"
            "            using Result = nodus::python_row::Interpreter::TableResult;\n"
-           "            if (result == Result::Executed) return;\n"
+           "            if (result == Result::Executed) { c.succeeded = true; return; }\n"
            "            if (result == Result::Refused) { fail(c, e); return; }\n"
            "        }\n"
-           "        if (c.stack.raw && !interpreter_.execute_tensor_stack(*c.stack.raw, &e)) fail(c, e);\n"
+           "        if (!c.stack.raw) { fail(c, \"no interpreted Python row stack\"); return; }\n"
+           "        c.succeeded = interpreter_.execute_tensor_stack(*c.stack.raw, &e);\n"
+           "        if (!c.succeeded) fail(c, e);\n"
            "    }\n";
     out << "private:\n"
            "    static void fail(ToolStackContext& c, const std::string& e) {\n"

@@ -20,6 +20,7 @@
 // Every rule of where a walker can stand, step and look is pather.h's. Nothing here knows how a map is laid out in bytes.
 #include "walk_world.cpp"   // here, once, however many of the rows are compiled as one
 #include "path_job.h"
+#include "path_sides.h"
 #include "path_spline.h"
 #include "nodus_work_records.h"
 #include "common/tensors/abstraction/tensor_abi.h"
@@ -184,30 +185,6 @@ inline std::vector<Vec> nodes_of(const Card& card,int room) {
     for(int id=0;id<int(card.doors.size());++id)if(card.doors[id].a==room||card.doors[id].b==room)
         all.push_back(card.approach(room,id,card.posed_leaves(open,id)));
     for(const auto& button:card.buttons)if(button.room==room)all.push_back(button.approach);
-    return all;
-}
-// The faces a visitor could ask to stand at: every side the map names, and every upright side of any solid over 12 cm.
-inline std::vector<ObjectFace> faces_of(const Card& card,int room) {
-    std::vector<ObjectFace> all;
-    for(const auto& face:card.object_faces)if(face.room==room)all.push_back(face);
-    std::set<std::tuple<int,int,int,int>> had;
-    for(const auto& box:card.object_occluders) {
-        double longest=0.;
-        for(int k=0;k<3;++k)longest=std::max(longest,box.maximum[k]-box.minimum[k]);
-        if(longest<=.12)continue;
-        for(int k=0;k<3;++k)for(const double sign:{-1.,1.}) {
-            const double length=std::sqrt(dot(box.axes[k],box.axes[k]));
-            if(length<1e-9)continue;
-            const auto normal=box.axes[k]*(sign/length);
-            if(std::hypot(normal[0],normal[2])<.9)continue;
-            const auto center=box.center+box.axes[k]*(sign*box.radius[k]);
-            const auto before=center+normal*.8;
-            if(!std::ranges::any_of(card.rooms[room].floor,[&](const Support& f){return f.contains(before[0],before[2])&&center[1]>=f.origin[1]-.05&&center[1]<=f.origin[1]+2.5;}))continue;
-            const int turn=(int(std::lround(std::atan2(normal[2],normal[0])/(std::acos(-1.)/4.)))+8)%8;
-            if(had.insert({int(std::lround(before[0]/.3)),int(std::lround(center[1])),int(std::lround(before[2]/.3)),turn}).second)
-                all.push_back({"Room surface","",room,box.pose,center,normal,0.});
-        }
-    }
     return all;
 }
 inline std::vector<Vec> grid_of(const Card& card,int room,double gap) {

@@ -4,6 +4,7 @@
 // (the row) and src/nodus_link_rows.cpp (the registration). Research case 98d49cb8520e44d092c5d134c37c3c32, stage 2.
 #include "nodus_link_rows.h"
 #include "nodus_link_pack.h"
+#include "graph_peer.h"
 
 #include "common/tensors/abstraction/tensor_abi.h"
 
@@ -56,6 +57,17 @@ public:
     explicit LinkEndpoint(LinkHostConfig c) : maximum_(c.maximum_bulk_bytes) {
         key_ = c.key; prefix_ = c.prefix;
         ListenerConfig lc; lc.port = c.port; lc.prefix = c.prefix; lc.key = c.key;
+        if (c.id.starts_with("play-") || c.prefix.starts_with("play-") || c.id.starts_with("run-") || c.prefix.starts_with("run-")) {
+            if (c.id != c.prefix || !leased_link_name(c.id)) throw std::invalid_argument("invalid leased link");
+            play_ = true;
+            // The public front closes each idle socket after 60 s, even
+            // when its partner is busy and the seat has renewed its lease.
+            lc.idle_ping = std::chrono::seconds(25);
+            lc.admit = [this](const Ticket& t, uint64_t now) {
+                return play_until_ > now && t.expires_at > now && t.role == Role::Dialer &&
+                       t.link_id == play_id_ && t.account == play_account_;
+            };
+        }
         listener_ = std::make_unique<LinkListener>(std::move(lc));
         report_.listen_port = listener_->port();
     }
@@ -96,6 +108,29 @@ public:
     uint16_t listen_port() const { return report_.listen_port; }
     std::mutex& mutex() { return mutex_; }
 
+    // The host owns this seat. A renewal cannot install, reclaim or transfer it.
+    // Keep the listener and its one-use ticket ledger across changes of occupant.
+    bool arm_play(const LinkId& id, uint64_t account, uint64_t until, bool renew) {
+        const auto now = uint64_t(std::time(nullptr));
+        if (!play_ || !listener_ || !account || id == LinkId{} || until <= now || until - now > 300) return false;
+        if (renew) {
+            if (id != play_id_ || account != play_account_ || play_until_ <= now || !linked()) return false;
+            play_until_ = std::max(play_until_, until);
+            return true;
+        }
+        if (id == play_id_) return false;
+        clear_play();
+        play_id_ = id;
+        play_account_ = account;
+        play_until_ = until;
+        return true;
+    }
+    bool disarm_play(const LinkId& id) {
+        if (!play_ || !play_until_ || play_id_ != id) return false;
+        clear_play();
+        return true;
+    }
+
     // Advance whichever side this is, then the link and the bulk pumps. Caller holds mutex().
     void poll() {
         if (!offered_.empty() && !asking_ && (report_.state == EndpointState::Closed || report_.state == EndpointState::Failed)) {
@@ -111,7 +146,9 @@ public:
             dial_keyed();
         }
         if (listener_) {
-            listener_->poll(uint64_t(std::time(nullptr)));
+            const auto now = uint64_t(std::time(nullptr));
+            if (play_until_ && now >= play_until_) clear_play();
+            listener_->poll(now);
             while (auto l = listener_->take()) {
                 if (link_ && !link_->closed()) { l->close(1008); ++report_.peers_refused; continue; }
                 adopt(std::move(l));
@@ -150,16 +187,18 @@ public:
     }
     bool linked() const { return link_ && !link_->closed(); }
 
-    bool send_control(const ControlPacket& p) { return linked() && link_->send_control(p); }
+    bool send_control(const ControlPacket& p) { return !play_ && linked() && link_->send_control(p); }
     // The link's own buffer (owner, 2026-12-23: "the link can have its own buffer of considerable size to accommodate
     // handling these sustains ... with the larger buffer have time to negotiate pauses"): the most bytes of tensors it holds
     // each way. Only what is held is allocated. One tensor larger than the buffer still passes, alone.
     void set_buffer(uint64_t out, uint64_t in) { report_.buffer_out = out; report_.buffer_in = in; }
     int32_t arrivals() const { return int32_t(completed_.size()); }   // whole tensors no row has taken yet
-    bool receive_control(ControlPacket& p) { return link_ && link_->receive_control(p); }
+    bool receive_control(ControlPacket& p) { return !play_ && link_ && link_->receive_control(p); }
 
     bool queue_bulk(const NodusTensorDesc& d, std::vector<uint8_t> bytes) {
         if (!linked() || (!out_.empty() && report_.held_out + bytes.size() > report_.buffer_out)) return false;
+        if (play_ && (d.dtype != NODUS_DTYPE_U8 || d.rank != 1 || bytes.size() != sizeof(graph_peer::Look) ||
+                      get_le(bytes.data(), 4) != graph_peer::kLookMagic)) return false;
         report_.held_out += bytes.size();
         Out o; o.desc = d; o.bytes = std::move(bytes); out_.push_back(std::move(o)); return true;
     }
@@ -170,6 +209,7 @@ public:
     }
     // Hubs (nodus_link_rows.h). The caller holds mutex().
     bool offer(std::string hub, uint8_t kind, std::string host, uint16_t port) {
+        if (play_) return false;
         const bool udp = keyed_ && over_udp_ && udp_target_.role == Role::Host;
         if (kind > 2 || (kind == 2 ? !udp : !listener_)) return false;
         hub_ = std::move(hub); offer_.kind = kind; offer_.host = std::move(host); offer_.port = port;
@@ -240,8 +280,24 @@ public:
 
     uint64_t maximum() const { return maximum_; }
     EndpointReport& report() { return report_; }
+    EndpointTransport transport() const {
+        if (udp_ || over_udp_) return EndpointTransport::Udp;
+        if (listener_ || wss_ || dialer_) return EndpointTransport::Tcp;
+        return EndpointTransport::Unresolved;
+    }
 
 private:
+    void clear_play() {
+        play_until_ = play_account_ = 0;
+        if (link_) link_->close(1008);
+        renewed();
+        for (const auto& entry : completed_) nodus_tensor_destroy(entry.first);
+        completed_.clear();
+        report_.held_in = 0;
+        report_.connection = {};
+        kept_in_.clear();
+        kept_out_.clear();
+    }
     struct Out {
         NodusTensorDesc desc{};
         std::vector<uint8_t> bytes, descriptor, packed;      // the last two are made when it is its turn to leave
@@ -357,6 +413,8 @@ private:
                 p.stride = pack_stride(dtype, rank);
                 peer_packs_ = peer_packs_ || (p.flags & kPacked);
                 if (e.total > maximum_ || p.total > maximum_ || !read
+                    || (play_ && (dtype != NODUS_DTYPE_U8 || rank != 1 || shape[0] != p.total ||
+                                  p.total < sizeof(canvas_hook::Result) || p.total > (64ull << 20)))
                     || !(p.handle = nodus_tensor_create(dtype, rank, shape))
                     || nodus_tensor_describe(p.handle, &d) != NODUS_OK || uint64_t(d.total_bytes) != p.total) {
                     if (p.handle) nodus_tensor_destroy(p.handle);
@@ -384,6 +442,15 @@ private:
                     nodus_tensor_destroy(it->second.handle); it->second.handle = 0; it->second.dropped = true; ++report_.bulk_dropped;
                     report_.held_in -= it->second.total;
                 }
+                if (play_ && e.kind == BulkKind::End && !it->second.dropped) {
+                    // Only this peer's graph and samples. A guest may neither relay
+                    // another graph nor ask our canvas to execute a request.
+                    const auto kind = graph_peer::kind_of(it->second.handle);
+                    if (kind != graph_peer::Kind::answer && kind != graph_peer::Kind::samples) {
+                        it->second.dropped = true;
+                        ++report_.bulk_dropped;
+                    }
+                }
                 if (e.kind == BulkKind::End && !it->second.dropped) { report_.raw_in += it->second.total; completed_.emplace_back(it->second.handle, it->second.total); ++report_.bulk_tensors_received; }
                 else if (it->second.handle) { nodus_tensor_destroy(it->second.handle); report_.held_in -= it->second.total; }
                 partial_.erase(it);
@@ -403,6 +470,9 @@ private:
     Key key_{};
     bool keyed_ = false, over_udp_ = false, waiting_ = false;
     std::string prefix_;                                     // a hosted link's
+    bool play_ = false;
+    LinkId play_id_{};
+    uint64_t play_account_ = 0, play_until_ = 0;
     std::string hub_, offered_;                              // the hub this cable is offered on, or asked for on by this name
     LinkIntroduction offer_;
     bool offers_ = false, asking_ = false;

@@ -622,6 +622,12 @@ int gp_canvas_replace_module_row(GP_CanvasContext* ctx, int module_idx, int row,
 // with nothing changed (a row that holds a canvas, runs in a process of its own, or is not a plugin's).
 int gp_canvas_take_module_row(GP_CanvasContext* ctx, int module_idx, int row, void* other);
 int gp_canvas_give_module_row(GP_CanvasContext* ctx, int module_idx, int row, void* other);
+// A table of one plugin row encapsidated (row_capsule.h): the row goes on as a console program of its own, slower as traffic
+// drops, ended when idle and started by input. `policy`: a const nodus::instance_policy::CapsulePolicy*; for one that is
+// encapsidated already, its new setting; null: it runs here again, from where it was. At a quiescent boundary. 1, or 0 with why.
+int gp_canvas_set_module_capsule(GP_CanvasContext* ctx, int module_idx, const void* policy, char* error, int error_capacity);
+int gp_canvas_get_module_capsule(GP_CanvasContext* ctx, int module_idx, void* policy);   // 1 when it is encapsidated
+int gp_canvas_module_may_be_capsule(GP_CanvasContext* ctx, int module_idx);              // 1 when it is not, and could be
 // The row itself (an ITool*), or null.
 void* gp_canvas_module_row_tool(GP_CanvasContext* ctx, int module_idx, int row);
 // A stopped table's plugin rows let go of what there can be only one of, a listening port or a graphics context: each is

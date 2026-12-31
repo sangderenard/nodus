@@ -136,6 +136,29 @@ NODUS_HEADLESS_API void nodus_headless_destroy(NodusHeadlessGraph* g);
 // canvas module-library root there for the duration of the call and restore
 // the previous root afterward, so nothing is written to or read from the cwd.
 NODUS_HEADLESS_API int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* path);
+// Build a supercanvas in an empty graph, before its clock starts. Each copy of
+// the saved program is held by its own table. Set that table's exec mode to
+// change how the parent schedules its child. Host links belong to the parent.
+NODUS_HEADLESS_API int32_t nodus_headless_load_supercanvas(
+    NodusHeadlessGraph* g, const char* path, int32_t copies, int32_t mode,
+    char* error, int32_t error_capacity);
+// Connect one declared tensor port on a member to a root-owned bulk link.
+// One receive link has one recipient. Use its existing routed link identities
+// for distinct recipients rather than copying a received tensor between them.
+NODUS_HEADLESS_API int32_t nodus_headless_supercanvas_link(
+    NodusHeadlessGraph* g, int32_t member, const char* port, const char* link, int32_t slots);
+// Attach one addressed concentrator to the root's registered bulk link to one peer.
+// The peer must declare reciprocal addresses. Each member supplies its named
+// tensor boundary ports, with a null or empty port disabling that direction.
+typedef struct NodusSupercanvasLobe {
+    int32_t member;
+    const char* send_port;
+    const char* receive_port;
+    uint64_t local_address;
+    uint64_t remote_address;
+} NodusSupercanvasLobe;
+NODUS_HEADLESS_API int32_t nodus_headless_supercanvas_trunk(
+    NodusHeadlessGraph* g, const char* link, const NodusSupercanvasLobe* lobes, int32_t count, int32_t slots);
 // Unite a saved canvas into this graph's canvas (gp_canvas_union_from_file): its modules are added after the ones
 // here and everything it names (edges, rows, row state, nodes, and the trailer's EDGE_FIFO, PORT, MODULE_POLICY,
 // MODULE_STACK_LOOPBACK, MODULE_CLASS and CONTRACT_PORT records) is shifted to follow them; nothing here is dropped.
@@ -214,6 +237,16 @@ NODUS_HEADLESS_API int32_t nodus_headless_set_link_route_map(const char* path);
 // its tables (nodus_headless_compose_link_tables) and records it for the next save. Returns the bound port, 0 on refusal.
 NODUS_HEADLESS_API int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, const char* tool_id, const char* name,
     uint16_t port, int32_t flags, const char* key_file);
+// Admit one portal-selected seat on a routed, graph-view-only host. First admission composes
+// the listener and view. Renewal and release require the original connection. No lease is saved.
+NODUS_HEADLESS_API int32_t nodus_headless_arm_play_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
+    const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew);
+// The same for any leased link name (nodus_link_rows.h leased_link_name: a Play seat or a run). `name`, when given, is
+// what the graph reader shows for the peer (at most 200 bytes, one line); null shows the link id.
+NODUS_HEADLESS_API int32_t nodus_headless_arm_leased_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
+    const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew, const char* name);
+// Release a leased link (a Play seat or a run) with its original connection.
+NODUS_HEADLESS_API int32_t nodus_headless_disarm_play_link(NodusHeadlessGraph* g, const char* id, const uint8_t* link_id16);
 // Keeps a link open from this side with the link's own key (32 bytes in key_file), and dials again whenever it closes.
 // transport "wss" or "ws": a web socket at host:port (host's side: nodus_headless_open_link_host, directly or behind a
 // front); "udp-host" or "udp-dialer": the two sides meet at the UDP broker at host:port, whose key this is, and then talk
@@ -448,6 +481,19 @@ NODUS_HEADLESS_API int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, con
 // The same, and whether that peer may also see what this graph's cables carry (edge_samples.h): the start of their newest packets,
 // copied while it looks. That slows this graph and shows its data, so sharing alone does not allow it.
 NODUS_HEADLESS_API int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on);
+// The same, and whether that peer may also say how this instance fuses and encapsidates itself (include/instance_policy.h).
+// That is all it may change, and no order names a file or a program. Sharing alone does not allow it.
+NODUS_HEADLESS_API int32_t nodus_headless_share_control(NodusHeadlessGraph* g, const char* link_id, int32_t on);
+// An order to this instance, between two ticks, and in `out` the answer or why not (instance_policy.h). "at NAME" on the first line:
+// the rest is for the linked instance this one calls NAME; the answer then says "asked N", and "at NAME", "answer N" asks later how
+// that one stands. Nothing waits. 1, or 0 refused.
+NODUS_HEADLESS_API int32_t nodus_headless_instance_policy(NodusHeadlessGraph* g, const char* order, char* out, int32_t capacity);
+// How many orders changed something so far: for a host, which then saves its canvas.
+NODUS_HEADLESS_API uint64_t nodus_headless_policy_told(NodusHeadlessGraph* g);
+// 1 once an order said "stop". Whoever steps this graph ends when it sees that, after a moment in which the answer leaves.
+NODUS_HEADLESS_API int32_t nodus_headless_stop_asked(NodusHeadlessGraph* g);
+// The Nodus checkout and the nodus_row_build it would fuse itself with, once told to. It starts nothing.
+NODUS_HEADLESS_API int32_t nodus_headless_may_fuse(NodusHeadlessGraph* g, const char* repo, const char* builder);
 NODUS_HEADLESS_API int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms);
 // Lets the peer of that link tune this graph (include/graph_tuning.h), on a link that is for this alone: one row on a table of its
 // own, "link <id> tuning", which hands on only what tuning needs. folder: where this instance writes its state on the way to the

@@ -1,4 +1,4 @@
-// graph_sort: takes the graph records (graph_peer.h) off a link's arrivals: Looks to its port "looks", snapshots to
+// graph_sort: takes the graph records (graph_peer.h) off a link's arrivals: Looks and orders to its port "looks", what answers them to
 // "answers". Every other tensor stays on the stack for the rows below. A record waits on the stack while its port is
 // full; one whose port has no cable is dropped, so an instance that shares nothing answers nothing.
 #include "graph_peer.h"
@@ -36,7 +36,7 @@ public:
             return;
         const auto kind = nodus::graph_peer::kind_of(t.id);
         if (kind == nodus::graph_peer::Kind::other) return;
-        const int32_t port = kind == nodus::graph_peer::Kind::look ? 0 : 1;
+        const int32_t port = kind == nodus::graph_peer::Kind::look || kind == nodus::graph_peer::Kind::order ? 0 : 1;
         if (ctx.row_ports->publish(ctx.row_ports->host, port, &t.id, sizeof(t.id))) raw_stack_pop_abstract_tensor(stack, t);
         else if (ctx.row_ports->connected && !ctx.row_ports->connected(ctx.row_ports->host, port)) {
             if (raw_stack_pop_abstract_tensor(stack, t)) nodus_tensor_destroy(t.id);

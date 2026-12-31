@@ -42,9 +42,9 @@ std::string read_text(const fs::path& p) { std::ifstream in(p, std::ios::binary)
 
 // The integer after "<key>": in a JSON line; -1 when absent.
 long long json_int(const std::string& line, const std::string& key) {
-    const size_t at = line.find("\"" + key + "\": ");
+    const size_t at = line.find("\"" + key + "\":");
     if (at == std::string::npos) return -1;
-    return std::atoll(line.c_str() + at + key.size() + 4);
+    return std::atoll(line.c_str() + at + key.size() + 3);
 }
 
 // Runs the host to its end; returns its exit code and its stdout.
@@ -220,8 +220,22 @@ void console_checks(const std::string& exe, const fs::path& work, const fs::path
         CHECK(read_text(canvas).find("LINK_HOST ck mesh-ck 0 2 " + key_path) != std::string::npos);
         const std::string report = c.action("{\"op\": \"link_report\", \"expected_revision\": 3, \"id\": \"ck\"}");
         CHECK(report.find("\"state\":\"waiting\"") != std::string::npos && report.find("\"listen_port\":0") == std::string::npos);
+        const long long listen_port = json_int(report, "listen_port");
+        const bool valid_port = listen_port > 0 && listen_port < 65536;
+        CHECK(valid_port && tcp_accepts(uint16_t(listen_port)));
         CHECK(c.action("{\"op\": \"link_send\", \"expected_revision\": 3, \"id\": \"ck\", \"bytes\": 64, \"fill\": 9}").find("\"handled\":true") != std::string::npos);
         CHECK(c.ask("META").find("\"id\":\"ck\"") != std::string::npos);
+        const long long revision = json_int(c.ask("DIGEST"), "revision");
+        const std::string link_args = ", \"expected_revision\": " + std::to_string(revision) + ", \"id\": \"ck\"}";
+        CHECK(c.action("{\"op\": \"link_close\"" + link_args).find("\"handled\":true") != std::string::npos);
+        const long long closed_revision = json_int(c.ask("DIGEST"), "revision");
+        CHECK(closed_revision > revision);
+        CHECK(valid_port && !tcp_accepts(uint16_t(listen_port)));
+        CHECK(read_text(canvas).find("LINK_HOST ck ") == std::string::npos);
+        CHECK(c.ask("META").find("\"id\":\"ck\"") == std::string::npos);
+        const std::string closed_args = ", \"expected_revision\": " + std::to_string(closed_revision) + ", \"id\": \"ck\"}";
+        CHECK(c.action("{\"op\": \"link_report\"" + closed_args).find("\"link\":null") != std::string::npos);
+        CHECK(c.action("{\"op\": \"link_close\"" + closed_args).find("link is not registered on this canvas") != std::string::npos);
         CHECK(c.ask("ACTION nope") == "REFUSED invalid action\n");
     }
     {

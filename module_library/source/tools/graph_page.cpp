@@ -18,7 +18,9 @@
 #include "canvas_hook.h"
 #include "contract_listener.h"
 #include "edge_samples.h"
+#include "graph_peer.h"
 #include "nodus_graph_dump.h"
+#include "nodus_graph_policy_page.h"
 #include "nodus_graph_samples_page.h"
 #include "nodus_link.h"
 #include "nodus_work_records.h"
@@ -37,10 +39,10 @@
 
 namespace nodus::work {
 
-// The page's end with the samples' script (nodus_graph_samples_page.h) as the last of it.
+// The page's end with the samples' script (nodus_graph_samples_page.h) and the administrator's (nodus_graph_policy_page.h) as the last of it.
 inline std::string with_samples(std::string tail) {
     const auto end = tail.rfind("</script>");
-    return end == std::string::npos ? tail : tail.insert(end, house_load::graph_samples_page);
+    return end == std::string::npos ? tail : tail.insert(end, std::string(house_load::graph_samples_page) + house_load::graph_policy_page);
 }
 
 class GraphPageTool final : public ITool {
@@ -177,7 +179,7 @@ private:
         std::erase_if(wanted_, [&](const auto& w) { return now - w.second > std::max<Clock::duration>(looking, std::chrono::seconds(2 * w.first)); });
         if (wanted_.empty() || now - asked_at_ < std::chrono::milliseconds(250)) return;
         const auto bytes = canvas_hook::request(canvas_hook::Op::GraphPage, ++tag_, -1, -1, wanted_.begin()->first * 1000, -1, looked_at(now), &version_, sizeof(version_));
-        held_ = link::handle_of(bytes_tensor(bytes));
+        held_ = graph_peer::tensor_of(bytes.data(), bytes.size());
         asked_ = held_ != 0; asked_at_ = now;
         if (held_ && ports.publish(ports.host, 1, &held_, sizeof(held_))) held_ = 0;
     }
@@ -188,7 +190,7 @@ private:
         if (now - sampled_for_ > std::chrono::seconds(3)) { columns_ = 0; samples_.reset(); return; }
         if (held_ || (sampling_ && now - sampled_at_ < std::chrono::seconds(3)) || now - sampled_at_ < std::chrono::milliseconds(200)) return;
         const auto bytes = canvas_hook::request(canvas_hook::Op::EdgeSamples, ++sample_tag_, -1, -1, columns_, 1, {}, nullptr, 0);
-        const uint64_t h = link::handle_of(bytes_tensor(bytes));
+        const uint64_t h = graph_peer::tensor_of(bytes.data(), bytes.size());
         sampled_at_ = now;
         sampling_ = h && ports.publish(ports.host, 1, &h, sizeof(h));
         if (h && !sampling_) nodus_tensor_destroy(h);
@@ -277,7 +279,8 @@ private:
         if (target == "/graph-shader/edge.vert") return say(v, "200 OK", "text/plain; charset=utf-8", text(vertex));
         if (target == "/graph-shader/edge.frag") return say(v, "200 OK", "text/plain; charset=utf-8", text(fragment));
         if (target == "/graph-data") return samples(v, query);
-        if (ends("/graph") || target == "/") return say(v, "200 OK", "text/html; charset=utf-8", page_);
+        if (ends("/graph") || target == "/") return say(v, "200 OK", "text/html; charset=utf-8", page_,
+            "Cross-Origin-Opener-Policy: same-origin\r\nCross-Origin-Embedder-Policy: require-corp\r\n");
         say(v, "404 Not Found", "application/json", text("{\"error\":\"Not here\"}"));
     }
     static std::string plain(const std::string& s) {                         // %20 and its like, and + for a space

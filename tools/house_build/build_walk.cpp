@@ -43,6 +43,7 @@
 #include "house/walk_collide.h"
 #include "house/pather.h"
 #include "house/path_job.h"
+#include "house/path_sides.h"
 #include "house/playback_presented.h"
 #include "house/pose_change.h"
 #include "port_empty.h"
@@ -272,9 +273,19 @@ Scene read_scene(const HouseBuild& h) {
             int pose{};
             if (!(row >> pose) || pose <= 0) throw std::runtime_error("Invalid excavation spoil tile");
             soil_poses.emplace_back(pose, studio::machines::pose_hidden());
+        } else if (key == "map_hidden_pose") {
+            // A part that starts unseen and not solid: a machine nobody has placed yet, a lamp its law has not lit.
+            int pose{};
+            if (!(row >> pose) || pose <= 0) throw std::runtime_error("Invalid hidden pose");
+            soil_poses.emplace_back(pose, studio::machines::pose_hidden());
         } else if (key == "map_avatar_pose") {
             int slot{},pose{};
             if(!(row>>slot>>pose) || slot<0 || pose<=0)throw std::runtime_error("Invalid avatar body pose");
+            avatar_poses.push_back(pose);
+        } else if (key == "map_avatar_guest_pose") {
+            int slot{},variant{},pose{};
+            if(!(row>>slot>>variant>>pose) || slot<0 || variant<0 || pose<=0)
+                throw std::runtime_error("Invalid guest body pose");
             avatar_poses.push_back(pose);
         } else if (key == "minimum") vec(row, state.minimum);
         else if (key == "maximum") vec(row, state.maximum);
@@ -330,6 +341,11 @@ Scene read_scene(const HouseBuild& h) {
         }
         // every other scene line belongs to another machine
     }
+    // The picture counts its own moving parts, the lighting desk's knobs after the level's, and takes no shorter table.
+    if (std::ifstream picture((h.render_package.empty() ? h.package : h.render_package) / "studio-property.sdl.txt"); picture)
+        for (std::string line; std::getline(picture, line);)
+            if (std::size_t count{}; line.starts_with("poses ") && std::istringstream(line.substr(6)) >> count && count > state.poses.size())
+                state.poses.resize(count, identity);
     if (track_rows || state.poses.empty() || state.surfaces.empty() || !camera || !(fov > 0 && fov < 180) ||
         !(state.move_speed > 0) || !(scene.settings.authored_eye > 0) || scene.dll.empty() || scene.entry.empty())
         throw std::runtime_error("Incomplete walker declarations in the property scene");
@@ -430,7 +446,18 @@ void lay_walker(HouseBuild& h) {
     for(auto& rack:h.lines_of("map_compute_rack")) {
         std::string name;if(rack>>std::quoted(name)&&placed(h,name+"/Browser preview source")>=0)browser_source=name+"/Browser preview source";
     }
-    settings.keyed_live_actors=!browser_source.empty()&&h.has("map_occupancy")&&h.has("map_avatar_pose")&&h.has("map_joystick_reader")&&h.pather_installed();
+    settings.player_journeys=h.has("map_player_journeys");
+    settings.player_service=settings.player_journeys && h.has("inventory_fixed_service");
+    // A machine that claims a space of its own (house/confine_claim.h) is heard by the walker that has the pins for it.
+    for (auto& line:h.lines_of("map_chip_cable")) {
+        std::string from,out,to;
+        settings.confines=settings.confines || (line>>std::quoted(from)>>std::quoted(out)>>std::quoted(to) && to=="walker");
+    }
+    const bool browser_actors = !browser_source.empty() && h.has("map_avatar_pose") && h.has("map_joystick_reader");
+    settings.keyed_live_actors = (browser_actors || settings.player_journeys) &&
+        h.has("map_occupancy") && h.pather_installed();
+    if (settings.player_journeys && !settings.keyed_live_actors)
+        throw std::runtime_error("Player journeys need the fitted map's identity-keyed Walker and PATHER");
     if (h.pather_installed()) nav.spawn=places.at(spawn);
     for (const auto& [key, rest] : h.ordered) {
         std::istringstream row(rest);
@@ -620,16 +647,24 @@ void lay_walker(HouseBuild& h) {
     if (settings.controller) boundary_out(canvas, "walk_ai_receipt", t, port(row, Tool::ai_receipt_pin), fifo(sizeof(Tool::Receipt), 4, 4));
     boundary_out(canvas, "walk_state", t, port(row, Tool::state_pin), tensor_fifo(2, 2));
     boundary_in(canvas, "walk_edit", t, port(row, Tool::edit_pin), fifo(sizeof(Tool::Edit), 256));
-    boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
+    // A level whose own machine takes the other players' commands (map_chip_cable) has their one cable go there.
+    bool commands_taken = false;
+    for (auto& line : h.lines_of("map_chip_cable")) {
+        std::string from, out;
+        commands_taken |= bool(line >> std::quoted(from) >> std::quoted(out)) && from == "walker" && out == "player commands";
+    }
+    if (!commands_taken)
+        boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
     if (!settings.driven.empty())
         boundary_in(canvas, "curtain_seat", t, port(row, 10), fifo(sizeof(Tool::CurtainSeat), 64));
     if (h.has("map_go_to")) {
         // The connector is only the carrier's boundary traces. The same powered walker owns every contact.
-        const int fps = contacts - 3;
+        const int legacy_contacts = contacts - (settings.player_journeys ? 2 : 0) - settings.player_service - 3 * settings.confines;
+        const int fps = legacy_contacts - 3;
         boundary_out(canvas, "fps_position", t, port(row, fps), fifo(sizeof(navigation::Position), 1, 1));
         boundary_in(canvas, "fps_route", t, port(row, fps + 1), tensor_fifo(1, 0));
         boundary_out(canvas, "fps_result", t, port(row, fps + 2), fifo(sizeof(navigation::JourneyResult), 1));
-        for (int p = fps; p < contacts; ++p) {
+        for (int p = fps; p < legacy_contacts; ++p) {
             if (!nodus_headless_set_port_empty(canvas, t, port(row, p), nodus::kPortEmptySkip))
                 throw std::runtime_error("Cannot set Go To connector readiness");
         }
@@ -643,11 +678,61 @@ void lay_walker(HouseBuild& h) {
     if (h.pather_installed()) {
         nav.locate_stair_treads(settings.world.surfaces);
         nav.live_pose_backup=h.has("map_view_rack");
+        nav.player_journeys=settings.player_journeys;
+        if(nav.player_journeys) {
+            if(nav.object_archive.empty())
+                for(const auto& box:settings.world.colliders)if(!box.surface)nav.object_occluders.push_back(box);
+            std::vector<navigation::ObjectFace> grips;
+            std::set<std::size_t> present;
+            for(auto& line:h.lines_of("inventory_portable")) {
+                std::size_t item{};
+                if(!(line>>item))throw std::runtime_error("Invalid portable inventory index");
+                present.insert(item);
+            }
+            // A fixed cover already has the chassis face as its approach.
+            // Its individual fasteners each need their own physical aim.
+            if(settings.player_service)for(auto& line:h.lines_of("inventory_service")) {
+                std::size_t item{},parent{};
+                bool cover{};
+                if(!(line>>item>>parent>>cover))throw std::runtime_error("Invalid service inventory index");
+                if(!cover)present.insert(item);
+            }
+            for(auto& line:h.lines_of("inventory_output_item")) {
+                std::size_t profile{};
+                if(!(line>>profile))throw std::runtime_error("Invalid inventory output profile");
+                present.erase(profile);
+            }
+            std::size_t index{};
+            for(auto& line:h.lines_of("inventory_part")) {
+                if(!present.contains(index++))continue;
+                auto& grip=grips.emplace_back();
+                std::string label;
+                int tool{};
+                line>>std::quoted(grip.identity)>>std::quoted(label)>>grip.pose>>tool;
+                for(auto& x:grip.center)line>>x;
+                for(auto& x:grip.normal)line>>x;
+                line>>grip.radius;
+                if(!line || grip.pose<=0 || std::size_t(grip.pose)>=settings.world.poses.size())
+                    throw std::runtime_error("Invalid inventory face "+grip.identity);
+                if(h.regions.empty()) {
+                    const auto room=places.find(h.room_of(grip.identity));
+                    if(room!=places.end())grip.room=room->second;
+                }
+                grip.owner=grip.identity.substr(0,grip.identity.rfind('.'));
+            }
+            navigation::paths::install_player_sides(nav,h.regions,h.placement_bounds,std::move(grips));
+        }
         const auto card=walk_board.substr(0,walk_board.rfind('.'))+".pather";
         const int pt=h.table(canvas,card);
         h.table_class(canvas,pt,std::string("nodus.table-class.v1\nclass Pather\n")+kPowerBoardFields);
         h.power_board(canvas,pt,always_on(),{});
         const int chip=h.row(canvas,pt,"pather",saved(nav));
+        if(nav.player_journeys) {
+            h.cable("@"+card+".pather:player journey route > @"+walk_board+".walk_collide:player journey route",
+                    "bytes 8 slots 4 type abstract-tensor empty skip");
+            boundary_out(canvas,"player_journey_result",t,port(row,contacts-1-settings.player_service-3*settings.confines),
+                         fifo(sizeof(navigation::PlayerJourneyResult),8));
+        }
         if (!nodus_headless_set_module_empty_input(canvas,pt,1)) throw std::runtime_error("Cannot clock PATHER");
         h.cable("@"+walk_board+".walk_collide:"+(settings.separate_bake?"bake navigation":"navigation")+" > @"+card+".pather:walker",
                 "bytes "+std::to_string(sizeof(navigation::Position))+" slots 1 keep 1 on_change 1 empty skip");

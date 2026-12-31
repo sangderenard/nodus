@@ -442,6 +442,7 @@ add_library(nodus_tensor_core SHARED
   # generic_object: one C++ shell type any foreign class becomes, filled from
   # a transportable schema -- no per-class codegen, no SSA class table.
   src/generic_object.cpp
+  src/text_adventure.cpp
   # table_object: a stateful table's object (one per table, shared by its rows), the storage generic_object's fields
   # take. One copy, here, for the canvas and the generic object alike.
   src/table_object.cpp
@@ -830,7 +831,7 @@ target_compile_definitions(stack_fan_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRE
 add_executable(canvas_row_test tests/canvas_row_test.cpp)
 target_include_directories(canvas_row_test PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(canvas_row_test PRIVATE nodus_headless nodus_tensor_core)  # the custody case compiles the row in
+target_link_libraries(canvas_row_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})  # the custody case compiles the row in
 target_compile_features(canvas_row_test PUBLIC cxx_std_20)
 target_compile_definitions(canvas_row_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")  # its rows are built from module_library sources
 if(TARGET canvas_row)
@@ -852,6 +853,16 @@ target_link_libraries(link_canvas_test PRIVATE nodus_headless nodus_tensor_core 
 target_compile_features(link_canvas_test PUBLIC cxx_std_20)
 
 # Two plain graphs joined by a link, one looking at the other's graph (include/graph_peer.h). Run it with a work folder.
+# encapsidation_test PROGRAM REQUEST REPLY: a console table and one turn of it (tools/compile_table_console.py)
+add_executable(encapsidation_test tests/encapsidation_test.cpp)
+target_include_directories(encapsidation_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(encapsidation_test PRIVATE ${NODUS_LINK_LIBS})
+target_compile_features(encapsidation_test PUBLIC cxx_std_20)
+add_executable(instance_policy_test tests/instance_policy_test.cpp)
+target_include_directories(instance_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(instance_policy_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(instance_policy_test PUBLIC cxx_std_20)
+add_test(NAME instance_policy_test COMMAND instance_policy_test .)
 add_executable(graph_peer_test tests/graph_peer_test.cpp)
 target_include_directories(graph_peer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(graph_peer_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
@@ -1022,6 +1033,15 @@ target_compile_features(row_process_test PUBLIC cxx_std_20)
 target_compile_definitions(row_process_test PRIVATE NOMINMAX)
 add_dependencies(row_process_test apart_row nodus_row_host)
 add_test(NAME row_process_test COMMAND row_process_test ${CMAKE_CURRENT_BINARY_DIR}/row-process $<TARGET_FILE:apart_row>)
+
+# A table as a console program that slows, ends when idle and is started by input (include/row_capsule.h).
+add_executable(row_capsule_test tests/row_capsule_test.cpp)
+target_include_directories(row_capsule_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(row_capsule_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(row_capsule_test PUBLIC cxx_std_20)
+target_compile_definitions(row_capsule_test PRIVATE NOMINMAX)
+add_dependencies(row_capsule_test apart_row nodus_row_host)
+add_test(NAME row_capsule_test COMMAND row_capsule_test ${CMAKE_CURRENT_BINARY_DIR}/row-capsule $<TARGET_FILE:apart_row>)
 
 # A table that runs on any input also runs when an output that refused its work has room (include/port_empty.h).
 add_library(keep_row SHARED EXCLUDE_FROM_ALL tests/fixtures/keep_row.cpp)
@@ -2151,6 +2171,12 @@ add_executable(test_edge_backend_coordination
 target_link_libraries(test_edge_backend_coordination PRIVATE canvas_tables_static)
 add_test(NAME edge_backend_coordination_test COMMAND test_edge_backend_coordination)
 
+add_executable(test_edge_tensor_fifo_peek
+  tests/edge_tensor_fifo_peek_test.cpp
+)
+target_link_libraries(test_edge_tensor_fifo_peek PRIVATE canvas_tables_static)
+add_test(NAME edge_tensor_fifo_peek_test COMMAND test_edge_tensor_fifo_peek)
+
 add_executable(test_meta_edge_snapshot_wrapper
   tests/meta_edge_snapshot_wrapper_test.cpp
 )
@@ -2669,6 +2695,50 @@ target_link_libraries(test_generic_object PRIVATE nodus_tensor_core)
 target_compile_features(test_generic_object PRIVATE cxx_std_20)
 add_test(NAME generic_object_test COMMAND test_generic_object)
 
+add_executable(text_adventure_test tests/text_adventure_test.cpp)
+target_link_libraries(text_adventure_test PRIVATE nodus_tensor_core)
+target_compile_features(text_adventure_test PRIVATE cxx_std_20)
+add_test(NAME text_adventure_test COMMAND text_adventure_test)
+
+target_sources(text_adventure_io PRIVATE src/text_adventure.cpp)
+target_compile_features(text_adventure_io PRIVATE cxx_std_20)
+target_compile_definitions(text_adventure_io PRIVATE NOMINMAX)
+
+add_executable(text_adventure_menu_test tests/text_adventure_menu_test.cpp
+  module_library/source/tools/text_adventure_io.cpp module_library/source/tools/house/house_map.cpp
+  module_library/source/tools/house/walk_world.cpp module_library/source/tools/house/object_store.cpp)
+target_include_directories(text_adventure_menu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(text_adventure_menu_test PRIVATE nodus_tensor_core)
+target_compile_features(text_adventure_menu_test PRIVATE cxx_std_20)
+target_compile_definitions(text_adventure_menu_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME text_adventure_menu_test COMMAND text_adventure_menu_test)
+
+add_executable(walk_confine_test tests/walk_confine_test.cpp
+  module_library/source/tools/house/signal_relays.cpp module_library/source/tools/house/walk_world.cpp)
+target_include_directories(walk_confine_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(walk_confine_test PRIVATE nodus_tensor_core)
+target_compile_features(walk_confine_test PRIVATE cxx_std_20)
+target_compile_definitions(walk_confine_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME walk_confine_test COMMAND walk_confine_test)
+
+add_executable(field_tensors_test tests/field_tensors_test.cpp
+  module_library/source/tools/house/chip_rows.cpp)
+target_include_directories(field_tensors_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(field_tensors_test PRIVATE nodus_tensor_core)
+target_compile_features(field_tensors_test PRIVATE cxx_std_20)
+target_compile_definitions(field_tensors_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME field_tensors_test COMMAND field_tensors_test)
+
+add_executable(nodus_text_adventure_lay tools/text_adventure_lay.cpp src/frame_tensor_packet_tool.cpp
+  module_library/source/tools/house/walk_world.cpp)
+target_include_directories(nodus_text_adventure_lay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(nodus_text_adventure_lay PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(nodus_text_adventure_lay PRIVATE cxx_std_20)
+target_compile_definitions(nodus_text_adventure_lay PRIVATE NOMINMAX)
+
 # A frontend-emitted GraphIR script executed through the registered
 # abstract_tensor tool vocabulary, checked against source-ecosystem values.
 add_executable(tensor_graph_execute
@@ -2743,6 +2813,7 @@ set(NODUS_TEST_TARGETS
   test_thread_manager
   test_frame_serialization
   test_edge_backend_coordination
+  test_edge_tensor_fifo_peek
   test_meta_edge_snapshot_wrapper
   test_mem_backend_manifest
   test_tensor_backend_smoke

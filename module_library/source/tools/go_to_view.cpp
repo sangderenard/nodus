@@ -2,15 +2,18 @@
 #include "house/go_to_view.h"
 #include "house/pixel_canvas.h"
 #include "nodus_shell_contract.h"
+#include "text_adventure.h"
 #include <chrono>
 #include <optional>
 
 namespace studio::machines {
 namespace {
 using namespace navigation;
+using nodus::oop::TextAdventureOrder;
+using nodus::oop::TextAdventureReply;
 class GoToView final : public ITool {
     enum Pin { input, info, wheel, picture, pointer, reply, input_out, info_out,
-               wheel_out, picture_out, pointer_out, selection, link, pins };
+               wheel_out, picture_out, pointer_out, selection, link, text_order, text_reply, pins };
     static constexpr int go=10, enter=40, escape=41, backspace=42, tab=43, space=44, down=81, up=82;
     GoToViewSettings settings_;
     NodusShellInputV2 before_{};
@@ -21,6 +24,9 @@ class GoToView final : public ITool {
     std::size_t selected_{};
     int width_{1280}, height_{720};
     bool connected_{}, open_{}, objects_{}, dirty_{}, release_{};
+    std::optional<TextAdventureOrder> text_request_;
+    std::string transcript_;
+    std::uint64_t text_ticket_{}, text_active_{};
 
     void release_picture(std::uint64_t& frame) {
         if (frame) nodus_tensor_destroy(frame);
@@ -91,6 +97,99 @@ class GoToView final : public ITool {
         return c.frame();
     }
 
+    std::uint64_t draw_terminal() const {
+        PixelCanvas c(width_, height_);
+        constexpr PixelColor bg{12,20,24}, text{226,236,233}, accent{105,217,208};
+        c.clear(bg);
+        c.text(24,18,"GO TO / TEXT ADVENTURE",3,accent);
+        const auto columns = static_cast<size_t>(std::max(1,(width_-48)/13));
+        std::vector<std::string> lines(1);
+        for (unsigned char ch : transcript_) {
+            if (ch == '\r') continue;
+            if (ch == '\n') { lines.emplace_back(); continue; }
+            if (lines.back().size() == columns) lines.emplace_back();
+            lines.back() += ch >= 32 && ch <= 126 ? char(ch) : '?';
+        }
+        const auto rows = static_cast<size_t>(std::max(1,(height_-122)/19));
+        const auto first = lines.size() > rows ? lines.size() - rows : 0;
+        for (size_t index = first; index < lines.size(); ++index)
+            c.text(24,70.f+19.f*float(index-first),lines[index],2,text);
+        const auto tail = query_.size() > columns - 1 ? query_.substr(query_.size() - (columns - 1)) : query_;
+        c.text(24,float(height_-38),connected_ ? "> "+tail : "Text adventure link unavailable",2,accent);
+        return c.frame();
+    }
+
+    void terminal_input(const NodusShellInputV2& event) {
+        const auto press = [&](int key) { return held(event,key) && !held(before_,key); };
+        if (press(backspace) && !query_.empty()) { query_.pop_back(); dirty_ = true; }
+        if (press(escape)) { query_.clear(); dirty_ = true; }
+        if (press(enter) && !query_.empty() && !text_request_ && !text_active_ && connected_) {
+            text_request_.emplace();
+            text_request_->ticket = ++text_ticket_;
+            std::copy(query_.begin(),query_.end(),text_request_->command.begin());
+            transcript_ += "\n> "+query_+"\n";
+            query_.clear();
+            dirty_ = true;
+        }
+        const auto add = [&](int key,char value) {
+            if (press(key) && query_.size() + 1 < nodus::oop::text_adventure_command_bytes) {
+                query_ += value;
+                dirty_ = true;
+            }
+        };
+        for (int key=4;key<=29;++key) add(key,char('a'+key-4));
+        for (int key=30;key<=39;++key) add(key,char('0'+(key-29)%10));
+        add(space,' '); add(45,'-'); add(54,','); add(55,'.'); add(56,'/');
+        before_=event;
+    }
+
+    void terminal(const ToolRowPortAccess& p) {
+        const auto take = [&](int pin, auto& value) {
+            std::size_t bytes{};
+            return p.consume(p.host,pin,&value,sizeof(value),&bytes) && bytes==sizeof(value);
+        };
+        for (std::int32_t state{};take(link,state);) {
+            connected_=state!=0;
+            text_active_=0;
+            text_request_.reset();
+            if (connected_) {
+                text_request_.emplace();
+                text_request_->ticket=++text_ticket_;
+                std::copy_n("look",4,text_request_->command.begin());
+            }
+            dirty_=true;
+        }
+        for (NodusShellDisplayInfo i{};take(info,i);) {
+            width_=int(std::clamp(i.width,320u,3840u));
+            height_=int(std::clamp(i.height,240u,2160u));
+            dirty_=true;
+        }
+        for (NodusShellInputV2 event{};take(input,event);) terminal_input(event);
+        if (text_request_ && p.can_publish(p.host,text_order,1) &&
+            p.publish(p.host,text_order,&*text_request_,sizeof(TextAdventureOrder))) {
+            text_active_=text_request_->ticket;
+            text_request_.reset();
+        }
+        for (TextAdventureReply result;take(text_reply,result);) {
+            const auto progress=nodus::oop::text_adventure_progress;
+            if (!text_active_ || (result.ticket & ~progress)!=text_active_) continue;
+            if (!(result.ticket & progress)) text_active_=0;
+            transcript_.append(result.paragraph.begin(),std::find(result.paragraph.begin(),result.paragraph.end(),'\0'));
+            transcript_+='\n';
+            constexpr std::size_t max_chars=32768;
+            if (transcript_.size()>max_chars) transcript_.erase(0,transcript_.size()-max_chars);
+            dirty_=true;
+        }
+        if (dirty_ || (!frame_ && !terminal_drawn_)) {
+            release_picture(frame_);
+            frame_=draw_terminal();
+            dirty_=false;
+            terminal_drawn_=true;
+        }
+        if (frame_ && p.can_publish(p.host,picture_out,1) && p.publish(p.host,picture_out,&frame_,sizeof(frame_))) frame_=0;
+    }
+    bool terminal_drawn_{};
+
 public:
     ~GoToView() override { shutdown(); }
     const char* id_cstr() const noexcept override { return "go_to_view"; }
@@ -104,12 +203,13 @@ public:
     int32_t row_port_count() const override { return pins; }
     ToolRowPort row_port(int32_t pin) const override {
         static constexpr const char* names[pins]{"input","info","wheel","picture","pointer","status",
-            "input out","info out","wheel out","picture out","pointer out","select","link"};
+            "input out","info out","wheel out","picture out","pointer out","select","link","text order","text reply"};
         static constexpr std::uint32_t sizes[pins]{sizeof(NodusShellInputV2),sizeof(NodusShellDisplayInfo),8,8,
             sizeof(NodusShellPointer),sizeof(JourneyResult),sizeof(NodusShellInputV2),sizeof(NodusShellDisplayInfo),
-            8,8,sizeof(NodusShellPointer),sizeof(FpsDestination),4};
+            8,8,sizeof(NodusShellPointer),sizeof(FpsDestination),4,sizeof(TextAdventureOrder),sizeof(TextAdventureReply)};
         if (pin<0 || pin>=pins) return {};
-        const bool out=pin>=input_out && pin<=selection;
+        const bool out=(pin>=input_out && pin<=selection) || pin==text_order;
+        if (pin>=text_order) return {out?ToolPortKind::Return:ToolPortKind::Argument,out?1.f:0.f,.95f,names[pin],sizes[pin]};
         return {out?ToolPortKind::Return:ToolPortKind::Argument,out?1.f:0.f,
             .10f+.12f*float(out?pin-input_out:pin==link?6:pin),names[pin],sizes[pin]};
     }
@@ -117,6 +217,10 @@ public:
         context.succeeded=true;
         if (!context.row_ports) return;
         const auto& p=*context.row_ports;
+        if (p.connected && p.connected(p.host,text_order)) {
+            terminal(p);
+            return;
+        }
         const auto can=[&](int pin) {return p.can_publish(p.host,pin,1)!=0;};
         const auto take=[&](int pin,auto& record) {
             std::size_t bytes{};

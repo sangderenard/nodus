@@ -16,6 +16,7 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include "fused_state.h"
 #include <winsock2.h>
 #include <windows.h>
 #undef near
@@ -71,9 +72,9 @@ struct Plan {
     const Object* objects;                                                // one per table
     const Gate* gates = nullptr; int32_t gate_count = 0;
     const int32_t* keeps = nullptr;                                       // one per table: it keeps its stack from run to run
+    bool python_callout = false, gpu_work = false;
 };
 
-constexpr uint64_t kStateMagic = 0x3144455355460001ull;
 constexpr uint64_t kObjectsMagic = 0x314a424f44455355ull;                 // after the rows' settings: the tables' objects
 constexpr uint64_t kMembersMagic = 0x314d454d44455355ull;                 // then which tables these were: kept, not read here
 constexpr uint64_t kWaitingMagic = 0x3154494157455355ull;                 // then what waits in the cables inside
@@ -86,6 +87,10 @@ public:
     explicit FusedRow(const Plan& p) : p_(p) {}
     const char* id_cstr() const noexcept override { return p_.id; }
     const char* name_cstr() const noexcept override { return p_.name; }
+    ToolCaps caps() const override {
+        return (p_.python_callout ? ToolCaps::PythonCallout : ToolCaps::None) |
+               (p_.gpu_work ? ToolCaps::GpuWork : ToolCaps::None);
+    }
     void initialize(const ToolInitContext& ctx) override {
         if (!rows_.empty()) return;
         (void)ctx;
@@ -204,12 +209,17 @@ public:
             for (uint64_t i = 0; i < n; ++i) if (!out.write(q.at.data() + size_t((q.first + i) % q.room) * cable.bytes, cable.bytes)) return false;
             if (over && n) q.held = 0;
         }
-        return true;
+        uint64_t last[2] = {kUnsavedMagic, 0};
+        const bool carried = std::exchange(whole_state_, false) && carry(out);
+        for (size_t c = 0; c < queues_.size(); ++c) if (p_.cables[c].port < 0 && p_.cables[c].carries && !(carried && p_.cables[c].carries == 1)) last[1] += queues_[c].held;
+        for (size_t t = 0; p_.keeps && t < frames_.size(); ++t) last[1] += p_.keeps[t] && frames_[t].byte_count ? 1 : 0;
+        return out.write(last, sizeof(last));
     }
     bool deserialize(InputArchive& in) override {
         uint64_t head[2] = {};
         if (!in.read(head, sizeof(head))) return false;
         if (head[0] == kHandOverMagic) { hand_over_ = true; return true; }
+        if (head[0] == kWholeMagic) { whole_state_ = true; return true; }
         if (head[0] != kStateMagic || head[1] != rows_.size()) return false;
         for (size_t i = 0; i < rows_.size(); ++i) {
             uint64_t n = 0;
@@ -246,7 +256,7 @@ public:
             packet.resize(p_.cables[c].bytes);
             for (uint64_t i = 0; i < n; ++i) if (!in.read(packet.data(), packet.size()) || !push(int32_t(c), packet.data())) return false;
         }
-        return true;
+        return in.read(next, sizeof(next)) && next[0] == kCarriedMagic ? bring(in, next[1]) : true;
     }
 
     void execute_stack(ToolStackContext& ctx) override {
@@ -269,6 +279,67 @@ public:
     }
 
 private:
+    // The tensors waiting in the cables inside, each once however many cables it waits in: what they are and what is in
+    // them, then the places in each cable. False with nothing written when there is too much of it or one cannot be read.
+    bool carry(OutputArchive& out) const {
+        std::vector<uint64_t> ids;
+        std::vector<uint8_t> all, places;
+        const auto put = [](std::vector<uint8_t>& to, const void* at, size_t n) { const auto* b = static_cast<const uint8_t*>(at); to.insert(to.end(), b, b + n); };
+        for (size_t c = 0; c < queues_.size(); ++c) {
+            const Cable& cable = p_.cables[c];
+            const auto& q = queues_[c];
+            const uint64_t n = cable.port < 0 && cable.carries == 1 ? q.held : 0;
+            put(places, &n, sizeof(n));
+            for (uint64_t i = 0; i < n; ++i) {
+                uint64_t id = 0;
+                std::memcpy(&id, q.at.data() + size_t((q.first + i) % q.room) * cable.bytes, sizeof(id));
+                uint64_t at = uint64_t(std::find(ids.begin(), ids.end(), id) - ids.begin());
+                if (at == ids.size()) {
+                    NodusTensorDesc d{};
+                    void* data = nullptr;
+                    uint64_t bytes = 0;
+                    if (nodus_tensor_describe(id, &d) != NODUS_OK || nodus_tensor_map(id, &data, &bytes) != NODUS_OK) return false;
+                    const bool fits = all.size() + bytes <= kMostCarried;
+                    if (fits) { put(all, &d.dtype, sizeof(d.dtype)); put(all, &d.rank, sizeof(d.rank)); put(all, d.shape, d.rank * sizeof(uint64_t)); put(all, &bytes, sizeof(bytes)); put(all, data, size_t(bytes)); }
+                    nodus_tensor_unmap(id);
+                    if (!fits) return false;
+                    ids.push_back(id);
+                }
+                put(places, &at, sizeof(at));
+            }
+        }
+        const uint64_t head[2] = {kCarriedMagic, ids.size()};
+        return out.write(head, sizeof(head)) && (all.empty() || out.write(all.data(), all.size())) && out.write(places.data(), places.size());
+    }
+    bool bring(InputArchive& in, uint64_t count) {
+        std::vector<uint64_t> ids;
+        std::vector<uint8_t> data;
+        const auto all = [&]() -> bool {
+            for (uint64_t i = 0; i < count; ++i) {
+                NodusTensorDesc d{};
+                uint64_t bytes = 0;
+                if (!in.read(&d.dtype, sizeof(d.dtype)) || !in.read(&d.rank, sizeof(d.rank)) || d.rank > sizeof(d.shape) / sizeof(d.shape[0]) ||
+                    (d.rank && !in.read(d.shape, d.rank * sizeof(uint64_t))) || !in.read(&bytes, sizeof(bytes)) || bytes > kMostCarried) return false;
+                data.resize(size_t(bytes));
+                if (bytes && !in.read(data.data(), data.size())) return false;
+                ids.push_back(nodus_tensor_create(d.dtype, d.rank, d.shape));
+                if (!ids.back() || (bytes && nodus_tensor_write(ids.back(), 0, data.data(), bytes) != int64_t(bytes))) return false;
+            }
+            return true;
+        };
+        std::vector<uint8_t> placed(size_t(count), 0);
+        bool good = all();
+        for (size_t c = 0; good && c < queues_.size(); ++c) {
+            uint64_t n = 0;
+            good = in.read(&n, sizeof(n)) && (!n || (p_.cables[c].carries == 1 && n <= p_.cables[c].slots));
+            for (uint64_t i = 0, at = 0; good && i < n; ++i) {
+                good = in.read(&at, sizeof(at)) && at < ids.size() && push(int32_t(c), &ids[size_t(at)]);
+                if (good) placed[size_t(at)] = 1;
+            }
+        }
+        for (size_t i = 0; i < ids.size(); ++i) if (!placed[i]) nodus_tensor_destroy(ids[i]);
+        return good;
+    }
     void make_row(int32_t i) {
         const Row& r = p_.rows[i];
         auto& made = rows_[size_t(i)];
@@ -563,7 +634,7 @@ private:
     bool settled_ = false;                                                // every row that can be is here
     std::vector<Pins> pins_;
     mutable std::vector<Queue> queues_;                                   // emptied by a hand-over
-    mutable bool hand_over_ = false;
+    mutable bool hand_over_ = false, whole_state_ = false;
     std::vector<uint8_t> members_;
     std::vector<int32_t> reader_, table_of_;                              // the table that reads each cable; each row's table
     std::vector<uint8_t> has_returns_, whole_, refused_;                  // by table: a Returns row; every row is here; an Output refused in its last run

@@ -1,11 +1,15 @@
 // Game I/O relays and terrain fibers. Machine code: compiled with STUDIO_MACHINE_ROW, so no shell header opens here.
 #include "signal_relays.h"
+#include "confine_claim.h"
 
 #include "row_settings.h"
 #include "tool_api.h"
+#include "walk_world.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -29,15 +33,20 @@ public:
         SignalRelay c;
         if (!house::open_settings(r, house::magic("HSRL"), 1) ||
             !r(c.kind)(c.in_bytes)(c.out_bytes)(c.header_bytes)(c.popup_kind)(c.popup_none)(c.resident_capable).ok ||
-            c.kind > SignalRelay::ai_route || c.in_bytes > (1u<<20) || c.out_bytes > (1u<<20) ||
-            c.popup_none >= 32 || (c.kind != SignalRelay::pass && c.in_bytes == 0))
+            c.kind > SignalRelay::player_seat || c.in_bytes > (1u<<20) || c.out_bytes > (1u<<20) ||
+            c.popup_none >= 32 || (c.kind != SignalRelay::pass && c.in_bytes == 0) ||
+            (c.kind == SignalRelay::player_seat && (c.in_bytes != sizeof(PlayerCommand) || c.out_bytes != sizeof(WalkOrder))))
             return false;
         c_ = c;
         pending_.clear();
+        look_=walk_={};
+        use_=false;
         return true;
     }
-    int32_t row_port_count() const override { return c_.kind==SignalRelay::ai_route ? 3 : 2; }
+    int32_t row_port_count() const override { return c_.kind==SignalRelay::player_seat ? 5 : c_.kind==SignalRelay::ai_route ? 3 : 2; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==4) return {ToolPortKind::Argument,0.f,.3f,"reins",8};
+        if (pin==3) return {ToolPortKind::Argument,0.f,.1f,"seat receipts",sizeof(WalkReceipt)};
         if (pin==2) return {ToolPortKind::Argument,0.f,.9f,"receivers swapped",1};
         return {pin?ToolPortKind::Return:ToolPortKind::Argument,float(pin),.5f,pin?"event out":"event in",
                 pin?c_.out_bytes:c_.in_bytes};
@@ -47,8 +56,12 @@ public:
         if (!context.row_ports) return;
         const auto& port=*context.row_ports;
         std::size_t used{};
-        for (std::uint8_t swap{}; c_.kind==SignalRelay::ai_route && port.consume(port.host,2,&swap,1,&used);)
+        for (std::uint8_t swap{}; c_.kind>=SignalRelay::ai_route && port.consume(port.host,2,&swap,1,&used);)
             if (used==1) swapped_=swap!=0;
+        if (c_.kind==SignalRelay::player_seat) {
+            seat(port);
+            return;
+        }
         if (!port.can_publish(port.host,1,1)) return;
         if (pending_.empty()) {
             std::vector<unsigned char> in(c_.in_bytes);
@@ -71,9 +84,61 @@ public:
         if (port.publish(port.host,1,pending_.data(),pending_.size())) pending_.clear();
     }
 private:
+    // One of each kind waits: turns add up, and a step that has to wait grows by the next, so a slow reader never falls behind.
+    void seat(const ToolRowPortAccess& port) {
+        std::size_t used{};
+        for (WalkReceipt told{}; port.consume(port.host,3,&told,sizeof(told),&used);) {}
+        // What the body has to walk with, 0 to 1; how taut the lead it hangs on is, and which way it is taut; where the body faces.
+        for (std::uint64_t handle{}; port.consume(port.host,4,&handle,sizeof(handle),&used);)
+            if (used==sizeof(handle) && handle)
+                if (const auto told=claim_numbers(handle); told.size()==reins_.size() &&
+                    std::ranges::all_of(told,[](double v) { return std::isfinite(v); })) std::ranges::copy(told,reins_.begin());
+        for (PlayerCommand told{}; port.consume(port.host,0,&told,sizeof(told),&used);) {
+            if (used!=sizeof(told) || !swapped_) continue;
+            const auto& p=told.command.parameters;
+            if (told.command.operation==WalkOperation::look) {
+                look_.parameters[0]+=p[0];
+                look_.parameters[1]+=p[1];
+                look_.operation=WalkOperation::look;
+            } else if (told.command.operation==WalkOperation::use) use_=true;
+            else if (told.command.operation==WalkOperation::walk) {
+                const auto waited=walk_.operation==WalkOperation::walk?walk_.parameters[0]:0.;
+                walk_=told.command;
+                walk_.parameters[0]=std::min(waited+p[0],.1);
+            }
+        }
+        if (!swapped_) {
+            look_=walk_={};
+            use_=false;
+        }
+        const auto send=[&](const WalkCommand& command) {
+            const WalkOrder order{ticket_+1,command};
+            if (!port.can_publish(port.host,1,1) || !port.publish(port.host,1,&order,sizeof(order))) return false;
+            ++ticket_;
+            return true;
+        };
+        if (look_.operation==WalkOperation::look && send(look_)) look_={};
+        if (use_ && look_.operation!=WalkOperation::look && send({WalkOperation::use})) use_=false;
+        if (walk_.operation==WalkOperation::walk && send(held(walk_))) walk_={};
+    }
+    // A step as the reins let it be taken.
+    WalkCommand held(WalkCommand step) const {
+        const auto& [power,taut,out_x,out_z,face_x,face_z]=reins_;
+        auto& p=step.parameters;
+        const double outward=(p[1]*face_x-p[2]*face_z)*out_x+(p[1]*face_z+p[2]*face_x)*out_z;
+        if (outward>0. && taut>0.) {
+            p[1]-=taut*outward*(face_x*out_x+face_z*out_z);
+            p[2]-=taut*outward*(face_x*out_z-face_z*out_x);
+        }
+        p[0]*=std::clamp(power,0.,1.);
+        return step;
+    }
     SignalRelay c_{};
+    std::array<double,6> reins_{1.,0.,0.,0.,1.,0.};
     std::vector<unsigned char> pending_;
-    bool swapped_{};
+    bool swapped_{}, use_{};
+    WalkCommand look_{}, walk_{};
+    std::int64_t ticket_{};
 };
 
 class Terrain final : public ITool {

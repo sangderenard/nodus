@@ -9,6 +9,7 @@
 // a ROW_STATE record) and loaded into a third graph, whose restored canvas row carries values again.
 //
 //   canvas_row_test <path to the canvas_row plugin library>
+#include "nodus_link.h"
 #include "canvas_abi.h"
 #include "nodus_headless_abi.h"
 #include "headless_rows.h"
@@ -20,6 +21,7 @@
 #define NODUS_PLUGIN_SOURCE_NAME canvas_row_test_source
 #include "../module_library/source/tools/canvas_row.cpp"
 #include "graph_policy.h"
+#include "nodus_graph_dump.h"
 #include <array>
 #include <thread>
 
@@ -33,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <numeric>
 #include <string>
 #include <chrono>
 #include <thread>
@@ -100,6 +103,7 @@ std::vector<uint8_t> child_canvas_state(const std::filesystem::path& dir, int32_
     const int32_t root = nodus_headless_canvas_root_module(child);
     const int32_t pass = pass_table(child, "pass");
     CHECK(in >= 0 && out >= 0 && root >= 0 && pass >= 0);
+    if (tensors) CHECK(nodus_headless_set_module_stack_contract(child, pass, 1));
     CHECK(edge(child, root, in, pass, 0, slots, tensors));
     CHECK(edge(child, pass, 1, root, out, slots, tensors));
     CHECK(nodus_headless_set_module_exec_mode(child, pass, exec_mode));
@@ -1130,6 +1134,200 @@ void stack_tree_wire_case(const char* canvas_id, const std::filesystem::path& di
     std::printf("stack tree wire: single delivery in both copy orders, idle wait, trash returned\n");
 }
 
+void supercanvas_network_case(const std::filesystem::path& dir) {
+    // Each real child separates local submissions from the addressed deliveries it receives.
+    const auto program = dir / "network-member.canvas";
+    auto* source = nodus_headless_create();
+    for (const auto& [input, output] : {std::pair{"submit", "send"}, std::pair{"receive", "result"}}) {
+        const int32_t in = nodus_headless_declare_canvas_port(source, input, kCanvasPortIn, 1);
+        const int32_t out = nodus_headless_declare_canvas_port(source, output, kCanvasPortOut, 1);
+        const int32_t root = nodus_headless_canvas_root_module(source), pass = pass_table(source, input);
+        CHECK(in >= 0 && out >= 0 && root >= 0 && pass >= 0);
+        CHECK(nodus_headless_set_module_stack_contract(source, pass, 1));
+        CHECK(edge(source, root, in, pass, 0, 8, true));
+        CHECK(edge(source, pass, 1, root, out, 8, true));
+    }
+    CHECK(nodus_headless_save_file(source, program.string().c_str()));
+    nodus_headless_destroy(source);
+
+    auto* remote = nodus_headless_create();
+    auto* top = nodus_headless_create();
+    char why[256]{};
+    CHECK(nodus_headless_load_supercanvas(top, program.string().c_str(), 2, 0, why, sizeof(why)));
+    CHECK(nodus_headless_load_supercanvas(remote, program.string().c_str(), 2, 0, why, sizeof(why)));
+    const int decoy = add_module(top, "link decoy bulk send");
+    CHECK(decoy >= 0 && !nodus_headless_supercanvas_link(top, 0, "send", "decoy", 8));
+
+    using namespace nodus::link;
+    Key key{};
+    random_bytes(key.data(), key.size());
+    const auto port = nodus_headless_register_link_host(remote, "stack-peer", "stack-peer", 0, key.data(), 0);
+    CHECK(port > 0 && nodus_headless_compose_link_tables(remote, "stack-peer", 0));
+    const auto id = new_link_id();
+    const auto now = uint64_t(std::time(nullptr));
+    const auto ticket = [&](Channel lane) {
+        return sign_ticket(make_ticket(lane, Role::Dialer, id, "stack-peer", 7, now, ListenerConfig{}.max_ticket_life), key);
+    };
+    const auto control = ticket(Channel::Control), bulk = ticket(Channel::Bulk);
+    CHECK(nodus_headless_register_link_dialer(top, "stack-dial", "127.0.0.1", uint16_t(port), "stack-peer",
+                                              control.data(), bulk.data(), 5000, 0));
+    CHECK(nodus_headless_compose_link_tables(top, "stack-dial", 0));
+    const NodusSupercanvasLobe left[]{{0, "send", "receive", 11, 22}, {1, "send", "receive", 12, 21}};
+    const NodusSupercanvasLobe right[]{{0, "send", "receive", 21, 12}, {1, "send", "receive", 22, 11}};
+    CHECK(!nodus_headless_supercanvas_trunk(top, "stack-peer", left, 2, 8));
+    CHECK(nodus_headless_supercanvas_trunk(top, "stack-dial", left, 2, 8));
+    CHECK(nodus_headless_supercanvas_trunk(remote, "stack-peer", right, 2, 8));
+    CHECK(!nodus_headless_supercanvas_trunk(top, "stack-dial", left, 2, 8));
+    CHECK(!nodus_headless_supercanvas_link(top, 0, "send", "stack-dial", 8));
+    CHECK(nodus_headless_wire_count(top) == 6 && nodus_headless_wire_count(remote) == 6);
+
+    const auto page = dir / "stack-topology.html", peer_page = dir / "stack-peer-topology.html";
+    CHECK(nodus_headless_graph_report_begin(top, page.string().c_str(), "stack-top", "Stack top"));
+    CHECK(nodus_headless_graph_report_begin(remote, peer_page.string().c_str(), "stack-peer", "Stack peer"));
+
+    const auto turn = [&] {
+        nodus_headless_step(top, 1. / 60.);
+        nodus_headless_step(remote, 1. / 60.);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    };
+    uint64_t counts[16]{};
+    int32_t state = 0;
+    const auto handshake = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    do {
+        turn();
+        CHECK(nodus_headless_link_report("stack-dial", &state, counts));
+    } while (state != 1 && std::chrono::steady_clock::now() < handshake);
+    CHECK(state == 1);
+    CHECK(nodus_headless_meter_edges(top, 20000, "stack-link-test"));
+    turn();
+    NodusHeadlessGraph* members[]{nodus_headless_row_canvas(top, 0, 0), nodus_headless_row_canvas(top, 1, 0),
+        nodus_headless_row_canvas(remote, 0, 0), nodus_headless_row_canvas(remote, 1, 0)};
+    const uint8_t sent[]{11, 12, 21, 22}, expected[]{22, 21, 12, 11};
+    const uint64_t shape[]{1};
+    for (int32_t i = 0; i < 4; ++i) {
+        const uint64_t handle = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+        CHECK(nodus_tensor_write(handle, 0, &sent[i], 1) == 1);
+        CHECK(nodus_headless_canvas_port_publish(members[i], "submit", &handle, sizeof(handle)));
+    }
+    int32_t deliveries[4]{};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(8);
+    while (std::chrono::steady_clock::now() < deadline &&
+           std::accumulate(std::begin(deliveries), std::end(deliveries), 0) < 4) {
+        turn();
+        for (int32_t i = 0; i < 4; ++i) {
+            uint64_t arrived = 0;
+            size_t size = 0;
+            if (!nodus_headless_canvas_port_consume(members[i], "result", &arrived, sizeof(arrived), &size) || !arrived) continue;
+            uint8_t value = 0;
+            CHECK(size == sizeof(arrived) && nodus_tensor_read(arrived, 0, &value, 1) == 1 && value == expected[i]);
+            ++deliveries[i];
+            nodus_tensor_destroy(arrived);
+        }
+    }
+    for (const int count : deliveries) CHECK(count == 1);
+    CHECK(nodus_headless_link_report("stack-dial", &state, counts) && state == 1 && counts[6] == 2 && counts[7] == 2);
+    CHECK(nodus_headless_link_report("stack-peer", &state, counts) && state == 1 && counts[6] == 2 && counts[7] == 2);
+    CHECK(nodus_headless_graph_report_finish(top, 1));
+    CHECK(nodus_headless_graph_report_finish(remote, 1));
+    std::string connection;
+    for (const uint8_t n : id) {
+        constexpr char hex[] = "0123456789abcdef";
+        connection.push_back(hex[n >> 4]);
+        connection.push_back(hex[n & 15]);
+    }
+    for (const auto& report : {page, peer_page}) {
+        const auto bytes = read_file(report);
+        const std::string text(bytes.begin(), bytes.end());
+        CHECK(text.find("\"connection\":\"" + connection + "\"") != std::string::npos);
+    }
+    nodus_headless_destroy(top);
+    nodus_headless_destroy(remote);
+    if (!failures) std::puts("supercanvas network: two addressed lobes each way through one registered TCP bulk link");
+}
+
+void supercanvas_case(const std::string& row_id, const std::filesystem::path& dir) {
+    child_canvas_state(dir, -1);
+    const auto program = dir / "child_0_8.nodus.txt", saved = dir / "stack.canvas";
+    const auto fifo = float_fifo();
+    const auto original = read_file(program);
+
+    const auto verify = [&](NodusHeadlessGraph* top, int wire_count) {
+        CHECK(nodus_headless_get_module_count(top) == 3);
+        int32_t policy = -1;
+        CHECK(nodus_headless_get_module_exec_mode(top, 0, &policy) && policy == 0);
+        CHECK(nodus_headless_get_module_exec_mode(top, 1, &policy) && policy == 1);
+        auto* left = nodus_headless_row_canvas(top, 0, 0);
+        auto* right = nodus_headless_row_canvas(top, 1, 0);
+        auto* idle = nodus_headless_row_canvas(top, 2, 0);
+        CHECK(left && right && idle && left != right && left != idle && idle != right);
+        if (!left || !right || !idle) return;
+        CHECK(nodus_headless_canvas_parent(left, nullptr, nullptr) == top);
+        CHECK(nodus_headless_canvas_parent(right, nullptr, nullptr) == top);
+        if (!wire_count) {
+            char why[256]{};
+            const int wire = nodus_headless_connect_across(top, 0, kRowPortBase + 1, top, 1, kRowPortBase,
+                                                          "sibling", &fifo, why, sizeof(why));
+            if (wire < 0) std::fprintf(stderr, "%s\n", why);
+            CHECK(wire >= 0);
+        }
+        CHECK(nodus_headless_wire_count(top) == 1);
+        const float expected = 42.25f;
+        CHECK(nodus_headless_canvas_port_publish(left, "in", &expected, sizeof(expected)));
+        float result = 0.0f;
+        size_t bytes = 0;
+        bool arrived = false;
+        for (int i = 0; i < 32 && !arrived; ++i) {
+            nodus_headless_step(top, 1.0 / 60.0);
+            while (nodus_headless_canvas_port_consume(right, "out", &result, sizeof(result), &bytes) && bytes) {
+                CHECK(bytes == sizeof(result));
+                if (result == expected) arrived = true;
+                else CHECK(result == 0.0f);  // the ordinary stack Input yields zero on an idle tick
+            }
+            while (nodus_headless_canvas_port_consume(idle, "out", &result, sizeof(result), &bytes) && bytes)
+                CHECK(bytes == sizeof(result) && result == 0.0f);
+        }
+        CHECK(arrived);
+        char place[256]{};
+        const auto pass = nodus_headless_find_place(right, "pass", nullptr);
+        CHECK(pass >= 0 && nodus_headless_place_of(right, pass, place, sizeof(place)) > 0);
+        NodusHeadlessGraph* resolved{};
+        CHECK(nodus_headless_find_place(top, place, &resolved) == pass && resolved == right);
+    };
+    auto* top = nodus_headless_create();
+    char why[256]{};
+    CHECK(nodus_headless_load_supercanvas(top, program.string().c_str(), 3, 0, why, sizeof(why)));
+    CHECK(nodus_headless_set_module_exec_mode(top, 1, 1));
+    verify(top, 0);
+    const int64_t size = nodus_headless_timing_reading(top, nullptr, 0);
+    CHECK(size > 0);
+    if (size > 0) {
+        std::vector<uint8_t> bytes(static_cast<size_t>(size));
+        CHECK(nodus_headless_timing_reading(top, bytes.data(), size) == size);
+        nodus::canvas_hook::Result result{};
+        nodus::canvas_hook::TimingSnapshot snapshot;
+        const bool decoded = nodus::canvas_hook::decode_timing_snapshot(bytes.data(), bytes.size(), result, snapshot);
+        CHECK(decoded);
+        if (decoded) {
+            CHECK(snapshot.canvases.size() == 4);
+            CHECK(std::count_if(snapshot.tables.begin(), snapshot.tables.end(), [](const auto& table) {
+                return (table.head.flags & nodus::canvas_hook::timing_table_supercanvas_member) != 0;
+            }) == 3);
+            const auto serialized = house_load::GraphDump::snapshot_entry("stack", "Stack fixture", true, 0., 0, snapshot);
+            std::ofstream graph(dir / "stack-graph.json");
+            graph << serialized;
+            CHECK(!serialized.empty() && graph.good());
+        }
+    }
+    CHECK(nodus_headless_save_file(top, saved.string().c_str()));
+    nodus_headless_destroy(top);
+    auto* again = nodus_headless_create();
+    CHECK(nodus_headless_load_file(again, saved.string().c_str()));
+    verify(again, 1);
+    nodus_headless_destroy(again);
+    CHECK(read_file(program) == original);
+    std::printf("supercanvas: three independent holders, local FIFO and save/reload (%s)\n", row_id.c_str());
+}
+
 nodus::graph_policy::Policy policy_make(nodus::graph_policy::Command c, uint64_t topology) {
     nodus::graph_policy::Policy p;
     p.head.command = uint32_t(c); p.head.topology = topology;
@@ -1240,6 +1438,11 @@ int main(int argc, char** argv) {
     const std::string row_id = headless_rows::build_named("canvas_row", dir / "module_library");
     if (row_id.empty()) return 2;
     const char* tool_id = row_id.c_str();
+    if (argc == 3 && std::string(argv[2]) == "--supercanvas") {
+        supercanvas_case(row_id, dir);
+        supercanvas_network_case(dir);
+        return failures ? 1 : 0;
+    }
     if (argc == 3 && std::string(argv[2]) == "--stack-tree") {
         stack_tree_wire_case(tool_id, dir);
         return failures ? 1 : 0;

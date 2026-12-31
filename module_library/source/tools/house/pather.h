@@ -1,5 +1,6 @@
 #pragma once
 #include "pather_signals.h"
+#include "inventory.h"
 #include "row_settings.h"
 #include "walk_world.h"
 #include "freight_lift.h"
@@ -10,7 +11,9 @@
 #include <set>
 #include <stdexcept>
 #include <functional>
+#include <map>
 #include <span>
+#include <string_view>
 #include <tuple>
 
 namespace studio::navigation {
@@ -65,6 +68,7 @@ struct Card {
     std::uint32_t door_opening_count{};
     std::vector<MovingDoorLeaf> moving_leaves;
     bool live_pose_backup{};
+    bool player_journeys{};
     // The walker's existing opening fractions and the authored hinge/track
     // drive exactly the same physical collider transformation as walking.
     // The selected leaf will be opened by the follower before crossing;
@@ -166,7 +170,8 @@ struct Card {
     // where something is in the way (a chair), on a floor below it, the body clear and the face in view. `hidden` says whether something stands between: from, unit ray, reach, the face's own pose.
     using Hidden=std::function<bool(const Vec&,const Vec&,double,int)>;
     std::vector<Vec> standing_places(int room,const ObjectFace& face,double eye_height,const Hidden& hidden,
-                                     std::span<const Collider> dynamic={},const std::set<int>& replaced={}) const {
+                                     std::span<const Collider> dynamic={},const std::set<int>& replaced={},
+                                     bool player_target=false) const {
         std::vector<Vec> targets;
         Vec horizontal{face.normal[0],0.,face.normal[2]};
         const double normal_length=std::hypot(horizontal[0],horizontal[2]);
@@ -195,6 +200,9 @@ struct Card {
                 const Vec final_eye=candidate+Vec{0.,eye_height,0.};
                 const auto look=face.center-final_eye;
                 const double reach=std::sqrt(dot(look,look));
+                // A player must be able to reach an authored inventory grip.
+                if(player_journeys && (player_target || object_archive.empty()) && face.pose>0 &&
+                   reach>machines::InventoryPickupRay::max_reach)continue;
                 if(blocked || reach<=.02 || hidden(final_eye,look*(1./reach),std::max(.02,reach-.02),face.pose))continue;
                 targets.push_back(candidate);
             }
@@ -238,7 +246,7 @@ struct Card {
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        const unsigned version=live_pose_backup?9:door_opening_count?7:object_archive.empty()?5:6;
+        const unsigned version=player_journeys?10:live_pose_backup?9:door_opening_count?7:object_archive.empty()?5:6;
         house::open_settings(w,house::magic("PATH"),version);
         w(spawn)(std::uint64_t(rooms.size()));
         for (const auto& r:rooms) w(r.name)(r.floor);
@@ -259,13 +267,13 @@ struct Card {
                 w(leaf.portal)(leaf.ordinal)(door.pose)(door.panels)(door.axis)(door.hinge)(door.initial)(door.open)(door.track)(leaf.colliders);
             }
         }
-        return w.ok;
+        return w.ok && (version<10 || w(live_pose_backup)(player_journeys).ok);
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint64_t count{};
         std::uint32_t magic{},version{};
-        if (!r(magic)(version).ok || magic!=house::magic("PATH") || version<3 || version>9 || !r(spawn)(count).ok ||
+        if (!r(magic)(version).ok || magic!=house::magic("PATH") || version<3 || version>10 || !r(spawn)(count).ok ||
             !count || count>4096 || spawn<0 || spawn>=int(count)) return false;
         rooms.resize(size_t(count));
         for (auto& room:rooms) if (!r(room.name)(room.floor).ok || room.name.empty()) return false;
@@ -275,7 +283,8 @@ struct Card {
         if (version>=5 && !r(stair_treads).ok) return false;
         if(version>=6) {
             std::uint64_t faces{};
-            if(!r(object_archive)(object_occluders)(faces).ok || (object_archive.empty()&&(version==6||faces||!object_occluders.empty())) || faces>100000)return false;
+            if(!r(object_archive)(object_occluders)(faces).ok ||
+               (version<10 && object_archive.empty()&&(version==6||faces||!object_occluders.empty())) || faces>100000)return false;
             object_faces.resize(static_cast<std::size_t>(faces));
             for(auto& face:object_faces) {
                 if(!r(face.identity)(face.owner)(face.room)(face.pose)(face.center)(face.normal)(face.radius).ok ||
@@ -315,6 +324,29 @@ struct Card {
             }
         }
         live_pose_backup=version>=8;
+        player_journeys=false;
+        if (version>=10 && !r(live_pose_backup)(player_journeys).ok) return false;
+        // Version 10 already carries the complete physical faces, but its
+        // named destination records store only identity, room and geometry.
+        // Restore a grip's own pose from the matching authored record. A
+        // text map needs no panorama archive or camera to own these faces.
+        if(version==10 && (!object_faces.empty() || !object_occluders.empty())) {
+            if(!player_journeys)return false;
+            std::map<std::string_view,const ObjectFace*> faces;
+            for(const auto& face:object_faces)
+                if(!faces.emplace(face.identity,&face).second)return false;
+            for(auto& object:named_objects) {
+                const auto it=faces.find(object.identity);
+                if(it==faces.end())continue;
+                const auto& face=*it->second;
+                if(face.room!=object.room || face.center!=object.center || face.normal!=object.normal) {
+                    // A separately authored photo target may share a face's name.
+                    if(!object_archive.empty())continue;
+                    return false;
+                }
+                object=face;
+            }
+        }
         for (const auto& tread:stair_treads)
             if (tread.portal<0 || tread.portal>=int(doors.size())) return false;
         for (const auto& b:buttons) if (b.room<0 || b.room>=int(count) || b.door<0 ||
@@ -907,8 +939,9 @@ public:
         if (q.object<0 || std::size_t(q.object)>=card.named_objects.size() || room_at(actor,q.room)!=q.room) return result;
         const auto& face=card.named_objects[std::size_t(q.object)];
         if(face.room!=q.room)return result;
-        const auto obstruction=[&](const Vec& from,const Vec& ray,double reach,int) {
+        const auto obstruction=[&](const Vec& from,const Vec& ray,double reach,int own) {
             for(const auto& box:card.object_occluders) {
+                if(card.player_journeys && own>0 && box.pose==own)continue;
                 const auto pose=pose_at?pose_at(box.pose):std::optional<Mat>{identity};
                 if(!pose)return true;
                 const bool hidden=std::ranges::all_of(box.axes,[&](const Vec& axis){
@@ -918,15 +951,15 @@ public:
             }
             return false;
         };
-        return approach_face(result,face,{actor.x,actor.y,actor.z},search,obstruction,std::move(dynamic),std::move(replaced_poses),actor.height);
+        return approach_face(result,face,{actor.x,actor.y,actor.z},search,obstruction,std::move(dynamic),std::move(replaced_poses),actor.height,card.player_journeys);
     }
     // Where to stand to face it: before it, on this room's floor, with nothing in the way of standing or of seeing it.
     template<class Obstruction>
     JourneyHeader approach_face(JourneyHeader result,const ObjectFace& face,const Vec& departure,RoomSearch& search,
                                 const Obstruction& live_obstruction,std::vector<Collider> dynamic,std::set<int> replaced_poses,
-                                double height) const {
+                                double height,bool player_target=false) const {
         const auto* selected=&face;
-        auto targets=card.standing_places(result.room,face,height,live_obstruction,dynamic,replaced_poses);
+        auto targets=card.standing_places(result.room,face,height,live_obstruction,dynamic,replaced_poses,player_target);
         if(targets.empty())return result;
         result.action=JourneyAction::approach_object;
         result.destination_room=result.room;

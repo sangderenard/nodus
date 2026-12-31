@@ -29,7 +29,15 @@ enum TimingTableFlag : uint32_t {
     timing_table_measured = 1,   // the scheduler supplied the run and total-wall-time counters
     timing_table_nested_unavailable = 2, // it holds a canvas that was in the middle of a tick and has no earlier reading
     timing_table_paused = 4,
+    timing_table_supercanvas_member = 128, // one independent child of the root program stack
+    timing_table_python = 16,   // an installed row runs through the Python interpreter
+    timing_table_gpu_work = 64,  // a bound shader, GPU worker, or fused unit with declared GPU work
+    timing_table_python_callout = 32,   // an installed native row declares Python execution
     timing_table_joinable = 8,   // its rows, source at hand, can be compiled into one row with others (graph_cluster.h)
+    timing_table_capsule = 256,
+    timing_table_capsule_dormant = 512,
+    timing_table_capsule_waking = 1024,
+    timing_table_capsule_failed = 2048,
 };
 
 struct TimingHeader {
@@ -95,24 +103,24 @@ struct PathReading {
     // several packets and those that left some of what they found, the packets found and taken, the most in one run.
     uint64_t turns = 0, several = 0, left = 0, found = 0, taken = 0;
     uint32_t most = 0;
-    bool unread = false;
+    bool unread = false, ssbo = false;
 };
 
 struct PathRecord {
     uint64_t counts[13]{};
     uint32_t occupancy = 0, slots = 0;
     int32_t keep = 0, on_change = 0, empty = 0, delay = 0;
-    uint32_t flags = 0, most = 0;   // 1 metered, 2 tensor, 4 joined, 8 nobody reads it
+    uint32_t flags = 0, most = 0;   // 1 metered, 2 tensor, 4 joined, 8 nobody reads it, 16 SSBO-backed storage
     PathRecord() = default;
     explicit PathRecord(const PathReading& r)
         : counts{r.feeds, r.writes, r.reads, r.bytes, r.refused, r.dropped, r.occupancy_sum, r.full_ticks,
                  r.turns, r.several, r.left, r.found, r.taken},
           occupancy(r.occupancy), slots(r.slots), keep(r.keep), on_change(r.on_change), empty(r.empty), delay(r.delay),
-          flags((r.metered ? 1u : 0u) | (r.tensor ? 2u : 0u) | (r.joined ? 4u : 0u) | (r.unread ? 8u : 0u)), most(r.most) {}
+          flags((r.metered ? 1u : 0u) | (r.tensor ? 2u : 0u) | (r.joined ? 4u : 0u) | (r.unread ? 8u : 0u) | (r.ssbo ? 16u : 0u)), most(r.most) {}
     PathReading reading() const {
         return {counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], occupancy, slots,
                 keep, on_change, empty, delay, (flags & 1u) != 0, (flags & 2u) != 0, (flags & 4u) != 0,
-                counts[8], counts[9], counts[10], counts[11], counts[12], most, (flags & 8u) != 0};
+                counts[8], counts[9], counts[10], counts[11], counts[12], most, (flags & 8u) != 0, (flags & 16u) != 0};
     }
 };
 static_assert(sizeof(PathRecord) == 136);

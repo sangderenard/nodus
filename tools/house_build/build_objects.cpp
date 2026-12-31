@@ -16,17 +16,23 @@
 // BIOS rows: none. The start prep of each of these (the occupants' seat, the class columns, the inventory's starting
 // fields) is the data of its table or the settings of its row, laid here once.
 #include "house_build.h"
+#include "player_permissions.h"
+#include "port_empty.h"
 
 #include "house/board_controls.h"
+#include "house/bench_cable_stock.h"
 #include "nodus_shell_contract.h"
 #include "house/phong_board.h"
+#include "house/field_init.h"
 #include "house/photo_desk.h"
+#include "house/photo_settings.h"
 #include "house/photo_sync.h"
 #include "house/pond_ground.h"
 #include "house/studio_lights.h"
 #include "house/hdr_board.h"
 #include "house/light_board.h"
 #include "house/camera_rack.h"
+#include "house/camera_spool.h"
 #include "house/card_asker.h"
 #include "house/creature_eyes.h"
 #include "house/heavens_atmosphere.h"
@@ -43,11 +49,13 @@
 #include "house/walk_world.h"
 #include "house/wall_press.h"
 #include "machine_table.h"
+#include "port_empty.h"
 #include "python_row_workflow.h"
 #include "table_object.h"
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -237,6 +245,7 @@ void lay_house_map(HouseBuild& h) {
     const auto seat = map_seat(h);
     std::uint64_t capacity{}, identity_bytes{};
     std::int64_t floors{};
+    const bool retain_inventory_on_disconnect = h.has("map_retain_player_inventory");
     {
         auto lines = h.lines_of("map_occupancy");
         if (lines.size() != 1) throw std::runtime_error("The house declares more than one occupancy");
@@ -281,7 +290,27 @@ void lay_house_map(HouseBuild& h) {
     }
     map_settings.circulation_enabled=h.has("map_avatar_circulation_law");
     const auto browser_source=live_browser_source(h);
-    map_settings.keyed_live_actors=!browser_source.empty();
+    map_settings.player_journeys = h.has("map_player_journeys");
+    map_settings.keyed_live_actors=!browser_source.empty()||map_settings.player_journeys;
+    if (map_settings.keyed_live_actors && h.has("map_player_seat_board")) {
+        auto& limits = map_settings.seat_limits.emplace();
+        limits.reserved = 0;
+        std::set<std::string> boards;
+        for (auto& line : h.lines_of("map_player_seat_board")) {
+            std::string board;
+            std::uint32_t reserved{}, public_seats{};
+            if (!(line >> std::quoted(board) >> reserved >> public_seats) || board.empty() ||
+                reserved > 255 || public_seats > 255 || !boards.insert(board).second)
+                throw std::runtime_error("Invalid player machine seat switches");
+            limits.reserved += reserved;
+            limits.public_seats += public_seats;
+        }
+        if (std::uint64_t(limits.reserved) + limits.public_seats > capacity - occupants.size())
+            throw std::runtime_error("The map register has fewer player slots than its fitted player machines");
+    }
+    if (retain_inventory_on_disconnect && !map_settings.keyed_live_actors)
+        throw std::runtime_error("Retained player inventory needs identity-keyed seats");
+    map_settings.retain_inventory_on_disconnect = retain_inventory_on_disconnect;
     if(map_settings.keyed_live_actors) {
         const auto& spawn=occupants[local];map_settings.keyed_spawn_eye=spawn.eye;
         std::int64_t room=0;
@@ -324,14 +353,29 @@ void lay_house_map(HouseBuild& h) {
         if(map.size()!=1||walkers.size()!=1||!(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip))||!(walkers.front()>>std::quoted(walker)))
             throw std::runtime_error("Live browser actor needs native map and walker");
         const auto source="@"+circuit+"/"+chip+".house_map:";
+        if (map_settings.player_journeys) {
+            const auto card=walker.substr(0,walker.rfind('.'))+".pather";
+            const int input=studio::machines::map_console::pins+22+2*int(map_settings.learning_actors.size());
+            port_in(seat.canvas,"player_destination",seat.table,row,input,packets(sizeof(studio::machines::MapPlayerJourney),8));
+            h.cable(source+"player journey request > @"+card+".pather:player journey request",
+                "bytes "+std::to_string(sizeof(studio::navigation::PlayerJourneyRequest))+" slots 8 empty skip");
+        }
         if(!map_settings.circulation_enabled)
             h.cable(source+"actor admission > @"+walker+".walk_collide:edits","bytes "+std::to_string(sizeof(studio::machines::WalkEdit))+" slots 32 empty skip");
-        h.cable(source+"keyed actor camera > @"+browser_source+".browser_phong_preview_source:keyed actor camera",
-            "bytes "+std::to_string(sizeof(studio::machines::MapActorMovement))+" slots 8 empty skip");
-        auto recorders=h.lines_of("map_video_lab_vcr");std::string recorder;
-        if(recorders.size()!=1||!(recorders.front()>>std::quoted(recorder)))throw std::runtime_error("Live browser return needs its existing recorder");
-        h.cable(source+"recorded mode anchor > @"+recorder+"/Remote decision.remote_session:recorded mode anchor",
-            "bytes "+std::to_string(sizeof(studio::machines::RecordedModeAnchor))+" slots 4 empty skip");
+        if (!browser_source.empty()) {
+            h.cable(source+"keyed actor camera > @"+browser_source+".browser_phong_preview_source:keyed actor camera",
+                "bytes "+std::to_string(sizeof(studio::machines::MapActorMovement))+" slots 8 empty skip");
+            auto recorders=h.lines_of("map_video_lab_vcr");std::string recorder;
+            if(recorders.size()!=1||!(recorders.front()>>std::quoted(recorder)))throw std::runtime_error("Live browser return needs its existing recorder");
+            h.cable(source+"recorded mode anchor > @"+recorder+"/Remote decision.remote_session:recorded mode anchor",
+                "bytes "+std::to_string(sizeof(studio::machines::RecordedModeAnchor))+" slots 4 empty skip");
+        } else {
+            const int output=studio::machines::map_console::pins+19+2*int(map_settings.learning_actors.size());
+            port_out(seat.canvas,"player_movement",seat.table,row,output,packets(sizeof(studio::machines::MapActorMovement),16));
+            if (!h.has("map_video_lab_vcr"))
+                port_in(seat.canvas,"player_control_event",seat.table,row,studio::machines::map_console::pins+10,
+                    packets(sizeof(studio::machines::MapPlaybackEvent),32));
+        }
     }
     for (int pin = 0; pin < studio::machines::map_console::pins; ++pin)
         port_in(seat.canvas, kConsolePins[pin], seat.table, row, pin, packets(sizeof(std::int64_t), 2));
@@ -353,7 +397,10 @@ void lay_house_map(HouseBuild& h) {
         auto map=h.lines_of("map_machine");
         if(map.size()!=1 || !(map.front()>>std::quoted(circuit)>>std::quoted(board)>>std::quoted(chip)))
             throw std::runtime_error("Invalid map machine for map state packets");
-        h.cable("@"+circuit+"/"+chip+".house_map:network state > @Map state packet.frame_tensor_packet:tensor in",
+        const auto place = circuit+"/"+chip;
+        if (map_settings.player_journeys)
+            h.split(place,"house_map",{"network state"},8,true,true);
+        h.cable("@"+place+".house_map:network state > @Map state packet.frame_tensor_packet:tensor in",
                 "bytes 8 slots 4 type abstract-tensor dtype 2 empty skip");
     }
     if (h.has("map_walk_board") && h.has("map_joystick_reader")) {
@@ -394,7 +441,7 @@ void lay_house_map(HouseBuild& h) {
             throw std::runtime_error("Invalid actor map machine");
         h.cable("@"+walker+".walk_collide:actor moves > @"+circuit+"/"+chip+".house_map:actor moves",
                 "bytes "+std::to_string(map_settings.keyed_live_actors?sizeof(studio::machines::MapActorMovement):sizeof(studio::machines::MapOrder))+" slots 64 empty skip");
-        if(h.has("map_avatar_learning")||map_settings.keyed_live_actors) {
+        if(h.has("map_avatar_learning")||map_settings.keyed_live_actors||h.has("map_occupancy")) {
             h.cable("@"+walker+".walk_collide:live actor use > @"+circuit+"/"+chip+".house_map:live actor use",
                     "bytes "+std::to_string(sizeof(studio::machines::LiveUseIntent))+" slots 8 empty skip");
             if(!(h.pather_installed()&&h.has("map_video_lab_vcr")))
@@ -443,6 +490,9 @@ void lay_house_map(HouseBuild& h) {
     *static_cast<std::int64_t*>(column(seat.canvas, seat.table, "occupant_selected", 1, "int64")) = local;
     *static_cast<std::int64_t*>(column(seat.canvas, seat.table, "monitor_floor", 1, "int64")) = -1;
     *static_cast<std::int64_t*>(column(seat.canvas, seat.table, "monitor_floors", 1, "int64")) = floors;
+    int parent_module = -1, parent_row = -1;
+    if (auto* parent = nodus_headless_canvas_parent(seat.canvas, &parent_module, &parent_row))
+        nodus_headless_row_canvas(parent, parent_module, parent_row);
 }
 
 // ---- the units ------------------------------------------------------------------------------------------------------
@@ -517,8 +567,11 @@ void lay_objects(HouseBuild& h) {
     // "<the Blueprint's machine>/<layer>".
     const auto owner = store_board.substr(0, store_board.rfind('/'));
     if (owner.size() == store_board.size()) throw std::runtime_error("The interior design layer has no Blueprint: " + store_board);
-    auto* blueprint = machine_canvas(h, owner);
-    auto* objects = h.machine(blueprint, store_board);
+    const bool library = h.has("map_player_journeys");
+    auto* owner_parent = h.room_of(owner).empty() ? machine_canvas(h, h.map_identity) : h.place_parent(owner);
+    auto* holder = library ? h.machine(owner_parent, owner) : machine_canvas(h, owner);
+    auto* objects = h.machine(holder, store_board);
+    studio::machines::ObjectStoreSettings directory_settings{};
 
     for (auto& cls : classes) {
         const auto text = read_text(h.packaged("objects/" + std::to_string(cls.index) + ".class"));
@@ -541,6 +594,7 @@ void lay_objects(HouseBuild& h) {
         settings.bytes = layout.bytes;
         for (const auto& f : layout.fields) settings.fields.push_back({f.name, f.count, f.itemsize, f.offset, false});
         h.row(objects, cls.table, "object_class", saved(settings));
+        if (library) directory_settings.instance_classes.push_back(settings);
     }
     // The sky: the heavens' object, its three fields fed by the heavens' boards (their cables are the house's).
     if (h.has("map_heavens")) {
@@ -563,6 +617,7 @@ void lay_objects(HouseBuild& h) {
         settings.bytes = layout.bytes;
         for (const auto& f : layout.fields) settings.fields.push_back({f.name, f.count, f.itemsize, f.offset, true});
         h.row(objects, cls.table, "object_class", saved(settings));
+        if (library) directory_settings.instance_classes.push_back(settings);
         names.push_back({cls.index, 0, cls.maker + "/sky"});
     }
 
@@ -584,8 +639,12 @@ void lay_objects(HouseBuild& h) {
     std::memcpy(column(objects, directory, "names", std::max<std::size_t>(path_bytes.size(), 1), "uint8"),
                 path_bytes.data(), path_bytes.size());
     const int next = h.power_board(objects, directory, always_on(), {});
-    const int store = h.row(objects, directory, "object_store",
-                            saved(studio::machines::ObjectStoreSettings{static_cast<std::uint32_t>(classes.size())}));
+    directory_settings.classes = static_cast<std::uint32_t>(classes.size());
+    const int store = h.row(objects, directory, "object_store", saved(directory_settings));
+    if (library) {
+        port_in(objects,"instance_query",directory,store,2,packets(sizeof(studio::machines::ObjectInstanceQuery),4));
+        port_out(objects,"instance_reply",directory,store,3,tensors(4));
+    }
     (void)next; (void)store;
     {
         std::set<std::string> paths;
@@ -596,7 +655,8 @@ void lay_objects(HouseBuild& h) {
     // the house, invisible: they exist and carry, and are never drawn. Orders reach a class from the machines that move
     // its objects, not from the layer.
     for (const auto& cls : classes)
-        h.cable("@" + h.identity(objects, cls.table) + ".*:changes > " + directory_at + ".*:class changes",
+        h.cable("@" + h.identity(objects, cls.table) + ".*:changes > " + directory_at + ".*:class changes" +
+                (library ? " " + std::to_string(cls.index) : std::string{}),
                 "bytes 8 slots 8 type abstract-tensor dtype 16 medium invisible");
     // The authored cable owns the contract when present. Older property
     // exports have no declaration, so lay their original default connection.
@@ -628,7 +688,7 @@ struct Part {
     std::array<double,3> rest_origin{};
     bool has_rest_origin{};
     std::vector<std::size_t> release;
-    std::optional<std::size_t> bench_parent, panel_cover, pcb_plate, pickup_bin;
+    std::optional<std::size_t> bench_parent, panel_cover, pcb_plate, pickup_bin, worn_by;
     struct MountVariant { std::size_t plate{}; int pose{}; std::string revision; };
     std::optional<MountVariant> mount_variant;
     struct KnobMount { std::size_t board{}; int plate{}; std::string revision; bool requires_revised_plate{}; };
@@ -694,6 +754,12 @@ std::vector<Part> read_parts(HouseBuild& h) {
         std::size_t index{};
         if (!(row >> index)) throw std::runtime_error("Invalid portable inventory item");
         at(index).portable = true;
+    }
+    // Who carries it at first, and so whose machine gives it its pose: on a back, on its stand, or out of sight.
+    for (auto& row : h.lines_of("inventory_worn")) {
+        std::size_t index{}, actor{};
+        if (!(row >> index >> actor) || !at(index).portable || at(index).worn_by) throw std::runtime_error("Invalid worn inventory item");
+        at(index).worn_by = actor;
     }
     for (auto& row : h.lines_of("inventory_game_item")) {
         std::size_t index{};
@@ -850,7 +916,7 @@ void lay_inventory(HouseBuild& h) {
         lines.front() >> std::quoted(board) >> std::quoted(tool) >> items >> width >> actors;
         if (!lines.front()) throw std::runtime_error("Invalid House Map Server inventory board");
     }
-    std::uint64_t occupant_capacity{};
+    std::uint64_t occupant_capacity = h.has("map_blank_service_rack") && h.has("map_native_head_peer") ? 1 : 0;
     for (auto& row : h.lines_of("map_occupancy")) row >> occupant_capacity;
     const auto parts = read_parts(h);
     if (board.empty() || tool != "nodus.studio.inventory" || items != parts.size() || width != 10 || !actors ||
@@ -858,6 +924,7 @@ void lay_inventory(HouseBuild& h) {
         throw std::runtime_error("Invalid House Map Server inventory board");
 
     studio::machines::InventoryConfig config;
+    const PlayerPermissions permissions(h.lines_of("map_player_rack"),h.lines_of("map_player_permission"));
     config.width = width;
     config.actors = actors;
     config.revisions.assign(items, {});
@@ -865,6 +932,7 @@ void lay_inventory(HouseBuild& h) {
     config.workpieces.assign(items, false);
     config.fixed_bins.assign(items, false);
     config.portable.assign(items, false);
+    config.guest_actions.assign(items,0);
     std::size_t occupant{};
     for (auto& row : h.lines_of("map_occupant")) {
         std::string identity, room;
@@ -886,6 +954,15 @@ void lay_inventory(HouseBuild& h) {
         config.workpieces[i] = part.workpiece;
         config.fixed_bins[i] = part.output_bin && !part.chassis;
         config.portable[i] = part.portable;
+        // A fastener, chassis or installed component cannot become guest
+        // equipment by adding a grant for its visible label.
+        if (!part.chassis && !part.bench_parent && !part.cover && !part.requires_tool &&
+            (part.portable || part.tool || part.output_item) && config.pickup_targets.contains(i)) {
+            using Access = studio::machines::InventoryConfig;
+            if (permissions.permits(part.identity,"pickup")) config.guest_actions[i] |= Access::pickup;
+            if (permissions.permits(part.identity,"hold")) config.guest_actions[i] |= Access::hold;
+            if (permissions.permits(part.identity,"fire")) config.guest_actions[i] |= Access::fire;
+        }
         if (part.game_item) config.game_items.emplace(i,*part.game_item);
         if (part.identity == "freight_hall/shell/freight-hall-shell.lift_key") {
             if (!part.portable || !config.pickup_targets.contains(i) || config.lift_key)
@@ -947,6 +1024,38 @@ void lay_inventory(HouseBuild& h) {
     }
     config.mount_revisions = std::move(mount_revisions);
 
+    const auto add_fixed_target = [&](std::size_t item) {
+        const auto& part = parts[item];
+        const auto finite = [](double value) { return std::isfinite(value); };
+        if (part.pose <= 0 || !finite(part.radius) || !std::ranges::all_of(part.center,finite) ||
+            !std::ranges::all_of(part.normal,finite) ||
+            std::ranges::none_of(part.normal,[](double value) { return value != 0.; }) ||
+            std::ranges::count(parts,part.pose,&Part::pose) != 1 ||
+            std::ranges::count(parts,part.identity,&Part::identity) != 1 ||
+            !config.pickup_targets.emplace(item,studio::machines::InventoryPickupTarget{
+                part.pose,part.center,part.normal,part.radius}).second)
+            throw std::runtime_error("Invalid fixed inventory seat: " + part.identity);
+    };
+    for (auto& record : h.lines_of("inventory_fixed_service")) {
+        std::size_t cover{};
+        std::string wrench;
+        if (!(record >> cover >> std::quoted(wrench)) || cover >= items || !parts[cover].cover ||
+            parts[cover].output_item || !parts[cover].bench_parent || parts[cover].release.empty() ||
+            !studio::machines::inventory_service_revision(wrench) ||
+            !config.fixed_service.emplace(cover,wrench).second)
+            throw std::runtime_error("Invalid fixed inventory cover or wrench revision");
+        if (record >> std::ws && !record.eof()) throw std::runtime_error("Extra fixed inventory service fields");
+        const auto& chassis = parts[*parts[cover].bench_parent];
+        if (chassis.portable || chassis.output_item)
+            throw std::runtime_error("A fixed inventory chassis cannot be portable");
+        add_fixed_target(cover);
+        for (auto bolt : parts[cover].release) {
+            if (parts[bolt].portable || parts[bolt].output_item || parts[bolt].tool || parts[bolt].lead)
+                throw std::runtime_error("Invalid fixed cover bolt: " + parts[bolt].identity);
+            add_fixed_target(bolt);
+        }
+    }
+
     // What the fields hold at the start (the shell sent these to the board as its first load): the tool kinds, what
     // requires a tool, what is fitted at the start (covers, front-panel boards, the HAL chip, the Slime card) and what
     // a pickup bin has already released.
@@ -970,6 +1079,14 @@ void lay_inventory(HouseBuild& h) {
             (part.knob_mount && !part.knob_mount->requires_revised_plate) || part.cover)
             installed[i] = std::int64_t(i + 1);
         if (part.output_item && !part.programmer_socket && part.output_producer.empty()) released[i] = 1;
+        if (part.worn_by) {
+            if (*part.worn_by >= actors) throw std::runtime_error("Nobody can wear " + part.identity);
+            const auto slots = std::span(start[std::size_t(F::slots)]).subspan(*part.worn_by * width, width);
+            const auto free = std::ranges::find(slots, 0);
+            if (free == slots.end()) throw std::runtime_error("No slot for " + part.identity);
+            *free = std::int64_t(i + 1);
+            start[std::size_t(F::held_by)][i] = std::int64_t(*part.worn_by + 1);
+        }
     }
     if (h.has("map_slime_particles")) {
         std::optional<std::size_t> card, scalar, batch;
@@ -1003,6 +1120,21 @@ void lay_inventory(HouseBuild& h) {
     }
     const int row = h.row(server, table, "inventory", settings);
     port_in(server, "inventory_order", table, row, 0, packets(sizeof(studio::machines::InventoryOrder), 64));
+    if (!config.fixed_service.empty()) {
+        port_in(server, "inventory_service_order", table, row, 20, packets(sizeof(studio::machines::InventoryServiceOrder), 64));
+        if(h.has("map_player_journeys")) {
+            auto boards=h.lines_of("map_walk_board");
+            std::string walker;
+            if(boards.size()!=1 || !(boards.front()>>std::quoted(walker)))
+                throw std::runtime_error("Fitted service needs the player walker");
+            h.cable("@"+walker+".walk_collide:player service use > @"+board+".inventory:inventory_service_order",
+                    "bytes "+std::to_string(sizeof(studio::machines::InventoryServiceOrder))+" slots 64 empty skip");
+        }
+    }
+    for (const auto& reader : h.inventory_readers) {
+        h.split(board, "inventory", {reader.port}, 8, true, true);
+        h.cable("@" + board + ".inventory:" + reader.port + " > " + reader.to, reader.contract);
+    }
     // The number keys: the player's Game I/O chip (build_offices, laid before) chooses the slot.
     for (auto& reader : h.lines_of("map_joystick_reader")) {
         std::string stick, io;
@@ -1011,7 +1143,7 @@ void lay_inventory(HouseBuild& h) {
                 "bytes " + std::to_string(sizeof(studio::machines::InventoryOrder)) + " slots 8 empty skip");
     }
     // A browser player's: the map, which admits them, says which slot they chose, and when they have left.
-    if (const auto map = map_register(h); !map.empty() && !live_browser_source(h).empty())
+    if (const auto map = map_register(h); !map.empty() && (!live_browser_source(h).empty()||h.has("map_player_journeys")))
         h.cable("@" + map + ".house_map:inventory order > @" + board + ".inventory:inventory_order",
                 "bytes " + std::to_string(sizeof(studio::machines::InventoryOrder)) + " slots 32 empty skip");
     // The head's hotbar, on its stream (build_offices, laid before): whose slots it watches in, those slots out.
@@ -1024,7 +1156,8 @@ void lay_inventory(HouseBuild& h) {
     // before); each asks for it when it comes, and the head's says what to take in the hand.
     auto dishes = h.lines_of("map_data_dish");
     const bool page = !dishes.empty() && h.has("map_occupancy"), head = h.has("map_native_head_peer");
-    if (page && head) h.split(board, "inventory", {"belongings"}, 8, true, true);
+    if ((page && (head || h.has("map_player_journeys"))) || (head && h.has("map_player_journeys")))
+        h.split(board, "inventory", {"belongings"}, 8, true, true);
     const auto belongings = [&](const std::string& packet, const std::string& orders) {
         h.cable("@" + board + ".inventory:belongings > @" + packet + ".frame_tensor_packet:tensor in",
                 "bytes 8 slots 1 keep 1 type abstract-tensor dtype 16 empty skip");
@@ -1058,12 +1191,12 @@ void lay_inventory(HouseBuild& h) {
     }
     // The parts out of the room (in a hand, a cover off its seat): the pose extra for the raster (port 36), from the
     // inventory's second state pin.
-    if (const auto raster = h.raster_board(); !raster.empty()) {
+    if (const auto raster = h.raster_board(); !raster.empty() || !config.fixed_service.empty()) {
         studio::machines::InventoryPosesSettings poses;
         for (std::size_t i=0;i<parts.size();++i) {
             const auto& part=parts[i];
             auto& placed=poses.parts.emplace_back();
-            placed.pose=part.pose;
+            placed.pose=part.worn_by ? -1 : part.pose;
             placed.panel_cover=part.panel_cover.has_value() || part.cover || !part.chip_board.empty();
             placed.output_item=part.output_item;
             if (part.bench_parent) placed.parent=std::int64_t(*part.bench_parent);
@@ -1085,7 +1218,13 @@ void lay_inventory(HouseBuild& h) {
         h.power_board(server, poses_table, always_on(), {});
         const int poses_row = h.row(server, poses_table, "inventory_poses", saved(poses));
         wire(server, {table, board_port(row, 5), poses_table, board_port(poses_row, 0)}, tensors(2, 2), "the inventory's parts");
-        h.cable("@Inventory poses.inventory_poses:1 > @" + raster + ".phong_raster:36", "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        if (!raster.empty()) {
+            const auto place = h.identity(server, poses_table);
+            if (h.has("map_player_journeys")) h.split(place, "inventory_poses", {"poses"}, 8, true, true);
+            h.cable("@" + place + ".inventory_poses:poses > @" + raster + ".phong_raster:36",
+                    "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+        } else
+            port_out(server,"inventory_pose_changes",poses_table,poses_row,1,tensors(2,2));
         for (auto& line : h.lines_of("map_view_rack")) {
             std::string camera;
             if (line >> std::quoted(camera) && !camera.empty())
@@ -1093,6 +1232,9 @@ void lay_inventory(HouseBuild& h) {
                         "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
         }
     }
+    int parent_module = -1, parent_row = -1;
+    if (auto* parent = nodus_headless_canvas_parent(server, &parent_module, &parent_row))
+        nodus_headless_row_canvas(parent, parent_module, parent_row);
 }
 
 // ---- the control desk and the Room edit asker -----------------------------------------------------------------------
@@ -1130,10 +1272,53 @@ std::string photo_rack_board(HouseBuild& h) {
     if (auto lines = h.lines_of("map_photo_rack"); !lines.empty()) lines.front() >> std::quoted(board);
     return board;
 }
-// The photo rack's card: the row between the desk's shutter and the renderer, which also switches the studio's lamps.
-void lay_photo_rack(HouseBuild& h, const std::string& board) {
+// A camera that takes the house's photos: the table of its head, and the table its spool (house/camera_spool.h) runs in,
+// which is its Wi-Fi card (map_camera_wifi) when it has one. `head` is its place among the camera rack's heads; the
+// carried camera has none there, and is exposed with the studio camera's lens.
+struct CameraSeat {
+    std::string owner, board, spool;
+    std::int32_t head{};
+    bool carried{};
+    std::array<double, 6> pose{};
+};
+constexpr char kStudioCamera[] = "photo_studio/studio_camera";
+std::vector<CameraSeat> camera_seats(HouseBuild& h) {
+    std::vector<CameraSeat> seats;
+    std::ifstream input(h.package / "camera-heads.txt");
+    CameraSeat seat;
+    for (std::int32_t k = 0; input >> std::quoted(seat.owner) >> std::quoted(seat.board); ++k) {
+        for (auto& value : seat.pose) input >> value;
+        if (!input) throw std::runtime_error("The camera head of " + seat.owner + " is invalid");
+        seat.head = k;
+        seat.spool = seat.board + " spool";
+        seats.push_back(seat);
+    }
+    // A creature view looks through the eyes of a living thing: nobody photographs with it.
+    for (auto& line : h.lines_of("map_creature_view")) {
+        std::string rack, board;
+        line >> std::quoted(rack) >> std::quoted(board);
+        std::erase_if(seats, [&](const auto& s) { return s.board == board; });
+    }
+    const auto studio = std::ranges::find(seats, kStudioCamera, &CameraSeat::owner);
+    if (studio == seats.end()) return {};
+    const auto lens = *studio;
+    for (auto& line : h.lines_of("map_camera_wifi")) {
+        std::string owner, card;
+        bool carried{};
+        if (!(line >> std::quoted(owner) >> std::quoted(card) >> carried) || card.empty())
+            throw std::runtime_error("The Wi-Fi card of the camera " + owner + " is invalid");
+        if (carried) seats.push_back({owner, card + " head", card, lens.head, true, lens.pose});
+        else if (const auto found = std::ranges::find(seats, owner, &CameraSeat::owner); found != seats.end()) found->spool = card;
+        else throw std::runtime_error("The Wi-Fi camera " + owner + " has no head");
+    }
+    if (seats.size() > 8) throw std::runtime_error("The photo rack takes eight cameras");
+    return seats;
+}
+// The photo rack's card: the row between the cameras' shutters and the renderer, which also switches the studio's lamps.
+void lay_photo_rack(HouseBuild& h, const std::string& board, int cameras) {
     using namespace studio::machines;
     PhotoSyncSettings sync;
+    sync.cameras = cameras;
     std::int32_t outputs{};
     for (auto& line : h.lines_of("photo_rack_lamp")) {
         auto& l = sync.lamps.emplace_back();
@@ -1152,6 +1337,69 @@ void lay_photo_rack(HouseBuild& h, const std::string& board) {
     h.machine_power_board(canvas, table, board, always_on(), {});
     lay_timing_card(h, canvas, table, timing, "dt", crystal);
     h.row(canvas, table, "photo_sync", saved(sync));
+}
+// The photo rack's control units (map_photo_settings): each one's knobs are its table's fields, and what they are set to
+// goes to the camera the selector names (house/photo_settings.h).
+void lay_photo_settings(HouseBuild& h, const std::vector<CameraSeat>& seats) {
+    using namespace studio::machines;
+    struct Unit { std::string board, selector; PhotoSettingsSettings controls; };
+    std::vector<Unit> units;
+    for (auto& line : h.lines_of("map_photo_settings")) {
+        auto& u = units.emplace_back();
+        if (!(line >> std::quoted(u.board) >> std::quoted(u.selector)) || u.board.rfind('/') == std::string::npos)
+            throw std::runtime_error("The photo control unit " + u.board + " is invalid");
+    }
+    if (units.empty()) return;
+    for (auto& line : h.lines_of("photo_setting")) {
+        std::string board;
+        PhotoControl c;
+        int whole{};
+        std::size_t positions{};
+        if (!(line >> std::quoted(board) >> std::quoted(c.field) >> std::quoted(c.name) >> c.start >> whole >> positions) || positions > 64)
+            throw std::runtime_error("The photo control " + c.field + " is invalid");
+        c.whole = std::uint8_t(whole);
+        c.positions.resize(positions);
+        for (auto& value : c.positions) line >> std::quoted(value);
+        const auto unit = std::ranges::find(units, board, &Unit::board);
+        if (!line || unit == units.end()) throw std::runtime_error("The photo control " + c.field + " belongs to no unit");
+        unit->controls.controls.push_back(std::move(c));
+    }
+    std::vector<std::string> cameras;
+    for (auto& line : h.lines_of("photo_setting_camera")) line >> std::quoted(cameras.emplace_back());
+    const auto selecting = std::ranges::find_if(units, [](const Unit& u) { return !u.selector.empty(); });
+    if (selecting == units.end() || cameras.empty() || cameras.size() > 8 || units.size() > 8)
+        throw std::runtime_error("The photo control units have no camera selector");
+    const std::string lines = "bytes 8 slots 2 type abstract-tensor dtype 7 empty skip", route = "@" + selecting->board + ".photo_settings_route:";
+    for (const auto& u : units) {
+        const auto machine = u.board.substr(0, u.board.rfind('/'));
+        auto* canvas = h.machine(h.place_parent(machine), machine, nullptr);
+        const int table = h.table(canvas, u.board);
+        std::string fields;
+        FieldInitSettings starts;
+        for (const auto& c : u.controls.controls) {
+            fields += "field " + c.field + " float64 1\n";
+            starts.set_one(c.field, c.start);
+        }
+        if (!u.selector.empty()) {
+            fields += "field " + u.selector + " float64 1\n";
+            starts.set_one(u.selector, 0.);
+        }
+        h.table_class(canvas, table, std::string("nodus.table-class.v1\nclass PhotoSettings\n") + kPowerBoardFields + fields);
+        h.machine_power_board(canvas, table, u.board, always_on(), {{"field_init", saved(starts)}});
+        h.row(canvas, table, "board_controls");
+        h.row(canvas, table, "photo_settings", saved(u.controls));
+        if (!u.selector.empty())
+            h.row(canvas, table, "photo_settings_route",
+                  saved(PhotoSettingsRouteSettings{u.selector, std::int32_t(units.size()), std::int32_t(cameras.size())}));
+    }
+    for (std::size_t k = 0; k < units.size(); ++k)
+        h.cable("@" + units[k].board + ".photo_settings:settings > " + route + "lines_" + std::to_string(k), lines);
+    for (std::size_t k = 0; k < cameras.size(); ++k) {
+        const auto seat = std::ranges::find_if(seats, [&](const CameraSeat& s) {
+            return cameras[k] == (s.carried ? "player-camera" : s.owner);
+        });
+        if (seat != seats.end()) h.cable(route + "camera_" + std::to_string(k) + " > @" + seat->board + ".camera_head:photo settings", lines);
+    }
 }
 void lay_photo_desk(HouseBuild& h) {
     const auto board = photo_desk_board(h);
@@ -1194,22 +1442,18 @@ void lay_photo_desk(HouseBuild& h) {
         if (item == parts.end() || !item->tool) throw invalid("handheld camera inventory tool");
         desk.handheld = item - parts.begin() + 1;
     }
-    desk.head = -1;
-    std::string firing_head;
-    if (std::ifstream input(h.package / "camera-heads.txt"); input) {
-        std::string owner, camera_board;
-        for (std::int32_t k = 0; input >> std::quoted(owner) >> std::quoted(camera_board); ++k) {
-            std::array<double, 6> pose{};
-            for (auto& value : pose) input >> value;
-            if (!input) throw invalid("camera head");
-            if (owner != "photo_studio/studio_camera") continue;
-            desk.head = k;
-            firing_head = camera_board;
-            std::copy_n(pose.begin(), 3, desk.eye.begin());
-            std::copy_n(pose.begin() + 3, 3, desk.direction.begin());
+    const auto seats = camera_seats(h);
+    const auto studio_seat = std::ranges::find(seats, kStudioCamera, &CameraSeat::owner);
+    if (studio_seat == seats.end()) throw invalid("studio camera");
+    desk.head = studio_seat->head;
+    std::copy_n(studio_seat->pose.begin(), 3, desk.eye.begin());
+    std::copy_n(studio_seat->pose.begin() + 3, 3, desk.direction.begin());
+    if (h.has("map_studio_spectral_photo"))
+        for (const auto& seat : seats) {
+            auto& c = desk.cameras.emplace_back(PhotoCamera{seat.owner, seat.head, {}, {}, std::uint8_t(seat.carried)});
+            std::copy_n(seat.pose.begin(), 3, c.eye.begin());
+            std::copy_n(seat.pose.begin() + 3, 3, c.direction.begin());
         }
-    }
-    if (desk.head < 0) throw invalid("studio camera");
     if (desk.units.empty()) throw invalid("studio");
     for (auto& line : h.lines_of("studio_cord")) {
         auto& c = desk.cords.emplace_back();
@@ -1272,7 +1516,7 @@ void lay_photo_desk(HouseBuild& h) {
     }
     h.cable(at + "stands > @" + walker + ".walk_collide:edits", "bytes " + std::to_string(sizeof(WalkEdit)) + " slots 64 empty skip");
     h.cable(at + "camera head > @" + camera + ".rack_camera:4", tensors);
-    const auto head = "@" + firing_head + ".camera_head:";
+    const auto head = "@" + studio_seat->board + ".camera_head:";
     const std::string shutter = head + "photo order", picture = head + "photo taken",
                       photos = "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 4 empty skip";
     if (spectral.empty()) {
@@ -1305,17 +1549,6 @@ void lay_photo_desk(HouseBuild& h) {
         recipe >> std::ws;
         if (!recipe.eof() && !(recipe >> std::quoted(filament_descriptor)))
             throw invalid("Fresnel chips");
-        NodusHeadlessGraph* head_canvas = nullptr;
-        const auto head_table = nodus_headless_find_place(h.top, ("@" + firing_head).c_str(), &head_canvas);
-        if (head_table < 0 || !head_canvas) throw invalid("Spectral camera head");
-        int head_row = -1;
-        for (int r = 0; r < nodus_headless_get_module_row_count(head_canvas, head_table); ++r) {
-            GP_CanvasModuleRowInfo info{};
-            char id[512]{};
-            if (nodus_headless_get_module_row(head_canvas, head_table, r, &info, id, sizeof(id)) &&
-                std::string_view(id).starts_with("camera_head")) { head_row = r; break; }
-        }
-        if (head_row < 0) throw invalid("Spectral shutter row");
         const auto row_library = h.home / "spectral-module-library";
         const auto python_card = [&](NodusHeadlessGraph* canvas, const std::string& name, const std::string& source) {
             const auto table = h.table(canvas, name);
@@ -1330,9 +1563,11 @@ void lay_photo_desk(HouseBuild& h) {
                 throw invalid(name);
             return table;
         };
-        const auto worker = python_card(head_canvas, firing_head + " Spectral exposure", descriptor);
         const NodusHeadlessFifoConfig bytes{8, 2, 0, nodus_headless_abstract_tensor_type_id(), 2, 7, 0};
-        wire(head_canvas, {head_table, board_port(head_row, 6), worker, 0}, bytes, "Spectral shutter");
+        char error[512]{};
+        // The dimmer's filaments, to every camera.
+        NodusHeadlessGraph* dimmer_canvas = nullptr;
+        int filaments = -1;
         if (!filament_descriptor.empty()) {
             constexpr std::array groups{"photo_studio/key_left", "photo_studio/key_right", "photo_studio/background"};
             auto channels = h.lines_of("photo_rack_fresnel");
@@ -1343,23 +1578,22 @@ void lay_photo_desk(HouseBuild& h) {
                 if (!(channels[k] >> std::quoted(group) >> channel) || group != groups[k] || channel != k + 1)
                     throw invalid("Fresnel dimmer channel");
             }
-            const std::string dimmer = "photo_studio/photo_rack/dimmer";
-            auto* dimmer_canvas = h.machine(h.place_parent(dimmer), dimmer, nullptr);
+            const std::string dimmer = "photo_studio/photo_rack/dimmer", states = dimmer + " Fresnel chips/split";
+            dimmer_canvas = h.machine(h.place_parent(dimmer), dimmer, nullptr);
             const auto chip = python_card(dimmer_canvas, dimmer + " Fresnel chips", filament_descriptor);
             port_in(canvas, "house.photo_dim", table, studio_lights, 0, packets(sizeof(StudioLampOrder), 8));
-            port_out(head_canvas, "house.photo_exposure_started", head_table, head_row, 9,
-                     packets(sizeof(std::uint64_t), 4));
-            char error[512]{};
             if (nodus_headless_connect_across(canvas, table, board_port(studio_lights, 4), dimmer_canvas, chip, 0,
-                    "Fresnel supply and dimmer controls", &bytes, error, sizeof(error)) < 0 ||
-                nodus_headless_connect_across(dimmer_canvas, chip, 1, head_canvas, head_table, board_port(head_row, 8),
-                    "Firing camera filament state", &bytes, error, sizeof(error)) < 0)
-                throw std::runtime_error(std::string("Cannot wire Fresnel dimmer and filament chips: ") + error);
+                    "Fresnel supply and dimmer controls", &bytes, error, sizeof(error)) < 0)
+                throw std::runtime_error(std::string("Cannot wire the Fresnel dimmer: ") + error);
+            h.split_table(dimmer_canvas, states, 8, true, true);
+            NodusHeadlessGraph* found = nullptr;
+            filaments = nodus_headless_find_place(h.top, ("@" + states).c_str(), &found);
+            if (filaments < 0 || found != dimmer_canvas) throw invalid("Fresnel filament split");
+            wire(dimmer_canvas, {chip, 1, filaments, board_port(0, 0)}, bytes, "Fresnel filament states");
         }
-        if (retouch_descriptor.empty()) {
-            wire(head_canvas, {worker, 1, head_table, board_port(head_row, 7)}, bytes, "Spectral image return");
-        } else {
-            std::string hdr_board;
+        std::string hdr_board;
+        NodusHeadlessGraph* rack_canvas = nullptr;
+        if (!retouch_descriptor.empty()) {
             for (auto& line : h.lines_of("map_compute_board")) {
                 std::string board_name, tool;
                 if ((line >> std::quoted(board_name) >> std::quoted(tool)) && tool == "nodus.studio.hdr") {
@@ -1367,34 +1601,107 @@ void lay_photo_desk(HouseBuild& h) {
                     break;
                 }
             }
-            NodusHeadlessGraph* rack_canvas = nullptr;
-            if (hdr_board.empty() || nodus_headless_find_place(h.top, ("@" + hdr_board).c_str(), &rack_canvas) < 0 ||
-                !rack_canvas)
+            if (hdr_board.empty() || nodus_headless_find_place(h.top, ("@" + hdr_board).c_str(), &rack_canvas) < 0 || !rack_canvas)
                 throw invalid("HDR rack board for Marble Studio retouch");
-            const auto retouch = python_card(rack_canvas, hdr_board + " retouch", retouch_descriptor);
-            char error[512]{};
-            if (nodus_headless_connect_across(head_canvas, worker, 1, rack_canvas, retouch, 0,
-                    "Marble Studio completed HDR", &bytes, error, sizeof(error)) < 0 ||
-                nodus_headless_connect_across(rack_canvas, retouch, 1, head_canvas, head_table, board_port(head_row, 7),
-                    "Marble Studio retouched image", &bytes, error, sizeof(error)) < 0)
-                throw std::runtime_error(std::string("Cannot wire Marble Studio HDR retouch: ") + error);
         }
-        h.cable("@" + board + ".studio_lights:lamp levels > " + head + "lamp levels",
-                "bytes 8 slots 2 type abstract-tensor dtype 7 empty skip");
-        if (h.has("map_record_geometry")) {
-            auto dishes = h.lines_of("map_data_dish");
-            std::string dish;
-            if (dishes.size() != 1 || !(dishes.front() >> std::quoted(dish)) || filament_descriptor.empty())
-                throw invalid("archived camera geometry and shutter timing");
-            const auto settings = saved(CameraHeadSettings{true});
-            if (!nodus_headless_set_row_state(head_canvas, head_table, head_row, settings.data(), settings.size()))
-                throw invalid("archived camera head settings");
-            h.cable("@" + dish + ".data_dish:source geometry reference > " + head + "archive reference",
-                    "bytes 16 slots 1 keep 1 empty skip");
+        const auto sync_board = photo_rack_board(h);
+        const auto pin = [](std::size_t camera, int k) { return std::to_string(camera ? 6 + 4 * int(camera - 1) + k : k); };
+        for (std::size_t k = 0; k < seats.size(); ++k) {
+            const auto& seat = seats[k];
+            const bool studio = seat.owner == kStudioCamera;
+            const auto of = studio ? std::string{} : "/" + seat.owner;
+            if (seat.carried) {
+                // The carried camera's own head, exposed with the studio camera's lens.
+                auto* held = h.machine(h.place_parent(seat.owner), seat.owner, nullptr);
+                const int t = h.table(held, seat.board);
+                std::vector<double> pose(seat.pose.begin(), seat.pose.end());
+                pose.push_back(seat.head);
+                h.table_class(held, t, std::string("nodus.table-class.v1\nclass StudioCameraHead\n") + kPowerBoardFields + "field pose float64 7\n");
+                h.machine_power_board(held, t, seat.board, always_on(), {{"field_init", saved(FieldInitSettings{}.set("pose", pose))}});
+                h.row(held, t, "camera_head");
+            }
+            NodusHeadlessGraph* head_canvas = nullptr;
+            const auto head_table = nodus_headless_find_place(h.top, ("@" + seat.board).c_str(), &head_canvas);
+            if (head_table < 0 || !head_canvas) throw invalid("Spectral camera head " + seat.board);
+            int head_row = -1;
+            for (int r = 0; r < nodus_headless_get_module_row_count(head_canvas, head_table); ++r) {
+                GP_CanvasModuleRowInfo info{};
+                char id[512]{};
+                if (nodus_headless_get_module_row(head_canvas, head_table, r, &info, id, sizeof(id)) &&
+                    std::string_view(id).starts_with("camera_head")) { head_row = r; break; }
+            }
+            if (head_row < 0) throw invalid("Spectral shutter row of " + seat.board);
+            const auto worker = python_card(head_canvas, seat.board + " Spectral exposure", descriptor);
+            wire(head_canvas, {head_table, board_port(head_row, 6), worker, 0}, bytes, "Spectral shutter");
+            if (filaments >= 0) {
+                port_out(head_canvas, ("house.photo_exposure_started" + of).c_str(), head_table, head_row, 9,
+                         packets(sizeof(std::uint64_t), 4));
+                if (nodus_headless_connect_across(dimmer_canvas, filaments, board_port(0, int(k) + 1), head_canvas, head_table,
+                        board_port(head_row, 8), "Firing camera filament state", &bytes, error, sizeof(error)) < 0)
+                    throw std::runtime_error(std::string("Cannot wire the filament state: ") + error);
+            }
+            if (!rack_canvas) {
+                wire(head_canvas, {worker, 1, head_table, board_port(head_row, 7)}, bytes, "Spectral image return");
+            } else {
+                const auto retouch = python_card(rack_canvas, hdr_board + " retouch" + of, retouch_descriptor);
+                if (nodus_headless_connect_across(head_canvas, worker, 1, rack_canvas, retouch, 0,
+                        "Marble Studio completed HDR", &bytes, error, sizeof(error)) < 0 ||
+                    nodus_headless_connect_across(rack_canvas, retouch, 1, head_canvas, head_table, board_port(head_row, 7),
+                        "Marble Studio retouched image", &bytes, error, sizeof(error)) < 0)
+                    throw std::runtime_error(std::string("Cannot wire Marble Studio HDR retouch: ") + error);
+            }
+            const auto here = "@" + seat.board + ".camera_head:";
+            h.cable("@" + board + ".studio_lights:lamp levels > " + here + "lamp levels",
+                    "bytes 8 slots 2 type abstract-tensor dtype 7 empty skip");
+            if (studio && h.has("map_record_geometry")) {
+                auto dishes = h.lines_of("map_data_dish");
+                std::string dish;
+                if (dishes.size() != 1 || !(dishes.front() >> std::quoted(dish)) || filament_descriptor.empty())
+                    throw invalid("archived camera geometry and shutter timing");
+                const auto settings = saved(CameraHeadSettings{true});
+                if (!nodus_headless_set_row_state(head_canvas, head_table, head_row, settings.data(), settings.size()))
+                    throw invalid("archived camera head settings");
+                h.cable("@" + dish + ".data_dish:source geometry reference > " + here + "archive reference",
+                        "bytes 16 slots 1 keep 1 empty skip");
+            }
+            // Its spool: the desk's orders wait in the camera, which fires the lamps and its head one picture at a time.
+            // The studio camera's takes the desk's set pictures as well.
+            const int requesters = studio ? 2 : 1;
+            const int spool_table = h.table(head_canvas, seat.spool);
+            h.table_class(head_canvas, spool_table, std::string("nodus.table-class.v1\nclass CameraSpool\n") + kPowerBoardFields);
+            h.machine_power_board(head_canvas, spool_table, seat.spool, always_on(), {});
+            const int spool_row = h.row(head_canvas, spool_table, "camera_spool", saved(CameraSpoolSettings{requesters}));
+            port_out(head_canvas, ("house.camera_spool/" + seat.owner).c_str(), spool_table, spool_row, 2 * requesters + 2,
+                     packets(sizeof(CameraSpoolState), 4));
+            const auto spool = "@" + seat.spool + ".camera_spool:", lane = std::to_string(requesters - 1), number = std::to_string(k);
+            if (studio) {
+                h.cable(at + "photo order > " + spool + "order_0", tensors);
+                h.cable(spool + "taken_0 > " + at + "photo", photos);
+            }
+            h.cable(at + "camera order " + number + " > " + spool + "order_" + lane, tensors);
+            h.cable(spool + "taken_" + lane + " > " + at + "camera photo " + number, photos);
+            if (sync_board.empty()) {
+                h.cable(spool + "shutter > " + here + "photo order", tensors);
+                h.cable(here + "photo taken > " + spool + "photo", photos);
+            }
         }
+        if (!sync_board.empty()) {
+            lay_photo_rack(h, sync_board, int(seats.size()));
+            const auto sync = "@" + sync_board + ".photo_sync:";
+            for (std::size_t k = 0; k < seats.size(); ++k) {
+                const auto here = "@" + seats[k].board + ".camera_head:", spool = "@" + seats[k].spool + ".camera_spool:";
+                h.cable(spool + "shutter > " + sync + pin(k, 0), tensors);
+                h.cable(sync + pin(k, 1) + " > " + here + "photo order", tensors);
+                h.cable(here + "photo taken > " + sync + pin(k, 2), photos);
+                h.cable(sync + pin(k, 3) + " > " + spool + "photo", photos);
+            }
+            h.cable(sync + "lamp levels > @" + board + ".studio_lights:rack levels", tensors);
+        }
+        lay_photo_settings(h, seats);
+        return;
     }
     if (const auto rack = photo_rack_board(h); !rack.empty() && !lamps.lamps.empty()) {
-        lay_photo_rack(h, rack);
+        lay_photo_rack(h, rack, 1);
         const auto sync = "@" + rack + ".photo_sync:";
         h.cable(at + "photo order > " + sync + "photo order", tensors);
         h.cable(sync + "shutter > " + shutter, tensors);
@@ -1438,6 +1745,15 @@ void lay_panel_screens(HouseBuild& h) {
 // trigger pulls after the inventory and hands on what is not for a wall (lay_control_desk); the Room edit card answers it
 // (lay_edit_asker). Its parts are the walker's, and the soil outside a wall is the ground's when the house has one.
 constexpr const char* kWallPress = "Wall press";
+// A body the walker moves by orders, other than the player's own and the Resident's: what it uses goes by the map to the controls.
+bool actors_use_controls(const HouseBuild& h) {
+    for (auto& row : h.lines_of("map_occupant")) {
+        std::string identity, room;
+        bool local{};
+        if (row >> std::quoted(identity) >> std::quoted(room) >> local && !local && identity != "Resident") return true;
+    }
+    return false;
+}
 bool lays_wall_press(const HouseBuild& h) {
     return h.has("wall_press_target") && h.has("map_edit_clearance") && h.has("map_walk_board") && h.has("map_inventory_board");
 }
@@ -1528,7 +1844,8 @@ void lay_control_desk(HouseBuild& h) {
     const auto from_walker="@"+walker+".walk_collide:pickup ray";
     const auto to_inventory="@"+inventory+".inventory:aimed pickup";
     const auto to_walker="@"+walker+".walk_collide:unclaimed use";
-    const bool actor_uses=((h.pather_installed()&&h.has("map_video_lab_vcr"))||h.has("map_avatar_learning"))&&h.has("map_occupancy")&&!walker.empty();
+    const bool actor_uses = ((h.pather_installed() && h.has("map_video_lab_vcr")) ||
+        h.has("map_avatar_learning") || h.has("map_player_journeys") || actors_use_controls(h)) && h.has("map_occupancy") && !walker.empty();
     const auto actor_contract="bytes "+std::to_string(sizeof(studio::machines::ActorUseRay))+" slots 8 empty skip";
     const auto actor_from="@"+walker+".walk_collide:actor use ray";
     const auto actor_inventory="@"+inventory+".inventory:actor pickup";
@@ -1547,8 +1864,19 @@ void lay_control_desk(HouseBuild& h) {
     const bool wall_press = lays_wall_press(h);
     const bool handheld = !inventory.empty() && h.has("map_inventory_camera") &&
                           h.has("map_studio_spectral_photo") && !photo_desk_board(h).empty();
-    if ((wall_press && ground) || (handheld && (wall_press || ground)))
+    const auto cable_stocks = h.lines_of("map_bnc_stock");
+    if ((wall_press && ground) || (handheld && (wall_press || ground)) ||
+        (!cable_stocks.empty() && (wall_press || ground || handheld || cable_stocks.size() > 1)))
         h.split(inventory,"inventory",{"hands"},sizeof(studio::machines::ActorHand),false,false);
+    for (const auto& stock : cable_stocks) {
+        auto fields = std::istringstream(stock.str());
+        std::string bench;
+        if (inventory.empty() || !(fields >> std::quoted(bench))) throw std::runtime_error("Cable stock needs inventory");
+        h.cable(hand+"hands > @"+bench+"/Cable stock.bench_cable_stock:hands",
+                "bytes "+std::to_string(sizeof(studio::machines::ActorHand))+" slots 64 empty "+(h.has("map_bnc_mesh")?"skip":"any"));
+        h.cable("@"+bench+"/Cable stock.bench_cable_stock:stock remaining > "+hand+"edits",
+                "bytes "+std::to_string(sizeof(studio::machines::InventoryEdit))+" slots 8 empty skip");
+    }
     if (handheld) {
         if (wall_press || ground)
             h.split(inventory,"inventory",{"unclaimed fire"},sizeof(studio::machines::AdmittedFire),false,false);
@@ -1595,11 +1923,6 @@ void lay_control_desk(HouseBuild& h) {
         h.cable("@"+inventory+".inventory:shot request > @"+destination+".projectile_trigger:actor shot request",
                 "bytes "+std::to_string(sizeof(studio::machines::ActorShotRequest))+" slots 64 empty skip");
     }
-    if (targets.empty()) {
-        if (!walker.empty() && !inventory.empty()) h.cable(from_walker+" > "+to_inventory,ray_contract);
-        if(actor_uses&&!inventory.empty())h.cable(actor_from+" > "+actor_inventory,actor_contract);
-        return;
-    }
     studio::machines::ControlDeskSettings desk{static_cast<int>(targets.size())};
     std::uint64_t occupant{};
     for (auto& line:h.lines_of("map_occupant")) {
@@ -1635,6 +1958,11 @@ void lay_control_desk(HouseBuild& h) {
     if (auto lines=h.lines_of("map_view_rack");!lines.empty()) lines.front()>>std::quoted(camera)>>std::quoted(filter);
     if (auto lines=h.lines_of("map_blueprint");!lines.empty()) lines.front()>>std::quoted(blueprint);
     if (auto lines=h.lines_of("map_video_matrix");!lines.empty()) lines.front()>>std::quoted(matrix);
+    std::string joystick;
+    if (h.has("map_wired_head")) {
+        auto readers=h.lines_of("map_joystick_reader");
+        if (readers.size()==1) readers.front()>>std::quoted(joystick);
+    }
     std::vector<std::string> camera_heads;
     if (std::ifstream input(h.package/"camera-heads.txt");input)
         for (std::string owner,board;input>>std::quoted(owner)>>std::quoted(board);) {
@@ -1662,16 +1990,48 @@ void lay_control_desk(HouseBuild& h) {
         face.native_packet.assign(bytes,bytes+sizeof(packet));
     };
     const auto circuits=rocker_circuits(h);
+    const auto chips=chip_controls(h);
+    // A latch that lets go of what someone carries: it goes back to where it is kept.
+    std::map<std::string,studio::machines::InventoryOrder> releases;
+    for (auto& line : h.lines_of("map_item_release")) {
+        std::string control;
+        std::int64_t item{}, actor{};
+        if (!(line >> std::quoted(control) >> item >> actor) || inventory.empty() || !releases.try_emplace(control,studio::machines::InventoryOrder{0,actor,7,item}).second)
+            throw std::runtime_error("Invalid item release "+control);
+    }
     const auto action_index=[](const auto& names,const std::string& action) {
         const auto found=std::ranges::find(names,action);
         return found==names.end()?-1:int(found-names.begin());
     };
+    std::map<std::string,std::pair<std::string,BoardControl>> bench_controls;
+    for (auto& line : h.lines_of("map_bench_scalar")) {
+        std::string target, physical, field;
+        BoardControl control;
+        std::string kind;
+        if (!(line >> std::quoted(target) >> std::quoted(physical) >> std::quoted(field) >> control.lo >> kind) ||
+            field.size() >= control.field.size()) continue;
+        NodusHeadlessGraph* where = nullptr;
+        const auto module = nodus_headless_find_place(h.top, ("@" + target).c_str(), &where);
+        std::uint64_t count{};
+        const char* storage{};
+        if (module < 0 || !where ||
+            !nodus_headless_module_object_field(where, module, field.c_str(), &count, &storage) ||
+            count != 1 || !storage || std::string_view(storage) != "float64") continue;
+        std::ranges::copy(field, control.field.begin());
+        control.op = kind == "scale" ? BoardControl::detent_scale :
+                     kind == "switch" ? BoardControl::detent_cycle :
+                     kind == "sign" ? BoardControl::detent_sign : BoardControl::detent_add;
+        // Older bench records used 1 as the step for their two-position switches.
+        control.hi = kind == "switch" ? std::max(2., control.lo) : 0.;
+        bench_controls.emplace(physical, std::pair{target, control});
+    }
     // In PhongAction order (phong_board.h).
-    const std::array<std::string,10> phong_actions{"coverage","aa","bounce","redraw","ev","softness","lane","shader","layers",
-                                                   "marks"};
+    const std::array<std::string,11> phong_actions{"coverage","aa","bounce","redraw","ev","softness","lane","shader","layers",
+                                                   "marks","manual_quality"};
     const std::array<std::string,5> camera_actions{"lens","focus","iris","back","finder"};
     const std::array<std::string,6> light_source_actions{"source_select","source_adjust","source_falloff","source_priority","source_group","source_all"};
     const std::array<std::string,6> blueprint_actions{"map","reference","previous","next","publish","wall"};
+    const PlayerPermissions permissions(h.lines_of("map_player_rack"),h.lines_of("map_player_permission"));
     for (auto& line : h.lines_of("face_control")) {
         std::string owner,identity,label,machine,action;
         bool drag{};
@@ -1679,11 +2039,44 @@ void lay_control_desk(HouseBuild& h) {
               std::quoted(machine) >> std::quoted(action) >> drag)) continue;
         const auto found=sheet_boards.find(owner);
         ControlFace face;
-        face.field=action; face.board=-1;
-        if (found!=sheet_boards.end() && !drag && (action=="start" || action=="pause" || action=="select"))
+        face.field=action; face.board=-1; face.identity=identity;
+        face.guest_allowed=!permissions.fitted(owner)&&permissions.permits(identity,action);
+        const auto detents=[&](ControlSteps type,std::uint16_t offset) {
+            if (drag) { face.steps=type; face.steps_offset=offset; }
+        };
+        if (const auto bench = bench_controls.find(identity); bench != bench_controls.end()) {
+            const auto board = std::ranges::find(targets, bench->second.first, &ControlTarget::name);
+            if (board == targets.end()) continue;
+            face.board = int(board - targets.begin());
+            face.field = bench->second.second.field.data();
+            const auto* packet = reinterpret_cast<const std::uint8_t*>(&bench->second.second);
+            face.native_packet.assign(packet, packet + sizeof(BoardControl));
+            detents(ControlSteps::real, offsetof(BoardControl, value));
+        } else if (machine=="nodus.studio.joystick_reader" && action=="select" &&
+                   !joystick.empty() && joystick.substr(0,joystick.rfind('/'))==owner) {
+            route(face,"@"+joystick+".joystick_reader:pad selector",std::int32_t{});
+            detents(ControlSteps::integer,0);
+        } else if (machine=="bench_cable_stock" && !drag) {
+            CableJackPress press;
+            std::istringstream jack(action);
+            if (!(jack >> press.jack)) throw std::runtime_error("Invalid BNC face control " + identity);
+            route(face, "@"+owner.substr(0, owner.find('/'))+"/Cable stock.bench_cable_stock:plug", press);
+            face.actor_offset=offsetof(CableJackPress, actor);
+        } else if (found!=sheet_boards.end() && !drag && (action=="start" || action=="pause" || action=="select"))
             face.board=found->second;
         else if (machine=="dyno_cell_chip:dyno_cell" && dyno_board>=0)
             face.board=dyno_board;
+        else if (const auto release=releases.find(identity); release!=releases.end()) {
+            if(drag)continue;
+            face.field="release";
+            route(face,"@"+inventory+".inventory:inventory_order",release->second);
+        }
+        else if (const auto chip=chips.find(identity); chip!=chips.end()) {
+            BoardControl press{};
+            std::memcpy(&press,chip->second.press.data(),sizeof(press));
+            face.field=press.field.data();
+            route(face,"@"+chip->second.board+".board_controls:0",press);
+        }
         else if (machine=="nodus.studio.phong.panel" && compute.contains("nodus.studio.phong.raster")) {
             const int code=action_index(phong_actions,action);
             if(code<0)continue;
@@ -1699,10 +2092,15 @@ void lay_control_desk(HouseBuild& h) {
         } else if (machine=="nodus.studio.camera.head" && !camera.empty()) {
             const int code=action_index(camera_heads,owner);
             if(code<0)continue;
-            route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
+            if ((action=="direct_mis" || action=="manifold_nee") && h.has("map_studio_spectral_photo"))
+                route(face,"@"+owner+".camera_head:"+(action=="direct_mis" ? "direct MIS" : "manifold NEE"),
+                      std::int32_t(1));
+            else if (action=="view" || action=="finder")
+                route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
+            else continue;
         } else if (machine=="nodus.studio.video.matrix" && !matrix.empty()) {
             const std::string pin=action=="shell_source"?"shell_selector":action=="projector_source"?"projector_selector":action=="tv_source"?"tv_selector":"";
-            if(pin.empty())continue;
+            if(pin.empty() || (action=="tv_source" && !h.has("map_video_lab_tv")))continue;
             route(face,"@"+matrix+"/Video matrix board.video_switch:"+pin,std::int64_t(0));
         } else if (machine=="creature_view" && h.has("map_creature_view") && !drag) {
             // The menu's buttons: "automatic", "eyes", "face", "next", "kind <k>" for the next of the k-th kind, "choose <k>" for the k-th.
@@ -1725,6 +2123,28 @@ void lay_control_desk(HouseBuild& h) {
             if((board.empty() && !circuit) || drag)continue;
             // Some boards of a circuit are laid later: wire_rocker_circuits runs its cable.
             route(face,circuit ? "rocker "+owner : "@"+board+".power_switch:paddle",std::int32_t(1));
+        } else if (machine=="ups" && !drag) {
+            // A button of the UPS is an input of its simulation board's firmware: the column the board's program gives that name.
+            const auto board=std::ranges::find(targets,owner+"/Simulation board",&ControlTarget::name);
+            std::string floor,ups,program;
+            auto power=h.lines_of("map_blank_power");
+            if(board==targets.end()||power.size()!=1||!(power.front()>>std::quoted(floor)>>std::quoted(ups)>>std::quoted(program))||ups!=owner)continue;
+            BoardControl press{};
+            press.index=-1;
+            std::ifstream columns(h.packaged(program));
+            for(std::string text;std::getline(columns,text);) {
+                std::istringstream words(text);
+                std::string key,name;
+                if(int column{};words>>key>>name>>column&&key=="field"&&name==action)press.index=column;
+            }
+            if(press.index<0)throw std::runtime_error("The UPS program has no input "+action);
+            std::ranges::copy(std::string_view("firmware_state"),press.field.begin());
+            press.op=action=="test"?BoardControl::pulse:BoardControl::cycle;
+            press.value=1.;press.hi=2.;
+            face.board=int(board-targets.begin());
+            face.field="firmware_state";
+            const auto* packet=reinterpret_cast<const std::uint8_t*>(&press);
+            face.native_packet.assign(packet,packet+sizeof(press));
         } else if (machine=="blueprint" && !blueprint.empty()) {
             const int code=action_index(blueprint_actions,action);
             if(code<0)continue;
@@ -1771,61 +2191,87 @@ void lay_control_desk(HouseBuild& h) {
         if (!line || face.pose<0 || face.half[0]<=0. || face.half[1]<=0.) throw std::runtime_error("Invalid sheet machine button "+identity);
         desk.faces.push_back(std::move(face));
     }
-    const int table = h.table(h.house, "Control desk");
-    h.table_class(h.house, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
-    h.power_board(h.house, table, always_on(), {});
-    const int row = h.row(h.house, table, "control_desk",
+    std::string automator;
+    if (auto rack = h.lines_of("map_blank_service_rack"); !rack.empty()) {
+        std::string server;
+        if (rack.size() != 1 || !(rack.front() >> std::quoted(server) >> std::quoted(automator)) || automator.empty())
+            throw std::runtime_error("The minimum rack needs its Automator");
+    }
+    const bool aimed = !desk.faces.empty() || !automator.empty();
+    desk.local_hand=h.has("map_wired_head") && aimed && !walker.empty() && h.has("map_native_head_peer") && h.has("map_joystick_reader");
+    if (targets.empty() && !aimed) {
+        if (!walker.empty() && !inventory.empty()) h.cable(from_walker+" > "+to_inventory,ray_contract+" empty skip");
+        if (actor_uses && !inventory.empty()) h.cable(actor_from+" > "+actor_inventory,actor_contract);
+        wire_native_head_hand(h, {});
+        return;
+    }
+    auto* canvas = automator.empty() ? h.house : h.machine(h.house, automator);
+    const std::string control_board = automator.empty() ? "Control desk" : automator + "/Aim board";
+    const std::string endpoint = "@" + control_board + ".control_desk:";
+    const int table = h.table(canvas, control_board);
+    h.table_class(canvas, table, std::string("nodus.table-class.v1\nclass ControlDesk\n") + kPowerBoardFields);
+    h.power_board(canvas, table, always_on(), {});
+    const int row = h.row(canvas, table, "control_desk",
                           saved(desk));
-    if (!desk.faces.empty()) {
-        const int contacts = desk.boards + 8 + int(native_targets.size());
-        const int rows = nodus_headless_get_module_row_count(h.house, table);
+    if (aimed) {
+        const int contacts = desk.boards + (desk.local_hand ? 13 : 8) + int(native_targets.size());
+        const int rows = nodus_headless_get_module_row_count(canvas, table);
         if (gp_canvas_row_port_span(row, rows, contacts) != contacts)
             throw std::runtime_error("The control desk has insufficient contacts for its aimed controls");
     }
-    port_in(h.house, "board_controls", table, row, 0,
+    port_in(canvas, "board_controls", table, row, 0,
             packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControlOrder)), 256));
     const auto controls = packets(static_cast<std::int32_t>(sizeof(studio::machines::BoardControl)), 32);
     char error[256]{};
     for (std::size_t k = 0; k < targets.size(); ++k) {
         const auto& target = targets[k];
-        if (nodus_headless_connect_across(h.house, table, board_port(row, 1 + int(k)), target.graph, target.table,
+        if (nodus_headless_connect_across(canvas, table, board_port(row, 1 + int(k)), target.graph, target.table,
                                           board_port(target.row, 0), ("controls_" + target.name).c_str(), &controls,
                                           error, sizeof(error)) < 0)
             throw std::runtime_error(target.name + ": cannot wire its controls: " + error);
+        if (!nodus_headless_set_port_empty(target.graph, target.table, board_port(target.row, 0), nodus::kPortEmptySkip))
+            throw std::runtime_error(target.name + ": its controls must be optional between hand gestures");
     }
     for (std::size_t k=0;k<native_targets.size();++k) {
         const int size=desk.native_outputs[k];
-        const auto output="@Control desk.control_desk:"+std::to_string(desk.boards+3+int(k));
+        const auto output=endpoint+std::to_string(desk.boards+3+int(k));
         if (native_targets[k].starts_with("rocker ")) { h.paddles[native_targets[k].substr(7)]=output; continue; }
-        const auto wire=size<0 ? "bytes 8 slots 8 type abstract-tensor dtype 16" : "bytes "+std::to_string(size)+" slots 8";
+        auto wire=size<0 ? "bytes 8 slots 8 type abstract-tensor dtype 16" : "bytes "+std::to_string(size)+" slots 8";
+        // A rear or front rocker keeps its position between hand actions.
+        if (native_targets[k].ends_with(".power_switch:paddle") ||
+            native_targets[k].ends_with(".joystick_reader:pad selector")) wire += " empty skip";
+        if (native_targets[k].ends_with(".bench_cable_stock:plug")) wire += h.has("map_bnc_mesh") ? " empty skip" : " empty any";
         h.cable(output+" > "+native_targets[k],wire);
     }
     if (!walker.empty()) {
-        if (!desk.faces.empty()) {
-            h.cable(from_walker+" > @Control desk.control_desk:aimed controls",ray_contract);
+        if (aimed) {
+            h.cable(from_walker+" > "+endpoint+"aimed controls",ray_contract+" empty skip");
             if(actor_uses) {
-                h.cable(actor_from+" > @Control desk.control_desk:actor controls",actor_contract);
-                h.cable("@Control desk.control_desk:actor pickup ray > "+(inventory.empty()?actor_return:actor_inventory),actor_contract);
+                h.cable(actor_from+" > "+endpoint+"actor controls",actor_contract);
+                h.cable(endpoint+"actor pickup ray > "+(inventory.empty()?actor_return:actor_inventory),actor_contract);
             }
             h.split(walker,"walk_collide",{"control aim"},sizeof(studio::machines::InventoryPickupRay),false,true);
-            h.cable("@"+walker+".walk_collide:control aim > @Control desk.control_desk:control aim",ray_contract);
+            h.cable("@"+walker+".walk_collide:control aim > "+endpoint+"control aim",ray_contract+" empty skip");
             if(h.has("map_native_head_peer"))
-                h.cable("@Control desk.control_desk:display pointer > @Native head pointer.tcp_byte_stream:send",
+                h.cable(endpoint+"display pointer > @Native head pointer.tcp_byte_stream:send",
                         "bytes "+std::to_string(sizeof(NodusShellPointer))+" slots 2 empty skip");
-            else port_out(h.house,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
+            else port_out(canvas,nodus_shell_pointer,table,row,desk.boards+4+int(native_targets.size()),
                           packets(sizeof(NodusShellPointer),2));
             // A control on a stand that the photo desk moves is pressed where the stand now is.
             if (!photo_desk.empty() && std::ranges::any_of(desk.faces,[](const auto& face) { return face.pose>0; }))
-                h.cable("@"+photo_desk+".photo_desk:stands > @Control desk.control_desk:moved parts",
+                h.cable("@"+photo_desk+".photo_desk:stands > "+endpoint+"moved parts",
                         "bytes "+std::to_string(sizeof(WalkEdit))+" slots 64 empty skip");
+            for (const auto& poses : h.desk_poses)
+                h.cable(poses+" > "+endpoint+"moved parts","bytes "+std::to_string(sizeof(WalkEdit))+" slots 256 empty skip");
             if (!inventory.empty())
-                h.cable("@Control desk.control_desk:pickup ray > "+to_inventory,ray_contract);
-            else h.cable("@Control desk.control_desk:pickup ray > "+to_walker,ray_contract);
+                h.cable(endpoint+"pickup ray > "+to_inventory,ray_contract);
+            else h.cable(endpoint+"pickup ray > "+to_walker,ray_contract);
         } else if (!inventory.empty()) {
             h.cable(from_walker+" > "+to_inventory,ray_contract);
             if(actor_uses)h.cable(actor_from+" > "+actor_inventory,actor_contract);
         }
     }
+    wire_native_head_hand(h, desk.local_hand ? control_board : std::string{});
 }
 
 // The creature view's machine (map_creature_view): its board looks through the eyes of the living things the map names (map_living),
@@ -1942,10 +2388,15 @@ void lay_edit_asker(HouseBuild& h) {
 
 }  // namespace
 
+void build_blank_inventory(HouseBuild& h) {
+    lay_objects(h);
+    lay_inventory(h);
+}
+
 void build_creature_view(HouseBuild& h) {
-    if (!h.has("map_creature_view")) return;
-    lay_creature_view(h);
-    lay_control_desk(h);
+    if (h.has("map_creature_view")) lay_creature_view(h);
+    if (h.has("map_dyno_cell") || h.has("map_bench")) lay_panel_screens(h);
+    if (!h.has("map_player_journeys")) lay_control_desk(h);
 }
 
 void restore_raster_job_rows(HouseBuild& h) {
@@ -2011,6 +2462,13 @@ void cable_avatar_learning(HouseBuild& h) {
         h.cable(walk + identity + " receipt > " + control + "actor receipt",
                 "bytes " + std::to_string(sizeof(studio::WalkReceipt)) + " slots 1 empty skip");
     }
+}
+
+void build_player_state(HouseBuild& h) {
+    lay_house_map(h);
+    lay_objects(h);
+    lay_inventory(h);
+    lay_control_desk(h);
 }
 
 void build_objects(HouseBuild& h) {

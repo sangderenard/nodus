@@ -1,4 +1,5 @@
-// graph_share: lets the peer of a link look at this graph (graph_peer.h), and do nothing else. It stands above the
+// graph_share: lets the peer of a link look at this graph (graph_peer.h), and, only where it was told to, say how the graph
+// fuses and encapsidates itself (instance_policy.h). Nothing else can be asked through it. It stands above the
 // link's bulk send row. Ports: "looks" in, "ask" out to the canvas's hook port, "answers" in from it. A Look becomes at
 // most two requests this row writes itself: listen to the paths for a while, and one TimingSnapshot. The snapshot goes on
 // the stack, for the send row, and after it, one at a time, those of the instances this one looks at itself. Looks that arrive while one is being answered are answered by it: the newest is enough.
@@ -32,15 +33,17 @@ public:
             default: return {};
         }
     }
-    // Saved: whether it may also give what its cables carry. A row without a state gives the graph and its readings only.
+    // Saved: bit 0, whether it may also give what its cables carry; bit 1, whether it takes orders. A row without a state gives the
+    // graph and its readings only.
     bool serialize(OutputArchive& out) const override {
-        const uint32_t state[2] = {kMagic, gives_samples_ ? 1u : 0u};
+        const uint32_t state[2] = {kMagic, (gives_samples_ ? 1u : 0u) | (takes_orders_ ? 2u : 0u)};
         return out.write(state, sizeof(state));
     }
     bool deserialize(InputArchive& in) override {
         uint32_t state[2]{};
-        if (!in.read(state, sizeof(state)) || state[0] != kMagic || state[1] > 1) return false;
-        gives_samples_ = state[1] != 0;
+        if (!in.read(state, sizeof(state)) || state[0] != kMagic || state[1] > 3) return false;
+        gives_samples_ = (state[1] & 1) != 0;
+        takes_orders_ = (state[1] & 2) != 0;
         return true;
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -51,11 +54,14 @@ public:
         size_t got = 0;
         while (ports->consume(ports->host, 0, &h, sizeof(h), &got) && got == sizeof(h)) {
             peer::Look look;
-            if (!peer::read_look(h, look)) {}
+            if (peer::kind_of(h) == peer::Kind::order) take(h);
+            else if (!peer::read_look(h, look)) {}
             else if (look.columns) { columns_ = gives_samples_ ? int32_t(look.columns) : 0; sample_tag_ = look.tag; }
             else { look_ = look; wanted_ = true; }
             nodus_tensor_destroy(h);
         }
+        if (!order_.empty() && ports->can_publish(ports->host, 1, 1) &&
+            ask(ports, hook::request(hook::Op::InstancePolicy, order_tag_, -1, -1, -1, -1, order_, nullptr, 0))) order_.clear();
         if (columns_ && !sampling_ && ports->can_publish(ports->host, 1, 1)) {
             sampling_ = ask(ports, hook::request(hook::Op::EdgeSamples, sample_tag_, -1, -1, columns_, 0, "", nullptr, 0));
             if (sampling_) columns_ = 0;
@@ -75,6 +81,17 @@ public:
         ValueTypeId top = kInvalidValueTypeId;
         nodus::tensors::AbstractTensorHandle waiting{};
         if (raw_stack_peek_type(stack, top) && top == tensor && raw_stack_peek_abstract_tensor(stack, waiting) && waiting.id) return;
+        if (refused_) {
+            const std::string why = "It was started without letting this page change it (--share-control)";
+            hook::Result no;
+            no.op = uint32_t(hook::Op::InstancePolicy); no.tag = order_tag_;
+            std::vector<uint8_t> bytes(sizeof(no) + why.size());
+            std::memcpy(bytes.data(), &no, sizeof(no));
+            std::memcpy(bytes.data() + sizeof(no), why.data(), why.size());
+            const uint64_t t = peer::tensor_of(bytes.data(), bytes.size());
+            if (t && raw_stack_push_abstract_tensor(stack, {t})) { refused_ = false; return; }
+            if (t) nodus_tensor_destroy(t);
+        }
         while (ports->consume(ports->host, 2, &h, sizeof(h), &got) && got == sizeof(h)) {
             hook::Result head;
             const bool read = nodus_tensor_read(h, 0, &head, sizeof(head)) == int64_t(sizeof(head));
@@ -83,6 +100,11 @@ public:
             if (read && head.op == uint32_t(hook::Op::EdgeSamples)) {
                 sampling_ = false;
                 if (head.status == 1 && raw_stack_push_abstract_tensor(stack, {h})) return;
+                nodus_tensor_destroy(h);
+                continue;
+            }
+            if (read && head.op == uint32_t(hook::Op::InstancePolicy)) {
+                if (raw_stack_push_abstract_tensor(stack, {h})) return;
                 nodus_tensor_destroy(h);
                 continue;
             }
@@ -96,6 +118,20 @@ public:
         }
     }
 private:
+    // The newest order counts. Its text alone is kept: what is asked of the canvas is written here.
+    void take(uint64_t h) {
+        NodusTensorDesc d{};
+        if (nodus_tensor_describe(h, &d) != NODUS_OK) return;
+        std::vector<uint8_t> bytes(size_t(d.total_bytes));
+        hook::RequestHead head;
+        std::string text;
+        const uint8_t* data = nullptr;
+        if (nodus_tensor_read(h, 0, bytes.data(), bytes.size()) != int64_t(bytes.size()) || !hook::parse(bytes.data(), bytes.size(), head, text, data) ||
+            head.data_bytes || text.empty()) return;
+        order_tag_ = head.tag;
+        if (takes_orders_) order_ = std::move(text);
+        else refused_ = true;
+    }
     static bool ask(const ToolRowPortAccess* ports, const std::vector<uint8_t>& bytes) {
         const uint64_t t = peer::tensor_of(bytes.data(), bytes.size());
         if (t && ports->publish(ports->host, 1, &t, sizeof(t))) return true;
@@ -104,7 +140,9 @@ private:
     }
     static constexpr uint32_t kMagic = 0x3153474Eu;            // "NGS1"
     const char* id_;
-    bool gives_samples_ = false, sampling_ = false;
+    bool gives_samples_ = false, sampling_ = false, takes_orders_ = false, refused_ = false;
+    std::string order_;                                         // not asked of the canvas yet
+    uint64_t order_tag_ = 0;
     int32_t columns_ = 0;                                       // asked for and not yet passed on
     uint64_t sample_tag_ = 0;
     peer::Look look_{};

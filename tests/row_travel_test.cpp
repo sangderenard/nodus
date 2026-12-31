@@ -50,6 +50,9 @@ int main(int argc, char** argv) {
     CHECK(work::row_file_name_ok("include/a b/c.h") && !work::row_file_name_ok("../a") && !work::row_file_name_ok("a/../b") && !work::row_file_name_ok("/a") &&
           !work::row_file_name_ok("C:/a") && !work::row_file_name_ok("a\\b") && !work::row_file_name_ok("a//b") && !work::row_file_name_ok(""));
 
+    CHECK(nodus::plugin_versions::external_archive_path("F:/staged camera/source.cpp") == "outside/F/staged camera/source.cpp");
+    CHECK(nodus::plugin_versions::external_archive_path("/tmp/staged camera/source.cpp") == "outside/tmp/staged camera/source.cpp");
+
     NodusHeadlessGraph *asks = nodus_headless_create(), *works = away ? nullptr : nodus_headless_create();
     std::vector<std::string> ids;
     for (const char* name : {"chain_widen", "chain_heavy", "chain_narrow", "chain_odd"}) {

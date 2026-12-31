@@ -124,9 +124,9 @@ inline void lay_view_between(NodusHeadlessGraph* canvas, int view, int row) {
 
 inline constexpr const char* graph_view_table_name = "Graph view";
 // The head's graph view (house/graph_view.cpp), with its own link to the house.
-inline void lay_graph_view(NodusHeadlessGraph* canvas, const char* view_tool, const char* stream_tool) {
+inline void lay_graph_view(NodusHeadlessGraph* canvas, const char* view_tool, const char* stream_tool, const PolicyLink& to = head_policy) {
     const auto [view, row] = lay_row(canvas, graph_view_table_name, view_tool, {});
-    const auto [link, stream] = lay_policy_stream(canvas, head_policy, stream_tool, true);
+    const auto [link, stream] = lay_policy_stream(canvas, to, stream_tool, true);
     lay_view_between(canvas, view, row);
     const NodusHeadlessFifoConfig tensors{8, 4, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
     lay_cable(canvas, {view, row_contact(row, 11), link, row_contact(stream, 0)}, tensors);

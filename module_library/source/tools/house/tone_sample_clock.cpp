@@ -4,6 +4,7 @@
 #include "row_settings.h"
 
 #include "tool_api.h"
+#include "common/tensors/abstraction/tensor_abi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -62,9 +63,18 @@ public:
         while (owed_ >= period_) {
             for (; next_ < outputs_; ++next_) {
                 auto& block = held_[static_cast<std::size_t>(next_)];
+                // Plugging a cable into a jack disconnects this crystal's silent normal.
+                // The other open jacks still need their clocks.
+                if (ports.connected && !ports.connected(ports.host, 1 + next_)) {
+                    if (block) nodus_tensor_destroy(block);
+                    block = 0;
+                    continue;
+                }
                 // The silent block for this wire: the one in hand, else the mint's next blank.
-                if (!block && !ports.consume(ports.host, 1 + outputs_ + next_, &block, sizeof(block), &used)) return;
-                if (used != sizeof(block)) { block = 0; return; }
+                if (!block) {
+                    if (!ports.consume(ports.host, 1 + outputs_ + next_, &block, sizeof(block), &used)) return;
+                    if (used != sizeof(block)) { block = 0; return; }
+                }
                 if (!block) return;
                 if (!ports.can_publish(ports.host, 1 + next_, 1)) return;
                 if (!ports.publish(ports.host, 1 + next_, &block, sizeof(block))) return;

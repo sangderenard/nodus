@@ -114,6 +114,13 @@ int main(int argc, char** argv) {
         if(!check(back && back->ticket==7 && back->width==64 && back->height==32 && back->eye==order.eye &&
                   back->direction==order.direction && back->up==order.up && back->vertical_fov==40. && back->ev==-.25 && back->studio==order.studio &&
                   back->subject==order.subject && back->parts==order.parts && back->stands==order.stands,"round trip"))return 1;
+        auto background=order;
+        background.idle=true;
+        const auto patient=decode_photo_order(encode_photo_order(background));
+        background.window=PhotoWindow{8,8,16,6};
+        const auto cropped=decode_photo_order(encode_photo_order(background));
+        if(!check(!back->idle && patient && patient->idle && !patient->window && patient->stands==order.stands &&
+                  cropped && cropped->idle && cropped->window==background.window,"background orders"))return 1;
         const auto refused=[&](std::size_t at,double value) {
             auto bad=words;bad[at]=value;
             return !decode_photo_order(bad);

@@ -15,9 +15,11 @@
 // there is one definition of every format.
 #include "nodus_headless_abi.h"
 #include "tool_api.h"
+#include "house/map_region.h"
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <set>
 #include <optional>
@@ -26,6 +28,8 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+namespace studio::machines { struct BoardPhotoSettings; }
 
 namespace house_build {
 
@@ -72,7 +76,9 @@ struct HouseBuild {
     void check_places() const;
     std::string map_identity;
     std::map<std::string, std::string> placement_rooms;
+    studio::machines::MapRegions regions, placement_bounds;
     std::vector<std::string> machine_capsules;
+    std::map<std::string, std::string> bounded_placement_rooms;
     void read_places();
     std::filesystem::path packaged(const std::string& relative) const { return package / relative; }
     // Where a library built from a packaged folder lives: under the module library, never in the package. The package
@@ -123,6 +129,11 @@ struct HouseBuild {
     std::multimap<std::string, Split> splits;                 // by the source table's identity
     // The control desk's output for each rocker circuit, by its owner: the desk is laid before some of their tables stand.
     std::map<std::string, std::string> paddles;
+    std::set<std::string> strip_fed;       // boards whose line comes from their own rack's strip, not from the cabinet's UPS (build_chips)
+    std::vector<std::string> own_clocks;   // boards that run once a tick on a thread of their own, whatever has come (build_cables)
+    struct InventoryReader { std::string port, to, contract; };
+    std::vector<InventoryReader> inventory_readers;           // what machines take from the inventory, which is laid after them (build_chips.cpp)
+    std::vector<std::string> desk_poses;       // where moving bodies that carry buttons send their poses (build_chips.cpp)
     // Says which row ports have more than one cable: only the first of them carries anything.
     void report_doubled_cables() const;
 };
@@ -146,7 +157,7 @@ inline constexpr char kPowerBoardFields[] = "field powered int64 1\nfield boot i
 // supply is good; without it a mode 1 or 2 latch stays off until its switch is pressed.
 Bytes latch_settings(std::uint32_t mode, double on_volts, double off_volts, std::uint32_t good_turns, bool was_on = false);
 Bytes on_mains();                      // a latch with a supply: on at 85 V, off below 60 V, after two turns of good supply
-Bytes switch_settings(bool closed);    // a rear rocker's contact on the power board, above the latch (power_switch.cpp)
+Bytes switch_settings(bool closed, double initial_line = 0.);    // a rear rocker's contact on the power board, above the latch (power_switch.cpp)
 // A machine's rear rocker: the face_control records of machine "power" on the placement `owner`, whose action is the
 // position the rocker starts in ("on" or "off"). Nothing when the machine has no rocker; else whether it starts ON.
 std::optional<bool> rear_rocker(const HouseBuild&, const std::string& owner);
@@ -210,18 +221,36 @@ void carry_power(HouseBuild&, Carry&, bool restore);
 void carry_paddles(HouseBuild&, Carry&, bool restore);
 
 void build_machines(HouseBuild&);       // map_machine / map_place / map_seed / map_read: the map and the House
+void build_map_machine(HouseBuild&);    // the authored map machine in the current map root
 void build_compute(HouseBuild&);        // map_compute_*, map_resident_*, video matrix, displays, slime, phong
 void build_power(HouseBuild&);          // estate backbone (map_mv_*), house power, plant, generator, energy controller
 void build_outdoors(HouseBuild&);       // heavens, pond, ground, irrigation, terrain
 void build_timing(HouseBuild&);         // room, desk and render timing cards, socketed boards' cards
 void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, the curtain cards
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
+void build_blank_server_ring(HouseBuild&);
+void build_blank_graph_board(HouseBuild&);
+void build_blank_power(HouseBuild&);
+// One supply's volts to every load (its port, its cable's contract), eight outlets a strip: port_split tables `strip`<from>-<to>.
+void distribute_volts(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& strip, const std::string& source,
+                      const std::vector<std::pair<std::string, std::string>>& loads, std::size_t first, std::size_t last);
+void wire_blank_power(HouseBuild&);
+void build_blank_inventory(HouseBuild&);
 void build_device_peer(HouseBuild&,const std::filesystem::path&); // independent local input/display/audio endpoint
 void build_benches(HouseBuild&);        // map_bench, map_phosphor: a bench of instruments, each its own table, and its tube's screen
 void build_plants(HouseBuild&);         // map_plants: object tables of growing plants, cabled to the walker
 void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
+void build_chip_machines(HouseBuild&);  // map_chip_machine: machines whose tables their package's chip programs spell out
+// A control that belongs to a chip machine: the table it is on and what a press does there (map_chip_control).
+struct ChipControl { std::string board; std::vector<std::uint8_t> press; };
+std::map<std::string, ChipControl> chip_controls(const HouseBuild&);
+// The layers of the rack's photograph that show a board's own fields (map_photo_state); `scalar` says a field is one number.
+studio::machines::BoardPhotoSettings board_photos(const HouseBuild&, const std::string& board, const std::function<bool(const std::string&)>& scalar);
+void wire_native_head_hand(HouseBuild&, const std::string& control_board);
 void build_play_boundary(HouseBuild&);  // the map's native player controls and video transport
+void cable_equipment_poses(HouseBuild&);  // map_photo_state: the boards the rack's photograph follows
 void build_objects(HouseBuild&);        // object classes and store, house map, inventory, occupants
+void build_player_state(HouseBuild&);   // map register and inventory for a map with authored player seats
 void build_fabricators(HouseBuild&);    // each fabricator's output row: finished jobs become units, cabled to the register and inventory
 void build_records(HouseBuild&);        // the records cabinet: units and stock filed in a database of catalogue rows; the register cabled to it
 void build_outdoors_cards(HouseBuild&);  // the cables to the outdoor machines' cabled card sockets, once all is laid

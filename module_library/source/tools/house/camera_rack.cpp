@@ -2023,7 +2023,7 @@ public:
     void shutdown() override { clear_photo(); }
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 11; }
+    int32_t row_port_count() const override { return 14; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Return,1.f,.5f,"pose",8};
@@ -2036,6 +2036,9 @@ public:
         case 8: return {ToolPortKind::Argument,0.f,.6f,"filament state",8};
         case 9: return {ToolPortKind::Return,1.f,.65f,"exposure started",8};
         case 10: return {ToolPortKind::Argument,0.f,.72f,"archive reference",sizeof(RecordedGeometryReference)};
+        case 11: return {ToolPortKind::Argument,0.f,.75f,"direct MIS",sizeof(std::int32_t)};
+        case 12: return {ToolPortKind::Argument,0.f,.78f,"manifold NEE",sizeof(std::int32_t)};
+        case 13: return {ToolPortKind::Argument,0.f,.85f,"photo settings",8};   // photo_settings.h's lines
         default: return {ToolPortKind::Argument,0.f,.9f,"spectral image",8};
         }
     }
@@ -2054,7 +2057,14 @@ public:
         std::size_t used{};
         const bool spectral = ports.connected && ports.connected(ports.host, 6);
         const bool timed = spectral && ports.connected(ports.host, 9);
-        if (spectral) read_text(ports, 5, lamp_levels_);
+        for (int pin : {11, 12}) {
+            for (std::int32_t press{}; ports.consume(ports.host, pin, &press, sizeof(press), &used);)
+                if (spectral && used == sizeof(press) && press == 1) sampling_ ^= 1u << (pin - 11);
+        }
+        if (spectral) {
+            read_text(ports, 5, lamp_levels_);
+            read_text(ports, 13, photo_settings_);
+        }
         if (timed) read_text(ports, 8, filament_state_);
         const bool archived = timed && settings_.archive_exposure;
         if (archived) {
@@ -2101,6 +2111,7 @@ public:
                 if (nodus_tensor_read(incoming.id, 0, words.data(), desc.total_bytes) == std::int64_t(desc.total_bytes) &&
                     decode_photo_order(words)) {
                     order_ = std::exchange(incoming.id, 0);
+                    shutter_sampling_ = sampling_;
                     if (timed && words[2] > 0 && words[3] > 0) {
                         duration_ = shutter_duration();
                         elapsed_ = 0.;
@@ -2167,7 +2178,9 @@ private:
         NodusTensorDesc desc{};
         if (nodus_tensor_describe(order_, &desc) != NODUS_OK) return;
         const std::array<std::uint32_t, 2> header{static_cast<std::uint32_t>(desc.shape[0]), head};
-        std::string light = lamp_levels_;
+        std::string light = lamp_levels_ + photo_settings_;
+        if (shutter_sampling_)
+            light += "spectral_sampling " + std::to_string(shutter_sampling_) + "\n";
         if (std::getenv("NODUS_HOUSE_CAMERA_SHOE_FLASH"))
             light += "shoe_sync 0\n";
         if (!slices_.empty()) {
@@ -2239,6 +2252,7 @@ private:
         ticket_.reset();
         lamp_levels_.clear();
         filament_state_.clear();
+        photo_settings_.clear();
         slices_.clear();
         archive_slices_.clear();
         geometry_ = {};
@@ -2251,6 +2265,7 @@ private:
     std::optional<PhotoTaken> image_;
     std::string lamp_levels_;
     std::string filament_state_;
+    std::string photo_settings_;
     std::vector<std::pair<double, std::string>> slices_;
     struct ArchiveSlice {
         double start{};
@@ -2263,6 +2278,7 @@ private:
     RecordedCameraPose shutter_pose_{};
     double duration_{}, elapsed_{};
     std::optional<std::uint64_t> slice_tick_;
+    unsigned sampling_{}, shutter_sampling_{};
 };
 } // namespace
 

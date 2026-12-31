@@ -9,12 +9,15 @@
 //  With live browser players, the last: the inventory orders of theirs (InventoryOrder: the slot a player chose, and what
 //  a player who leaves carries put back).
 #include "row_settings.h"
+#include "actor_access.h"
 #include "projectile_signals.h"
 #include "walk_signals.h"
+#include "pather_signals.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,7 +29,7 @@ namespace map_console {
 enum Action : std::int64_t {
     seek = 1, freeze, mute, ban, teleport, floor, follow, zoom, pan_left, pan_right, pan_up, pan_down, select
 };
-enum Flag : std::int64_t { frozen = 1, muted = 2, banned = 4, unconscious = 8 };
+enum Flag : std::int64_t { frozen = 1, muted = 2, banned = 4, unconscious = 8, guest = 16 };
 inline constexpr int pins = 12;
 }
 struct MapOrder {
@@ -52,6 +55,11 @@ struct MapActorMovement {
     std::uint64_t keyed{}; // 0 authored, 1 active live actor, 2 terminal physical seat
 };
 static_assert(sizeof(MapActorMovement)==184);
+// Journey orders name an admitted session. The map supplies the position.
+struct MapPlayerJourney {
+    navigation::PlayerJourneySeat seat{};
+    navigation::FpsDestination destination{};
+};
 // A use request resolved from native playback, before the map grants actor custody.
 // It names the same accepted feet as the preceding occupant move. No client-provided eye enters this record.
 struct MapUseCandidate {
@@ -60,15 +68,16 @@ struct MapUseCandidate {
     std::array<double,3> feet{}, eye{}, direction{};
 };
 struct AdmittedUse {
-    std::uint64_t actor{};
+    ActorAccess actor{};
     std::array<double,3> eye{}, direction{};
 };
 // A map-authorized shot intent. The inventory, not the presentation client, decides
 // which held weapon/ammunition can actually fire, and issues the ordinary projectile request.
 struct AdmittedFire {
-    std::uint64_t actor{};
+    ActorAccess actor{};
     std::array<double,3> eye{}, direction{};
 };
+static_assert(sizeof(AdmittedUse)==56 && sizeof(AdmittedFire)==56);
 // A trigger pull from a native physical walker, rather than a recorded presentation.
 // An empty identity denotes the map's authored local control slot; an authored actor names its seat.
 struct LiveFireIntent {
@@ -77,10 +86,28 @@ struct LiveFireIntent {
 };
 using LiveUseIntent=LiveFireIntent;
 struct MapPlaybackEvent {
-    enum Kind : std::uint64_t { present, use, trigger, live_enter, live_control, live_leave };
+    enum Kind : std::uint64_t { present, use, trigger, live_enter, live_control, live_leave, network_request, player_service };
     Kind kind{present};
     MapUseCandidate frame{};
 };
+// Only a request to use a particular part. The map identifies the admitted
+// actor, Walk captures the ray, and Inventory decides what it actually hit.
+struct MapPlayerService {
+    navigation::PlayerJourneySeat seat{};
+    std::int64_t ticket{}, target{};
+};
+inline MapPlaybackEvent map_service_event(const MapPlayerService& request) {
+    MapPlaybackEvent event{};
+    event.kind=MapPlaybackEvent::player_service;
+    static_assert(sizeof(MapPlayerService)<=sizeof(MapUseCandidate));
+    std::memcpy(&event.frame,&request,sizeof(request));
+    return event;
+}
+inline MapPlayerService map_service(const MapPlaybackEvent& event) {
+    MapPlayerService request{};
+    std::memcpy(&request,&event.frame,sizeof(request));
+    return request;
+}
 inline MapPlaybackEvent map_control_event(const KeyedActorControl& control,std::uint64_t session=0) {
     MapPlaybackEvent event{};event.kind=MapPlaybackEvent::live_control;
     static_assert(sizeof(KeyedActorControl)+sizeof(session)<=sizeof(MapUseCandidate));
@@ -94,10 +121,12 @@ inline std::uint64_t map_control_session(const MapPlaybackEvent& event) {
     std::uint64_t session{};std::memcpy(&session,reinterpret_cast<const std::byte*>(&event.frame)+sizeof(KeyedActorControl),sizeof(session));return session;
 }
 struct MapLiveMode {
+    enum SeatKind : std::uint64_t { legacy = 0, public_guest = 1, authenticated = 2 };
     WalkActorIdentity identity{};
     std::int64_t room{-1};
     std::array<double,3> eye{},direction{};
     std::uint64_t session{},return_ticket{};
+    std::uint64_t seat_kind{};
 };
 inline MapPlaybackEvent map_mode_event(MapPlaybackEvent::Kind kind,const MapLiveMode& mode) {
     MapPlaybackEvent event{};event.kind=kind;static_assert(sizeof(MapLiveMode)<=sizeof(MapUseCandidate));
@@ -125,6 +154,10 @@ inline constexpr int slot_values = 5;
 // retain the original tensor layout.
 inline constexpr std::uint32_t network_camera_magic=0x31434d48;
 inline constexpr int network_camera_header=3,network_camera_values=10;
+// V2 adds free public and reserved places. V3 follows these with the number
+// of active seats and (slot, session low, session high) for each. Camera
+// observations follow the seats and may be absent, including on text maps.
+inline constexpr int network_seat_header=6,network_seat_values=3;
 }
 // The row "house_map", made with no arguments: its settings are the local player's slot, the occupant capacity and
 // the identity bytes per occupant, authored avatar hit groups and learning subscribers (row_settings.h, 'HMAP' version 3),
@@ -145,10 +178,24 @@ struct HouseMapSettings {
     bool keyed_live_actors{};
     std::int64_t keyed_spawn_room{-1};
     std::array<double,3> keyed_spawn_eye{},keyed_spawn_direction{};
+    bool retain_inventory_on_disconnect{};
+    bool player_journeys{};
+    // Absent on older saved maps. A fitted player machine supplies separate
+    // guarantees for signed-in players and for the public.
+    struct SeatLimits {
+        std::uint32_t reserved{4}, public_seats{};
+    };
+    std::optional<SeatLimits> seat_limits;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HMAP"), keyed_live_actors?5:4) || !w(local)(capacity)(identity_bytes).ok) return false;
-        return w(hit_groups)(learning_actors)(circulation_enabled).ok && (!keyed_live_actors || w(keyed_live_actors)(keyed_spawn_room)(keyed_spawn_eye)(keyed_spawn_direction).ok);
+        if ((retain_inventory_on_disconnect || player_journeys || seat_limits) && !keyed_live_actors) return false;
+        const auto version = seat_limits ? 8 : player_journeys ? 7 : retain_inventory_on_disconnect ? 6 : keyed_live_actors ? 5 : 4;
+        if (!house::open_settings(w, house::magic("HMAP"), version) || !w(local)(capacity)(identity_bytes).ok) return false;
+        if (!w(hit_groups)(learning_actors)(circulation_enabled).ok) return false;
+        if (keyed_live_actors && !w(keyed_live_actors)(keyed_spawn_room)(keyed_spawn_eye)(keyed_spawn_direction).ok) return false;
+        return (version < 6 || w(retain_inventory_on_disconnect).ok) &&
+               (version < 7 || w(player_journeys).ok) &&
+               (!seat_limits || w(seat_limits->reserved)(seat_limits->public_seats).ok);
     }
 };
 ITool* make_house_map();

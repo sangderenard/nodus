@@ -403,6 +403,15 @@ WaitLine wait_line(const std::array<std::uint64_t,8>& aheads,const std::array<st
     return {std::max(total-each*ahead,static_cast<long double>(0)),each};
 }
 }
+ToolCaps TensorStateLibraryTool::caps() const {
+    if (resident_gl_banks_.load(std::memory_order_relaxed)) return ToolCaps::GpuWork;
+    std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock || !library_) return ToolCaps::None;
+    for (const auto& bank : library_->stats().vram)
+        if (bank.resident_bytes) return ToolCaps::GpuWork;
+    return ToolCaps::None;
+}
+
 std::optional<TensorStateLibraryTool::DevicePerformance>
 TensorStateLibraryTool::device_performance(std::size_t device) const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -750,7 +759,7 @@ bool TensorStateLibraryTool::configure_laws(std::vector<Law> laws,std::uint32_t 
     }
     std::lock_guard lock(cycle_mutex_);
     laws_=std::move(named);law_at_once_=at_once;law_patience_ms_=patience_ms;
-    law_timings_.clear();whole_only_.clear();cut_since_.clear();passed_.clear();
+    law_timings_.clear();whole_only_.clear();cut_since_.clear();passed_.clear();ran_at_.clear();again_.clear();
     std::erase_if(level_now_,[&](const auto& entry){return entry.first && !has_levels_locked(entry.first);});
     std::erase_if(budget_ns_,[&](const auto& entry){return entry.first && !has_levels_locked(entry.first);});
     return true;
@@ -816,16 +825,17 @@ bool TensorStateLibraryTool::set_route(std::uint64_t target,RouteNumber which,st
 // The furthest an order can be stripped: what its own work packet allows, and what the law's record lists or the program
 // was declared to have.
 std::uint64_t TensorStateLibraryTool::deepest_level_locked(const WorkPacket& packet) const {
-    if(!packet[7])return 0;
-    if(const auto law=laws_.find(packet[6]);law!=laws_.end())return std::min(packet[7],std::uint64_t(law->second.levels.size()));
+    const auto requested=packet[7]&~kFixedWorkLevel;
+    if(!requested)return 0;
+    if(const auto law=laws_.find(packet[6]);law!=laws_.end())return std::min(requested,std::uint64_t(law->second.levels.size()));
     const auto batch=batch_levels_.find(packet[6]);
-    return batch==batch_levels_.end()?0:std::min(packet[7],batch->second);
+    return batch==batch_levels_.end()?0:std::min(requested,batch->second);
 }
 // The level an order leaves at: as far as its program is stripped now (the program's own number, else the one for every
 // program), no further than it can be.
 std::uint64_t TensorStateLibraryTool::order_level_locked(const WorkPacket& packet) const {
     const auto deepest=deepest_level_locked(packet);
-    if(!deepest)return 0;
+    if(!deepest || (packet[7]&kFixedWorkLevel))return deepest;
     auto now=level_now_.find(packet[6]);
     if(now==level_now_.end())now=level_now_.find(0);
     return std::min(std::max(now==level_now_.end()?0:now->second,table_level_),deepest);   // or as its table is set, if that is further
@@ -860,7 +870,7 @@ void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::u
     if(budget==budget_ns_.end())budget=budget_ns_.find(0);
     auto within=budget==budget_ns_.end()?0:budget->second;             // and the table's own, if that is shorter
     if(table_budget_ns_&&(!within||table_budget_ns_<within))within=table_budget_ns_;
-    if(!deepest || !within)return;
+    if(!deepest || !within || (packet[7]&kFixedWorkLevel))return;
     while(level<deepest && target && law_target(target)==laws_.contains(packet[6])) {
         const std::pair<std::uint64_t,std::uint64_t> whole_key{target,packet[6]};
         if(whole_only_.contains(whole_key))return;
@@ -880,7 +890,8 @@ void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::u
 // What is measured only by sending work grows old where no work goes. Once `look_again_` orders in a row have passed over
 // a worker, the next one goes to it; once as many in a row have been cut for the budget at a worker, the next one leaves
 // it one level less cut. The answer replaces what was known there, so one look is enough to
-// change the choice, and a worker that is still slow costs one order in so many. `least` is the level the Level number
+// change the choice, and a worker that is still slow costs one order in so many. Where the first run at a level says
+// nothing of it (fill_and_settle_locked), the look goes on until a run that does has come back. `least` is the level the Level number
 // alone gives: a look never undoes that. 0 never looks.
 bool TensorStateLibraryTool::look_again_locked(const WorkPacket& packet,std::uint64_t least,std::uint64_t& level,std::uint64_t& target) const {
     if(!look_again_ || !target)return false;
@@ -890,7 +901,7 @@ bool TensorStateLibraryTool::look_again_locked(const WorkPacket& packet,std::uin
     }
     const std::pair<std::uint64_t,std::uint64_t> key{target,packet[6]};
     const auto cut=cut_since_.find(key);
-    if(level<=least || cut==cut_since_.end() || cut->second<look_again_)return false;
+    if(level<=least || !(again_.contains(key) || (cut!=cut_since_.end() && cut->second>=look_again_)))return false;
     --level;
     return true;
 }
@@ -1224,10 +1235,22 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
                 const auto observed=sent==sent_at_.end()?receipt[3]:
                     static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now()-sent->second.when).count());
-                record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
-                                       receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed),
-                                       sent==sent_at_.end()?0:sent->second.ahead,sent!=sent_at_.end() && sent->second.look,ran);
-                measured=batch_levels_.contains(packet[6]);
+                // The first run at another level also pays for the change to it (another shader, a picture of another
+                // size), which no later run does: it says nothing of the level, so the next order goes there too.
+                const bool levels=batch_levels_.contains(packet[6]);
+                const std::pair<std::uint64_t,std::uint64_t> pair{target,packet[6]};
+                const auto before=ran_at_.find(pair);
+                const bool look=sent!=sent_at_.end() && sent->second.look;
+                if(levels && before!=ran_at_.end() && before->second!=ran) {
+                    if(look)again_.insert(pair);
+                } else {
+                    record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
+                                           receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed),
+                                           sent==sent_at_.end()?0:sent->second.ahead,look,ran);
+                    measured=levels;
+                    if(look)again_.erase(pair);
+                }
+                if(levels)ran_at_[pair]=ran;
             }
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}
@@ -1702,6 +1725,7 @@ TensorStateLibraryTool::OpenGLBank::OpenGLBank(TensorStateLibraryTool& library,s
 }
 TensorStateLibraryTool::OpenGLBank::~OpenGLBank(){
     buffers_.clear();
+    if(reported_resident_) library_.resident_gl_banks_.fetch_sub(1, std::memory_order_relaxed);
     owner_.reset();
     std::lock_guard lock(library_.mutex_);
     library_.cards_.at(card_).gpu_pinned[device_]-=reserved_;
@@ -1761,6 +1785,10 @@ gp_gl_storage_binding TensorStateLibraryTool::OpenGLBank::view(
         resident.first=resident_first;
         resident.bytes=resident_bytes;
         resident.state_bytes=state_bytes;
+        if(!reported_resident_){
+            reported_resident_ = true;
+            library_.resident_gl_banks_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     gp_gl_storage_binding result{};
     if(!gp_mem_backend_opengl_storage_view(resident.buffer.get(),0,offset-resident.first,bytes,&result))

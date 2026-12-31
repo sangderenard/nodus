@@ -32,7 +32,7 @@ function port(t,c){ const row=c>=20000?Math.min(Math.max(0,(t.rows||[]).length-1
 function pathsOf(p){ if(p.paths) return p.paths; const out=[], count={};
   const add=(a,b,ca,cb,r,wire,canvas,index,plugged=1,link=false)=>{ if(!a||!b||!r) return; const run=(a.inst||b.inst||p).run||0, per=v=>run>0?v/run:0;
     let key=a.key+'|'+ca+'>'+b.key+'|'+cb; count[key]=(count[key]||0)+1; if(count[key]>1) key+='#'+count[key];
-    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),unread:!!(r[0]&8),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
+    out.push({a,b,ca,cb,wire,link,key,canvas,index,plugged,on:!!(r[0]&1),tensor:!!(r[0]&2),joined:!!(r[0]&4),unread:!!(r[0]&8),ssbo:!!(r[0]&16),feeds:r[1],writes:r[2],reads:r[3],bytes:r[4],refused:r[5],
       dropped:r[6],mean:r[7],full:r[8],now:r[9],slots:r[10],keep:r[11],change:r[12],empty:r[13],delay:r[14],
       turns:r[15]||0,several:r[16]||0,left:r[17]||0,found:r[18]||0,taken:r[19]||0,most:r[20]||0,
       pps:per(r[2]),bps:per(r[4]),
@@ -78,43 +78,60 @@ function gradient(p){ if(p.grad) return p.grad; const at=new Map(), E=[], id=t=>
 // another passed on is joined to that other, which is before it in the list.
 function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) return; p.crossing=[];
   if(p.peers?.length) p.instances=[];
-  const shown=new Set(), connections=new Map();
+  const shown=new Set(), connections=new Map(), joined=new Map();
   const ends=(c,m)=>{ const t=c&&c.tables[m], row=t&&t.rows.find(r=>r.endsWith('.bulk.send')); if(!row) return ()=>null; const id=row.slice(0,-10);
     return kind=>{ for(const x of c.tables){ const r=x.rows.indexOf(id+kind); if(r>=0) return [x,r]; } return null; }; };
-  const connect=(here,a,there,b,l=[])=>{
+  const connect=(here,a,there,b,l=[],reported=false)=>{
     const left=here?.tables[a], right=there?.tables[b];
-    if(!left||!right||left===right||(shown.has(left)&&shown.has(right))) return;
+    if(!left||!right||left===right) return;
     const mine=ends(here,a), its=ends(there,b), n=i=>l[i]||0;
-    if(!mine('.bulk.send')||!its('.bulk.send')) return;
-    shown.add(left); shown.add(right);
-    const lay=(from,to,packets,bytes,refused,dropped)=>{ if(from&&to) p.crossing.push([from[0],to[0],from[1],to[1],[3,1,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]); };
-    lay(mine('.bulk.send'),its('.bulk.receive'),n(4),n(2),n(7),0); lay(its('.bulk.send'),mine('.bulk.receive'),n(5),n(3),0,n(8));
-    lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0); lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0);
+    const prior=joined.get(left);
+    if(prior?.has(right)||joined.get(right)?.has(left)) return;
+    const lay=(from,to,packets,bytes,refused,dropped,metered=true)=>{
+      if(!from||!to||(from[0]===to[0]&&from[1]===to[1]))return false;
+      p.crossing.push([from[0],to[0],from[1],to[1],[metered?3:1,metered?1:0,packets,packets,bytes,refused,dropped,0,0,0,0,0,0,0,0]]);
+      return true;
+    };
+    const routes=[
+      lay(mine('.bulk.send'),its('.bulk.receive'),n(4),n(2),n(7),0),
+      lay(its('.bulk.send'),mine('.bulk.receive'),n(5),n(3),0,n(8)),
+      lay(mine('.control.send'),its('.control.receive'),n(0),256*n(0),n(6),0),
+      lay(its('.control.send'),mine('.control.receive'),n(1),256*n(1),0,0)
+    ];
+    if(!routes.some(Boolean)&&(!reported||!lay([left,0],[right,0],0,0,0,0,false))) return;
+    if(!prior)joined.set(left,new Set());
+    joined.get(left).add(right);shown.add(left);shown.add(right);
   };
   const collect=(graph,root)=>{
     for(const link of graph.connections||[]){
-      if(!root?.tables[link.table]||(link.role!==1&&link.role!==2)) continue;
+      if(!root?.tables[link.table]||(link.role!==1&&link.role!==2)||
+         !/^[0-9a-f]{32}$/.test(link.connection)||/^0+$/.test(link.connection)) continue;
       if(!connections.has(link.connection)) connections.set(link.connection,[]);
       connections.get(link.connection).push({root,...link});
     }
   };
   collect(p,p.canvases[0]);
   for(const q of p.peers||[]){
-    const by=q.via&&p.instances.find(i=>i.inst.name===q.via);
-    if(q.via&&!by) continue;
-    const home=p.canvases[by?by.at:0], at=p.canvases.length;
-    const hub=((home.tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10);
-    const inst={name:q.name,run:q.run,ticks:q.ticks,link:by?q.via+'/'+hub:hub,q};
+    const at=p.canvases.length;
+    const inst={name:q.name,run:q.run,ticks:q.ticks,link:'',q};
     q.canvases.forEach(c=>{ c.id+=at; c.tables.forEach(t=>{ t.inst=inst; t.name=q.name+'/'+t.name; t.kids=t.kids.map(k=>k+at); }); p.canvases.push(c); });
     q.wires.forEach(w=>{ w[0]+=at; w[2]+=at; p.wires.push(w); }); p.instances.push({at,inst});
     collect(q,p.canvases[at]);
+  }
+  for(const {at,inst} of p.instances||[]){
+    const q=inst.q, by=q.via&&p.instances.find(i=>i.inst.name===q.via);
+    if(q.via&&!by) continue;
+    const home=p.canvases[by?by.at:0];
+    const hub=((home?.tables[q.here]||{rows:[]}).rows.find(r=>r.endsWith('.bulk.send'))||'').slice(0,-10);
+    inst.link=by?q.via+'/'+hub:hub;
     connect(home,q.here,p.canvases[at],q.there,q.link);
   }
   // The same opaque connection identity appears at both ends, even on links used only for work.
   p.unmatchedLinks=[];
   for(const candidates of connections.values()){
     const host=candidates.find(x=>x.role===1), dialer=candidates.find(x=>x.role===2);
-    if(host&&dialer&&host.root!==dialer.root) connect(host.root,host.table,dialer.root,dialer.table,host.counts);
+    if(host&&dialer&&(host.root!==dialer.root||host.table!==dialer.table))
+      connect(host.root,host.table,dialer.root,dialer.table,host.counts,true);
     else for(const end of candidates) {
       const t=end.root.tables[end.table];
       if(!shown.has(t)) p.unmatchedLinks.push(t.name.replace(/ bulk send$/,''));
@@ -124,10 +141,12 @@ function join(p){ if(p.crossing||(!p.peers?.length&&!p.connections?.length)) ret
 // The binary tree. Inside a canvas, tables and the canvases they hold are paired round by round, the most connected
 // first, so tables that talk sit on near branches. It uses only which cables exist, never their traffic: the same
 // house keeps its shape between runs and settings.
-function bitree(p){
+)JS"
+R"JS(function bitree(p){
   const links=new Map(), link=(a,b)=>{ if(a===b) return; if(!links.has(a)) links.set(a,new Map()); links.get(a).set(b,(links.get(a).get(b)||0)+1); };
   p.canvases.forEach(c=>c.edges.forEach(e=>{ const a=c.tables[e[0]],b=c.tables[e[1]]; if(a&&b){ link(a,b); link(b,a); } }));
   p.wires.forEach(w=>{ const a=p.canvases[w[0]]&&p.canvases[w[0]].tables[w[1]], b=p.canvases[w[2]]&&p.canvases[w[2]].tables[w[3]]; if(a&&b){ link(a,b); link(b,a); } });
+  (p.crossing||[]).forEach(([a,b])=>{ link(a,b); link(b,a); });
   const leaves=n=>n.table?[n.table]:leaves(n.kids[0]).concat(n.kids.length>1?leaves(n.kids[1]):[]);
   function pair(items){ let nodes=items.map(n=>({n,set:leaves(n)}));
     while(nodes.length>1){ const owner=new Map(); nodes.forEach((x,i)=>x.set.forEach(t=>owner.set(t,i)));
@@ -142,7 +161,7 @@ function bitree(p){
       nodes=next; }
     return nodes.length?nodes[0].n:null; }
   const canvas=c=>{ const made=pair(c.tables.map(t=>{ const leaf={table:t}; const held=t.kids.map(k=>p.canvases[k]&&canvas(p.canvases[k])).filter(Boolean);
-      if(!held.length) return leaf; const inner=pair(held); inner.holder=t; return {kids:[leaf,inner]}; }));
+      if(!held.length) return leaf; const inner=pair(held); inner.holder=t; inner.stackSlice=!!t.supercanvasMember; inner.stackOrder=t.index; return {kids:[leaf,inner]}; }));
     if(made&&!made.table) made.canvas=c; return made; };
   if(!p.canvases.length) return null; if(!p.instances) return canvas(p.canvases[0]);
   // Each instance is a slice of its own, under its name, however few its tables.
@@ -166,10 +185,38 @@ function place(root){ let deep=1, base=0; const size=x=>x.size||(x.size=x.table?
   if(!own||own.length<2) all(root);
   else { const most=Math.max(...own.map(size)), R=own.map(x=>Math.max(.4,Math.sqrt(size(x)/most))), gap=.6, wide=Math.max(...R.slice(1)), turn=2*Math.PI/(own.length-1);
     const away=Math.max(R[0]+gap+wide,own.length>2?(wide+gap/2)/Math.sin(turn/2):0), at=own.map((x,i)=>i?[away*Math.cos(turn*(i-1)),away*Math.sin(turn*(i-1))]:[0,0]);
-    const lo=d=>Math.min(...at.map((c,i)=>c[d]-R[i])), hi=d=>Math.max(...at.map((c,i)=>c[d]+R[i])), fit=2/Math.max(hi(0)-lo(0),hi(1)-lo(1)), mid=[(hi(0)+lo(0))/2,(hi(1)+lo(1))/2];
+    const extent=i=>R[i];
+    const lo=d=>Math.min(...at.map((c,i)=>c[d]-extent(i,d))), hi=d=>Math.max(...at.map((c,i)=>c[d]+extent(i,d))), fit=2/Math.max(hi(0)-lo(0),hi(1)-lo(1)), mid=[(hi(0)+lo(0))/2,(hi(1)+lo(1))/2];
     const spot=i=>[(at[i][0]-mid[0])*fit,(at[i][1]-mid[1])*fit,0];
-    own.forEach((x,i)=>{ base=x.depth; all(x); const c=spot(i), r=R[i]*fit; x.ball={c,r}; (function pull(y){ y.on=x.ball; y.p=y.p.map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
+    own.forEach((x,i)=>{ base=x.depth; all(x); const c=spot(i), r=R[i]*fit; x.ball={c,r};
+      (function pull(y){ y.on=x.ball; y.p=y.p.map((v,d)=>v*r+c[d]); if(y.kids) y.kids.forEach(pull); })(x); });
     (function join(x){ if(!x.apart) return; x.p=spot(0); x.kids.forEach(join); })(root); }
+  // Only real supercanvas children form a stack. Each child keeps the same
+  // band coordinates, offset along the normal to the band.
+  for(const instance of own||[root]){
+    const stack=[];
+    (function collect(x){ if(x.stackSlice){ stack.push(x); return; } (x.kids||[]).forEach(collect); })(instance);
+    if(!stack.length) continue;
+    stack.sort((a,b)=>a.stackOrder-b.stackOrder);
+    const {c,r}=instance.ball||{c:[0,0,0],r:1};
+    const radius=.72*r, span=Math.min(1.6, .36*(stack.length-1))*r;
+    const pitch=stack.length>1?span/(stack.length-1):0;
+    const latitude=pitch?Math.asin(pitch/(2*radius*(1+SHELL_OFF))):BAND;
+    const priorDeep=deep, priorBase=base;
+    stack.forEach((slice,i)=>{
+      base=slice.depth; deep=base;
+      (function extent(x){ deep=Math.max(deep,x.depth); (x.kids||[]).forEach(extent); })(slice);
+      put(slice,-Math.PI/2,1.5*Math.PI,-latitude,latitude);
+      const center=[c[0],c[1],c[2]+(stack.length>1?(i/(stack.length-1)-.5)*span:0)];
+      slice.ball={c:center,r:radius,sliceBand:latitude};
+      (function move(x){
+        x.on=slice.ball;
+        x.p=x.p.map((value,d)=>center[d]+radius*value);
+        (x.kids||[]).forEach(move);
+      })(slice);
+    });
+    deep=priorDeep; base=priorBase;
+  }
   return {root,leaf,n:leaf.size}; }
 const cross=(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]], len=a=>Math.hypot(a[0],a[1],a[2])||1;
 // One path's curve: up its branch to where the two meet, down the other, pulled toward the straight line a little.
@@ -199,6 +246,89 @@ R"JS(`;
 const EDGE_FS=`precision highp float; )JS"
 #include "nodus_graph_edges_fs.inc"
 R"JS(`;
+const NODE_GLASS_VS=`)JS"
+#include "nodus_graph_node_glass_vs.inc"
+R"JS(`, NODE_GLASS_FS=`precision highp float; )JS"
+#include "nodus_graph_node_glass_fs.inc"
+R"JS(`;
+)JS"
+#include "nodus_graph_unit_test_shaders.inc"
+R"JS(
+// The original Unit Test material takes the 16 x 8 depth field from its
+// authored Posed Triangle generator. The capsid is a separate transparent pass.
+function unitTestScene(gl,build){
+  const link=(fragment,names)=>{
+    const id=gl.createProgram();
+    gl.attachShader(id,build(gl.VERTEX_SHADER,UNIT_TEST_VERTEX));
+    gl.attachShader(id,build(gl.FRAGMENT_SHADER,fragment));
+    gl.linkProgram(id);
+    if(!gl.getProgramParameter(id,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(id));
+    return {id,at:gl.getAttribLocation(id,'position'),
+            u:Object.fromEntries(names.map(name=>[name,gl.getUniformLocation(id,name)]))};
+  };
+  const material=link(UNIT_TEST_FRAGMENT,['size','center','scale','turn','depth']);
+  const shell=link(UNIT_TEST_CAPSID,['origin','radius','closure']);
+  const vertices=gl.createBuffer(), texture=gl.createTexture();
+  gl.bindBuffer(gl.ARRAY_BUFFER,vertices);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,3,-1,-1,3]),gl.STATIC_DRAW);
+  let last=null;
+  const draw=({id,at,u},set)=>{
+    gl.useProgram(id); set(u);
+    gl.bindBuffer(gl.ARRAY_BUFFER,vertices);
+    gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at,2,gl.FLOAT,false,0,0);
+    gl.drawArrays(gl.TRIANGLES,0,3); gl.disableVertexAttribArray(at);
+  };
+  // The source ray tracer uses an eye at 3.4 and an object radius of 1.055.
+  const projection=3.4*1.055/Math.sqrt(3.4**2-1.055**2);
+  return (sample,x,y,r,closed,turn,dpr)=>{
+    if(r<=0) return;
+    const cx=x*dpr, cy=gl.drawingBufferHeight-y*dpr, radius=r*dpr;
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D,texture);
+    if(sample!==last){
+      gl.texImage2D(gl.TEXTURE_2D,0,gl.LUMINANCE,16,8,0,gl.LUMINANCE,gl.UNSIGNED_BYTE,sample);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);
+      last=sample;
+    }
+    draw(material,u=>{
+      gl.uniform2f(u.size,gl.drawingBufferWidth,gl.drawingBufferHeight);
+      gl.uniform2f(u.center,cx,gl.drawingBufferHeight-cy);
+      gl.uniform1f(u.scale,radius*(1-.10*closed)/projection);
+      gl.uniformMatrix3fv(u.turn,false,turn); gl.uniform1i(u.depth,0);
+    });
+    if(closed>0) draw(shell,u=>{
+      gl.uniform2f(u.origin,cx,cy); gl.uniform1f(u.radius,radius*.985);
+      gl.uniform1f(u.closure,closed);
+    });
+  };
+}
+function nodeGlassScene(gl, build) {
+  const prog=gl.createProgram();
+  gl.attachShader(prog,build(gl.VERTEX_SHADER,NODE_GLASS_VS));
+  gl.attachShader(prog,build(gl.FRAGMENT_SHADER,NODE_GLASS_FS));
+  gl.linkProgram(prog);
+  if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  const buf=gl.createBuffer(), at=gl.getAttribLocation(prog,'position'), local=gl.getAttribLocation(prog,'local');
+  const strength=gl.getAttribLocation(prog,'strength'), rainbow=gl.getAttribLocation(prog,'rainbow');
+  const size=gl.getUniformLocation(prog,'size'), motion=gl.getUniformLocation(prog,'motion');
+  return (w,h,phase,dots)=>{
+    if(!dots.length) return;
+    const points=[];
+    for(const [x,y,r,opacity,spectrum] of dots) for(const [u,v] of [[-1,-1],[1,-1],[-1,1],[-1,1],[1,-1],[1,1]])
+      points.push(x+r*u,y+r*v,u,v,opacity,spectrum);
+    gl.useProgram(prog); gl.bindBuffer(gl.ARRAY_BUFFER,buf);
+    gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(points),gl.STREAM_DRAW);
+    gl.enableVertexAttribArray(at); gl.vertexAttribPointer(at,2,gl.FLOAT,false,24,0);
+    gl.enableVertexAttribArray(local); gl.vertexAttribPointer(local,2,gl.FLOAT,false,24,8);
+    gl.enableVertexAttribArray(strength); gl.vertexAttribPointer(strength,1,gl.FLOAT,false,24,16);
+    gl.enableVertexAttribArray(rainbow); gl.vertexAttribPointer(rainbow,1,gl.FLOAT,false,24,20);
+    gl.uniform2f(size,w,h); gl.uniform2f(motion,phase,0);
+    gl.drawArrays(gl.TRIANGLES,0,points.length/6);
+    for(const index of [at,local,strength,rainbow]) gl.disableVertexAttribArray(index);
+  };
+}
 // What a path carries, as the shader has it: its look before and after the last change (colour, width), its beat, its flags.
 const FLOW=15, EASE=1.2;   // seconds a change takes
 const tweenAt=s=>{ const k=Math.min(1,s/EASE); return [k*k*(3-2*k),s,EASE*(k*k*k-k*k*k*k/2)+Math.max(0,s-EASE)]; };
@@ -213,16 +343,16 @@ function edgeScene(gl){ const build=(type,text)=>{ const s=gl.createShader(type)
   if(!gl.getExtension('OES_element_index_uint')) throw new Error('This browser draws too few points at once.');
   const prog=gl.createProgram(); gl.attachShader(prog,build(gl.VERTEX_SHADER,EDGE_VS)); gl.attachShader(prog,build(gl.FRAGMENT_SHADER,EDGE_FS));
   gl.linkProgram(prog); if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog)); gl.useProgram(prog);
-  const uni={}; ['turn','view','size','tween','rest'].forEach(k=>uni[k]=gl.getUniformLocation(prog,k));
+  const uni={}; ['turn','view','size','tween','rest','motion'].forEach(k=>uni[k]=gl.getUniformLocation(prog,k));
   const buffer=(floats,parts)=>{ const b=gl.createBuffer(), at=parts.map(([k,n,o])=>[gl.getAttribLocation(prog,k),n,o]);
     return {use(){ gl.bindBuffer(gl.ARRAY_BUFFER,b); at.forEach(([k,n,o])=>{ gl.enableVertexAttribArray(k); gl.vertexAttribPointer(k,n,gl.FLOAT,false,floats*4,o*4); }); }, set(v,use){ gl.bindBuffer(gl.ARRAY_BUFFER,b); gl.bufferData(gl.ARRAY_BUFFER,v,use); }}; };
   const shape=buffer(9,[['p',3,0],['t',3,3],['way',3,6]]), carried=buffer(FLOW,[['look0',4,0],['look1',4,4],['beat',3,8],['flag',4,11]]), lit=buffer(1,[['lit',1,0]]);
-  const index=gl.createBuffer(), buds=budScene(gl,build); let count=0;
+  const index=gl.createBuffer(), buds=budScene(gl,build); let count=0, unitTest;
   gl.enable(gl.BLEND); gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
-  return { buds, shape(v,i){ shape.set(v,gl.STATIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
+  return { buds, glass:nodeGlassScene(gl,build), unitTest(...args){ (unitTest??=unitTestScene(gl,build))(...args); }, shape(v,i){ shape.set(v,gl.STATIC_DRAW); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,i,gl.STATIC_DRAW); count=i.length; },
     carried(v){ carried.set(v,gl.DYNAMIC_DRAW); }, lit(v){ lit.set(v,gl.DYNAMIC_DRAW); },
-    draw(w,h,dpr,cam,tween,rest){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.useProgram(prog); shape.use(); carried.use(); lit.use(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
-      gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform3fv(uni.tween,tween); gl.uniform4fv(uni.rest,rest); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
+    draw(w,h,dpr,cam,tween,rest,phase){ gl.viewport(0,0,w*dpr,h*dpr); gl.clearColor(0,0,0,0); gl.clear(gl.COLOR_BUFFER_BIT); gl.useProgram(prog); shape.use(); carried.use(); lit.use(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,index); gl.uniformMatrix3fv(uni.turn,false,cam.turn);
+      gl.uniform4f(uni.view,cam.x,cam.y,cam.r,cam.k); gl.uniform2f(uni.size,w,h); gl.uniform3fv(uni.tween,tween); gl.uniform4fv(uni.rest,rest); gl.uniform2f(uni.motion,phase,0); gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0); } }; }
 )JS"
 R"JS(let edgeFrame=0;
 // Full screen: the browser's own where it has one, and the picture alone filling the window either way (a phone's
@@ -240,6 +370,28 @@ function edgeElements(){ const make=(tag,css,into)=>{ const e=document.createEle
   u.list=make('div','overflow:auto;background:#151518',u.holder); const bar=make('div','position:sticky;top:0;background:#1d1d22;padding:6px;display:flex;gap:6px',u.list);
   u.find=make('input','flex:1;min-width:0;background:#222;color:#ddd;border:1px solid #444;padding:3px 6px',bar); u.find.placeholder='Find a table';
   u.sort=make('select','background:#222;color:#ddd;border:1px solid #444',bar); u.rows=make('table','width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums',u.list);
+  u.unitTest=make('div','padding:6px;color:#ddd;font:12px system-ui',u.list); u.unitTest.hidden=true;
+  u.list.insertBefore(u.unitTest,u.rows);
+  const label=make('label','display:block',u.unitTest); label.textContent='Unit Test depth';
+  const file=make('input','display:block;max-width:100%',label); file.type='file'; file.accept='.json,application/json';
+  u.unitTarget=make('select','max-width:100%',u.unitTest); u.unitTarget.setAttribute('aria-label','Unit Test console table');
+  const clear=make('button','margin:0 5px',u.unitTest); clear.textContent='Clear';
+  const status=make('span','',u.unitTest); status.setAttribute('role','status');
+  file.onchange=async()=>{
+    const selected=file.files[0];
+    if(!selected) return;
+    try {
+      if(selected.size>65536) throw new Error('Choose a Unit Test depth JSON file.');
+      const input=JSON.parse(await selected.text()), values=input?.stage==='prepared'?input.depth?.flat():input;
+      if(file.files[0]!==selected) return;
+      if(!Array.isArray(values)||values.length!==128||values.some(v=>!Number.isInteger(v)||v<0||v>255))
+        throw new Error('Unit Test depth requires 128 values from 0 to 255.');
+      u.unitDepth=Uint8Array.from(values); status.textContent='Recorded depth';
+    } catch(error){ if(file.files[0]===selected){ u.unitDepth=null; status.textContent=error.message; } }
+    u.refreshUnitTest?.();
+  };
+  clear.onclick=()=>{ file.value=''; u.unitDepth=null; status.textContent=''; u.refreshUnitTest?.(); };
+  u.unitTarget.onchange=()=>u.refreshUnitTest?.();
   u.edit=make('div','position:absolute;left:10px;bottom:10px;display:none;gap:10px;align-items:center;flex-wrap:wrap;max-width:calc(100% - 40px);background:rgba(27,27,33,.94);border:1px solid #555;padding:8px 10px;font:12px system-ui;cursor:default',u.stage);
   ['pointerdown','pointerup','pointermove','wheel'].forEach(k=>u.edit.addEventListener(k,v=>v.stopPropagation()));
   const gl=u.paths.getContext('webgl',{alpha:true,premultipliedAlpha:true,antialias:true}); u.scene=gl&&edgeScene(gl); u.gl=gl; return u; }
@@ -256,20 +408,26 @@ function nucleus(p,lay){ const by=new Map();
   p.canvases.forEach((c,i)=>c.tables.forEach((t,m)=>{ const x=isRoot(t)&&lay.leaf.get(t.key); if(!x) return; const ball=x.on||ORIGIN; if(!by.has(ball)) by.set(ball,[]);
     x.through=c.edges.some(e=>e[0]===m&&e[1]===m)&&!c.edges.some(e=>(e[0]===m)!==(e[1]===m)); by.get(ball).push(x); }));
   by.forEach((xs,ball)=>{ const count=Math.min(xs.length,graphGeometry.nodus_graph_nucleus_count());
-    const s=graphGeometry.nodus_graph_nucleus_radius(count,ball.r);
+    const extent=ball.sliceBand?Math.min(1,Math.sin(ball.sliceBand)/MIN_CORE_RADIUS):1;
+    const s=graphGeometry.nodus_graph_nucleus_radius(count,ball.r*extent);
     xs.slice(0,count).forEach((x,i)=>{ const cell=[0,1,2].map(k=>graphGeometry.nodus_graph_nucleus_point(i,k));
       x.core=s; x.out=i?cell:[.6,.5,.62]; x.p=cell.map((v,k)=>ball.c[k]+v*s*.96); }); }); }
 // The curves of this graph: made once, and again only when its tables or cables change.
 // Which tables and cables are asleep inside a unit, and which have only just gone in or come out, is kept from one shape to
 // the next, so those move and the rest stay where they are.
-function shapeOf(p,paths,scene){ const gold=goldOf(p), asleep=asleepOf(p), key=p.all.length+'\n'+paths.map(e=>e.key).join('\n')+'\n'+[...gold].map(t=>t.key).join('\n')+'\n'+[...asleep].map(t=>t.key).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
+function shapeOf(p,paths,scene){ const bands=fusionBands(p), asleep=asleepOf(p);
+  const units=groupsOf(p).filter(group=>group.unit), key=p.all.map(t=>t.supercanvasMember?t.key+':'+t.kids.join(','):'').filter(Boolean).join('|')+'\n'+p.all.length+'\n'+paths.map(e=>e.key+(e.ssbo?':ssbo':'')).join('\n')+'\n'+[...bands].map(([t,kind])=>t.key+':'+kind).join('\n')+'\n'+[...asleep].map(t=>t.key).join('\n')+'\n'+units.map(group=>group.unit.key+':'+group.tables.map(t=>t.key).join(',')).join('\n'); if(kept.shape&&kept.shape.key===key) return kept.shape;
   const was=kept.shape?kept.shape.sleepers:null, sleepers=new Set([...asleep].map(t=>t.key)), home=p.instances?p.instances[0].at:Infinity; kept.sleep=performance.now();
   const deep=t=>{ const now=sleepers.has(t.key), then=was?was.has(t.key):now; return now?(then?2:3):then?4:0; }, own=t=>t.canvas<home;
+  const memberOf=new Map();
+  units.forEach(group=>group.tables.forEach(table=>memberOf.set(table,group.unit)));
   const lay=place(bitree(p)); nucleus(p,lay); const N=STEPS+1, v=new Float32Array(paths.length*N*18), index=new Uint32Array(paths.length*STEPS*6), lanes={}, curves=[]; let o=0,q=0;
   paths.forEach((e,i)=>{ const pair=[e.a.key,e.b.key].sort().join('|'), j=lanes[pair]=(lanes[pair]||0)+1;
     const A=lay.leaf.get(e.a.key), B=lay.leaf.get(e.b.key), da=deep(e.a), db=deep(e.b), inside=da&&db&&own(e.a);
     // A unit's cable runs from the opening in its shell; one from a sleeping table elsewhere from where that is drawn.
-    const g=inside?Math.max(da,db):gold.has(e.a)||gold.has(e.b)?1:0, end=(x,t,c,d)=>{ const o=openingOf(p,lay,t,c); return o?{p:o.p,up:o.leaf.up,depth:o.leaf.depth,on:x.on}:!inside&&(d===2||d===3)?{p:inward(x,1),up:x.up,depth:x.depth,on:x.on}:x; };
+    const consumed=memberOf.has(e.a)&&memberOf.get(e.a)===memberOf.get(e.b);
+    const outer=bands.get(e.a)===1||bands.get(e.b)===1?1:bands.get(e.a)||bands.get(e.b)||0;
+    const g=(inside?Math.max(da,db):outer)+(consumed?6:0)+(e.ssbo?12:0), end=(x,t,c,d)=>{ const o=openingOf(p,lay,t,c); return o?{p:o.p,up:o.leaf.up,depth:o.leaf.depth,on:x.on}:!inside&&(d===2||d===3)?{p:inward(x,1),up:x.up,depth:x.depth,on:x.on}:x; };
     const pts=curve(end(A,e.a,e.ca,da),e.a===e.b?end(A,e.a,e.ca,da):end(B,e.b,e.cb,db),((j-1)%2?-1:1)*Math.min(6,Math.ceil((j-1)/2))); curves.push(pts); let along=0;
     pts.forEach((c,s)=>{ const d=pts[Math.min(STEPS,s+1)].map((x,k)=>x-pts[Math.max(0,s-1)][k]), l=len(d); if(s) along+=len(c.map((x,k)=>x-pts[s-1][k]));
       for(const side of [-1,1]){ v.set([c[0],c[1],c[2],d[0]/l,d[1]/l,d[2]/l,side,along,g],o); o+=9; }
@@ -281,7 +439,8 @@ function budding(p,scene,now){ const s=kept.shape, key=groupsOf(p).map(g=>g.key+
   if(s.budKey===key) kitsOf(p).forEach(g=>{ const b=s.buds.find(x=>x.g.kit&&x.g.key===g.key); if(b){ b.g.kit=g.kit; b.name=kitName(g.kit,b.called); } });
   if(s.budKey!==key){ s.budKey=key; s.buds=budsOf(p,s.lay); budsSeen(s.buds,now); scene.buds.shape(s.buds); } return s.buds; }
 // `peer`: the run this one is compared with, or null. `grad`: coloured by the work gradient instead of by traffic.
-function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
+)JS"
+R"JS(function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.getElementById('info'), paths=pathsOf(p);
   const say=text=>{ const d=document.createElement('div'); d.textContent=text; d.style.padding='12px'; return d; };
   if(!metered(p)) return say('This run has no edge readings. Turn the edge meter on in the running graph, then reload this page.');
   if(peer) pathsOf(peer);
@@ -312,6 +471,23 @@ function renderEdges(p,peer,W,H,grad=null){ stopEdges(); const info=document.get
   const seen=q=>{ const m=cam.turn,x=m[0]*q[0]+m[3]*q[1]+m[6]*q[2],y=m[1]*q[0]+m[4]*q[1]+m[7]*q[2],z=m[2]*q[0]+m[5]*q[1]+m[8]*q[2],f=cam.r*EYE/(EYE-z); return [cam.x+x*f,cam.y+y*f,z]; };
   // How far the sleepers have gone in, and where a table is drawn now.
   const slept=now=>calm?1:settle((now-kept.sleep)/2200), centre=(root.own?root.own[0].ball:ORIGIN).c, placed=(t,x)=>{ const d=kept.shape.deep(t), k=slept(overlay.now||performance.now()); return d?inward(x,d===2?1:d===3?k:1-k):x.p; };
+  const gpuTables=new Set(p.all.filter(t=>t.gpuWork));
+  for(const e of paths) if(e.plugged&&e.ssbo){ gpuTables.add(e.a); gpuTables.add(e.b); }
+  const capsules=capsuleSpheres(p,lay,buds);
+  const capsuleFor=new Map(capsules.map(c=>[c.t,c]));
+  const unitTarget=ui.unitTarget.value;
+  ui.unitTest.hidden=!capsules.length;
+  ui.unitTarget.replaceChildren(...capsules.map(({t})=>new Option(t.name,t.key)));
+  if(capsules.some(({t})=>t.key===unitTarget)) ui.unitTarget.value=unitTarget;
+  ui.refreshUnitTest=()=>{ stale=true; };
+  const previousCapsules=kept.capsules||new Map(), capsuleTime=performance.now();
+  const closure=(c,now)=>{ if(calm)return c.to; const fraction=Math.min(1,Math.max(0,(now-c.at)/800));
+    return c.from+(c.to-c.from)*settle(fraction); };
+  kept.capsules=new Map(capsules.map(({t})=>{
+    const old=previousCapsules.get(t.key), to=t.capsule==='dormant'?1:0;
+    return [t.key,old&&old.to===to?old:{at:capsuleTime,from:old?closure(old,capsuleTime):0,to}];
+  }));
+  const glassTables=p.all.filter(t=>(t.python||t.pythonCallout||gpuTables.has(t))&&lay.leaf.has(t.key));
   let focus=null; const inFocus=e=>!focus||(focus.path?focus.path===e:focus.table?e.a===focus.table||e.b===focus.table:focus.set.has(e));
   function light(){ paths.forEach((e,i)=>lit.fill((inFocus(e)?1:.06)*(typeof realDim==='function'?realDim(p,e):1),i*per,(i+1)*per)); scene.lit(lit); stale=true; }
   kept.light=light; kept.page=p;
@@ -329,23 +505,18 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
     const label=(text,x,y,strong,keep)=>{ n2.font=(strong?'600 12px':'11px')+' system-ui,sans-serif'; const tw=n2.measureText(text).width; x=Math.max(3,Math.min(w-tw-3,strong?x-tw/2:x));
       const taken=()=>used.some(u=>Math.abs(u[1]-y)<15&&x<u[0]+u[2]+5&&u[0]<x+tw+5);
       if(keep) for(let up=0;up<32&&taken();up++) y-=17; if(taken()) return; used.push([x,y,tw]); n2.fillStyle='rgba(11,11,16,.74)'; n2.fillRect(x-3,y-8,tw+6,16); n2.fillStyle=strong?'#fff':'#ddd'; n2.fillText(text,x,y); };
+    for(const {t,center,radius} of capsules){
+      const [x,y,z]=seen(center), r=radius*cam.r*EYE/(EYE-z), closed=closure(kept.capsules.get(t.key),overlay.now||performance.now());
+      paintSphere(o2,x,y,r,STEEL.join(','),.19);
+      if(!ui.unitDepth||ui.unitTarget.value!==t.key) paintSphere(o2,x,y,r*.985,'155,105,70',.86*closed);
+    }
     n2.textBaseline='middle'; p.all.forEach(t=>{ const x=lay.leaf.get(t.key), q=x&&seen(placed(t,x)); if(q&&q[0]>-40&&q[1]>-40&&q[0]<w+40&&q[1]<H+40) dots.push([t,q]); });
     const nuclei=new Map();
     dots.sort((a,b)=>a[1][2]-b[1][2]).forEach(([t,q])=>{ const n=lay.leaf.get(t.key);
       if(!n.core) return; const ball=n.on||ORIGIN;
       if(!nuclei.has(ball)) nuclei.set(ball,[]); nuclei.get(ball).push([t,q,n]); });
-    cores.map(o=>[o,seen(o.c)]).sort((a,b)=>a[1][2]-b[1][2]).forEach(([o,q])=>{
-      const v=coresTo.get(o.key), at=k=>v[k]+(v[k+6]-v[k])*share, r=at(0)*cam.r*EYE/(EYE-q[2]), a=(.1+.55*at(4))*(focus?.5:1);
-      const ink=[1,2,3].map(k=>Math.round(36+219*at(k))).join(','), shell=front=>{
-        const g=o2.createRadialGradient(q[0]-r*.12,q[1]-r*.14,0,q[0],q[1],r);
-        [[0,.2],[.55,.26],[.82,.5],[.95,1],[1,0]].forEach(([d,f])=>{ const opacity=a*f, face=opacity*.55;
-          g.addColorStop(d,'rgba('+ink+','+(front?face:(opacity-face)/(1-face)).toFixed(3)+')'); });
-        o2.fillStyle=g; o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.fill();
-      };
-      // Paint the far side of the glass, the nucleus in depth order, then the near side.
-      shell(false);
-      o2.save(); o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.clip();
-      for(const [t,p,n] of nuclei.get(o.ball)||[]){
+    const drawNucleus=ball=>{
+      for(const [t,p,n] of nuclei.get(ball)||[]){
         const s=n.core*cam.r*EYE/(EYE-p[2]), k=n.through?[96,150,235]:[232,92,70], d=dotsTo.get(t.key);
         const hot=d[1]+(d[3]-d[1])*share, alpha=focus&&!near.has(t)?.2:.96;
         const g=o2.createRadialGradient(p[0]-s*.36,p[1]-s*.4,s*.05,p[0],p[1],s);
@@ -353,12 +524,23 @@ R"JS(  function overlay(){ stale=false; [o2,n2].forEach(g=>{ g.setTransform(dpr,
         g.addColorStop(0,tone(1,.72)); g.addColorStop(.35,tone(1+.3*hot,.1)); g.addColorStop(1,tone(.34,0));
         o2.fillStyle=g; o2.beginPath(); o2.arc(p[0],p[1],s,0,7); o2.fill();
       }
+    };
+    cores.map(o=>[o,seen(o.c)]).sort((a,b)=>a[1][2]-b[1][2]).forEach(([o,q])=>{
+      const v=coresTo.get(o.key), at=k=>v[k]+(v[k+6]-v[k])*share, r=at(0)*cam.r*EYE/(EYE-q[2]), a=(.1+.55*at(4))*(focus?.5:1);
+      const ink=[1,2,3].map(k=>Math.round(36+219*at(k))).join(','), shell=front=>paintSphere(o2,q[0],q[1],r,ink,a,front);
+      // Paint the far side of the glass, the nucleus in depth order, then the near side.
+      shell(false);
+      o2.save(); o2.beginPath(); o2.arc(q[0],q[1],r,0,7); o2.clip();
+      drawNucleus(o.ball);
       o2.restore(); shell(true);
       const rim=tickRing(o2,o,q,cam.r*o.r*.3*EYE/(EYE-q[2]),at(5),focus?.35:1); o.seen=[q[0],q[1]+Math.max(r,rim)];
     });
+    // Child roots have their own lattice but no independent instance clock.
+    for(const ball of nuclei.keys()) if(ball.sliceBand) drawNucleus(ball);
     dots.forEach(([t,q])=>{ const v=dotsTo.get(t.key), n=lay.leaf.get(t.key);
       if(n.core) return;
-      const r=Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share);
+      const capsule=kept.capsules.get(t.key), scale=capsule?1-.78*closure(capsule,overlay.now||performance.now()):1;
+      const r=(Math.min(2.4,.7+room*.03)+5*(v[1]+(v[3]-v[1])*share))*scale;
       n2.fillStyle='rgba('+(grad?grad.of.has(t)?mix(grad.of.get(t).x,RAINBOW):IDLE:mix(v[0]+(v[2]-v[0])*share,COST)).map(Math.round).join(',')+','+(focus&&!near.has(t)?.14:(kept.shape.deep(t)?.5:1)*Math.max(.22,Math.min(1,.62+.5*q[2]))).toFixed(2)+')'; n2.beginPath(); n2.arc(q[0],q[1],r,0,7); n2.fill(); });
     if(!focus&&NAMES.roots) cores.forEach(o=>{ if(cam.r>150) { label(o.name,o.seen[0],o.seen[1]+12,true,false); if(o.stack.all) label(o.stack.name,o.seen[0],o.seen[1]+29,true,false); } });
     // Mirrored tables, and each bud's own words.
@@ -498,8 +680,28 @@ R"JS(  // What is held can be changed: a table's running, or a path's contract w
   find.oninput=()=>{ fill(); search(); }; sort.onchange=fill; fill();
   const f=kept.focus, e=f&&f.path&&p.pathBy[f.path], t=f&&f.table&&p.byKey[f.table]; look3(); focus=e?{path:e}:t?{table:t}:null; light(); tell(); editor(); if(!focus&&find.value) search();
   let last=0; (function frame(now){ if(ui.gl.isContextLost()) return; if(!calm&&!kept.over&&!kept.held&&last){ view.yaw+=Math.min(.1,(now-last)/1000)*.05; look3(); } last=now;
-    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now; const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); scene.draw(w,H,dpr,cam,tween,[...centre,inn]);
-    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1]); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm}); edgeFrame=requestAnimationFrame(frame); })(performance.now());
+    const tween=tweenNow(now); if(tween[0]!==share){ share=tween[0]; stale=true; } if(!calm&&buds.some(b=>budMoving(b,now,calm))) stale=true; buds.forEach(b=>b.flow=calm?[0,0,0,0]:budFlow(b,now)); overlay.now=now;
+    for(const {t} of capsules){ const c=kept.capsules.get(t.key), closed=closure(c,now); if(c.last!==closed){c.last=closed; stale=true;} }
+    const inn=slept(now); if(inn!==kept.inn){ kept.inn=inn; stale=true; } if(stale) overlay(); const phase=calm?0:(now/1000)%(2*Math.PI); scene.draw(w,H,dpr,cam,tween,[...centre,inn],phase);
+    scene.buds.draw(w,H,cam,b=>[...budStage(b,now,calm),!focus||focus.table&&(b.g.unit===focus.table||b.g.tables.includes(focus.table))?1:.1],b=>{
+      const capsule=capsuleFor.get(b.g.unit);
+      return capsule?[...capsule.center,closure(kept.capsules.get(capsule.t.key),now)]:[0,0,0,0];
+    }); if(typeof realDraw==='function') realDraw({gl:ui.gl,p,paths,curves,cam,w,h:H,inFocus,calm});
+    const glass=[];
+    for(const table of glassTables) {
+      const [x,y]=seen(placed(table,lay.leaf.get(table.key))), opacity=table.paused ? .44 : 1;
+      if(gpuTables.has(table)) glass.push([x,y,16,opacity,1]);
+      if(table.python||table.pythonCallout) glass.push([x,y,table.pythonCallout?13:10,opacity,0]);
+    }
+    scene.glass(w,H,phase,glass);
+    if(ui.unitDepth){
+      const capsule=capsules.find(({t})=>t.key===ui.unitTarget.value);
+      if(capsule){
+        const [x,y,z]=seen(capsule.center), radius=capsule.radius*cam.r*EYE/(EYE-z);
+        scene.unitTest(ui.unitDepth,x,y,radius,closure(kept.capsules.get(capsule.t.key),now),cam.turn,dpr);
+      }
+    }
+    edgeFrame=requestAnimationFrame(frame); })(performance.now());
   return ui.holder; }
 const gradeBy=()=>{ let by='even'; try{ by=localStorage.getItem('graph gradient')||by; }catch(e){} return by==='time'?'time':'even'; };
 )JS"
@@ -514,6 +716,6 @@ function gradLegend(p){ const g=gradient(p), even=gradeBy()==='even'; return 'Wo
 function edgeLegend(p,peer){ const e=pathsOf(p).filter(x=>x.on), live=e.filter(x=>x.pps>0), swatch=(stops)=>'<span style="display:inline-block;width:90px;height:9px;vertical-align:middle;background:linear-gradient(90deg,'+stops.map(s=>css(s[1])+' '+100*s[0]+'%').join(',')+')"></span>';
   const total=live.reduce((a,x)=>a+x.bps,0);
   return live.length+' of '+e.length+' metered paths moving, '+metric(total)+' B/s. '+(peer?'Bytes/s, less '+swatch(CHANGE)+' more (10x at the ends), violet only in B':'Packets/s, few '+swatch(TRAFFIC)+' many')+
-    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake. The ring around it is one tick\'s sixtieth of a second: what its tables hold the tick for is stacked along it, the largest first; past once round, in red, it cannot keep 60. Tables on their own clock are not on it. The nucleus inside it is the roots, each canvas\'s one way in and out; a <span style="color:#6096eb">blue</span> one belongs to a canvas that only hands on what it is given.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(GOLD)+'">Gold bands</span>: one unit stands for them; a <span style="color:'+css(GOLD)+'">gold shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+lookingText(p); }
+    '. Width: bytes/s. Comets run from writer to reader. <span style="color:'+css(ALERT)+'">\u26a0 Red stripes</span>: full or refusing. Dots: tables, by their time a game tick, little '+swatch(COST)+' 10 ms. The clear ball in the middle is the whole instance: its size the time it takes in a tick, <span style="color:#f66">red</span> how much of it is full or refusing, <span style="color:#6e6">green</span> how near it is to 60 ticks a second, <span style="color:#69f">blue</span> its bytes a second, and more solid the more of its tables are awake. The ring around it is one tick\'s sixtieth of a second: what its tables hold the tick for is stacked along it, the largest first; past once round, in red, it cannot keep 60. Tables on their own clock are not on it. The nucleus inside it is the roots, each canvas\'s one way in and out; a <span style="color:#6096eb">blue</span> one belongs to a canvas that only hands on what it is given.'+(groupsOf(p).length?' <span style="color:'+css(MINT)+'">Buds</span>: kits, groups of tables compiled as one row for another instance, drawn as far as each has really got; a label alone is a group that could become one'+(p.joinable?' ('+p.joinable+' of '+p.all.length+' tables could join one)':'')+'. <span style="color:'+css(STEEL)+'">Steel bands</span>: one unit stands for them; a <span style="color:'+css(STEEL)+'">steel shell</span>: the tables under it are compiled into one row, which runs, and lie asleep inside, ready to go on by themselves; its openings are the cables it really has.':'')+(p.all.some(t=>t.python||t.pythonCallout)?' Blue and yellow spheres: Python rows or callouts.':'')+(p.all.some(t=>t.gpuWork)||e.some(x=>x.ssbo)?' Rainbow spheres: GPU rows and SSBO endpoints. A rainbow band marks SSBO storage.':'')+(p.all.some(t=>t.capsule)?' Thin brown shells mark dormant console tables.':'')+lookingText(p); }
 )JS";
 }  // namespace house_load

@@ -2,6 +2,7 @@
 #include "phosphor_screen.h"
 #include "pixel_frame.h"
 #include "opengl_context_owner.h"
+#include "scope_tensor_screen.h"
 #include "tool_api.h"
 
 #include <GL/gl.h>
@@ -47,7 +48,10 @@ class Screen {
     static constexpr GLenum array_buffer = 0x8892, storage_buffer = 0x90D2, stream_draw = 0x88E0, framebuffer = 0x8D40, colour_0 = 0x8CE0,
                             texture_0 = 0x84C0, rgba32f = 0x8814, rg32f = 0x8230, rg = 0x8227, clamp = 0x812F;
 public:
-    explicit Screen(const PhosphorScreenSettings& s) : s_(s) { open(); }
+    explicit Screen(const PhosphorScreenSettings& s) : s_(s) {
+        if (!s.tensor_shader.empty()) tensor_ = std::make_unique<ScopeTensorScreen>(s);
+        open();
+    }
     Screen(const Screen&) = delete;
     bool make_current() { return context_.make_current(); }
     void release() { context_.release_current(); }
@@ -66,6 +70,12 @@ public:
         UseProgram(deposit_);
         if (!landings.empty()) DrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, GLsizei(landings.size()));
         Disable(GL_BLEND);
+        if (tensor_) {
+            deposits_.resize(std::size_t(s_.texels) * s_.texels * 2);
+            ReadPixels(0, 0, s_.texels, s_.texels, rg, GL_FLOAT, deposits_.data());
+            tensor_->take(deposits_, seconds);
+            return;
+        }
 
         BindVertexArray(empty_);
         BindFramebuffer(framebuffer, frame_[1 - now_]);
@@ -79,6 +89,7 @@ public:
 
     // The light as RGBA8, top row first.
     void picture(std::vector<std::uint8_t>& out) {
+        if (tensor_) { tensor_->picture(out); return; }
         // How bright its brightest thousandth is: the scale the eye settles on, falling away slowly.
         const std::vector<std::uint32_t> none(bins, 0u);
         BindBuffer(storage_buffer, counts_);
@@ -193,7 +204,7 @@ void main(){
         seen+=line*vec3(.05,.085,.06);
     }
     float edge=length(from), coat=round_face!=0?1.-smoothstep(.985,1.,edge):1.;
-    ink=vec4(mix(vec3(.012,.014,.014),seen+vec3(.010,.022,.014),coat),1.);
+    ink=vec4(seen+vec3(.010,.022,.014),coat);
 }
 )"}});
         for (const auto p : {deposit_, phosphor_}) {
@@ -275,6 +286,8 @@ void main(){
     GLuint deposit_{}, phosphor_{}, count_{}, paint_{}, empty_{}, sweeps_{}, landings_{}, counts_{}, frame_[4]{}, state_[2]{}, fallen_{};
     int now_{};
     double peak_ = 1e-30;
+    std::unique_ptr<ScopeTensorScreen> tensor_;
+    std::vector<float> deposits_;
 };
 }  // namespace phosphor
 
@@ -284,6 +297,7 @@ public:
     ~PhosphorScreen() override { for (auto h : held_) if (h) nodus_tensor_destroy(h); if (waiting_) nodus_tensor_destroy(waiting_); }
     const char* id_cstr() const noexcept override { return "phosphor_screen"; }
     const char* name_cstr() const noexcept override { return "Phosphor screen"; }
+    ToolCaps caps() const override { return ToolCaps::GpuWork; }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {}
     void tick(double, HostAPI&) override {}

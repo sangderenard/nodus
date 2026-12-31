@@ -14,6 +14,7 @@ class Pather final : public ITool {
     Routes routes_;
     std::optional<Position> fps_position_;
     std::optional<FpsPather> fps_route_;
+    std::optional<PlayerJourneySeat> fps_seat_;
     std::uint64_t fps_reply_{};
     std::optional<Query> active_;
     std::optional<Answer> reply_;
@@ -44,6 +45,7 @@ public:
         fps_reply_=0;
         fps_position_.reset();
         fps_route_.reset();
+        fps_seat_.reset();
         journey_.reset();
         last_object_.reset();
         resident_journey_=false;
@@ -88,7 +90,7 @@ public:
         active_.reset(); reply_.reset(); shown_=false; dirty_=true;
         return true;
     }
-    int32_t row_port_count() const override { return 23; }
+    int32_t row_port_count() const override { return routes_.card.player_journeys ? 25 : 23; }
     ToolRowPort row_port(int32_t p) const override {
         switch (p) {
         case 0:return {ToolPortKind::Argument,0.f,.15f,"walker",sizeof(Position)};
@@ -114,8 +116,11 @@ public:
         case 20:return {ToolPortKind::Argument,0.f,.99f,"FPS navigation",sizeof(Position)};
         case 21:return {ToolPortKind::Argument,0.f,.99f,"FPS destination",sizeof(FpsDestination)};
         case 22:return {ToolPortKind::Return,1.f,.99f,"FPS route",sizeof(std::uint64_t)};
+        case 23:if (routes_.card.player_journeys) return {ToolPortKind::Argument,0.f,.99f,"player journey request",sizeof(PlayerJourneyRequest)}; break;
+        case 24:if (routes_.card.player_journeys) return {ToolPortKind::Return,1.f,.99f,"player journey route",sizeof(std::uint64_t)}; break;
         default:return {};
         }
+        return {};
     }
     void execute_stack(ToolStackContext& ctx) override {
         ctx.succeeded=true;
@@ -212,20 +217,40 @@ public:
         }
         for (Position at{};p.consume(p.host,20,&at,sizeof(at),&bytes);)
             if (bytes==sizeof(at)) fps_position_=at;
-        if (!fps_route_ && !fps_reply_ && ready && fps_position_) {
-            FpsDestination request{};
-            if (p.consume(p.host,21,&request,sizeof(request),&bytes) && bytes==sizeof(request))
-                fps_route_.emplace(routes_,request,*fps_position_,door_openings_,live_poses_);
+        if (!fps_route_ && !fps_reply_ && ready) {
+            PlayerJourneyRequest player{};
+            if (routes_.card.player_journeys && p.consume(p.host,23,&player,sizeof(player),&bytes)) {
+                if (bytes==sizeof(player) && player.seat.session && player.seat.identity.front() &&
+                    player.seat.identity.back()=='\0' && player.destination.ticket) {
+                    fps_seat_=player.seat;
+                    const auto& at=player.position;
+                    if (std::isfinite(at.x) && std::isfinite(at.y) && std::isfinite(at.z) &&
+                        std::isfinite(at.height) && at.height>0.) {
+                        fps_route_.emplace(routes_,player.destination,at,door_openings_,live_poses_);
+                    } else {
+                        fps_reply_=pack_fps_route({{JourneyHeader{player.destination.ticket,-1,-1},{}}},&*fps_seat_);
+                        if (!fps_reply_) throw std::runtime_error("Cannot allocate blocked player route");
+                    }
+                }
+            } else if (fps_position_) {
+                FpsDestination request{};
+                if (p.consume(p.host,21,&request,sizeof(request),&bytes) && bytes==sizeof(request))
+                    fps_route_.emplace(routes_,request,*fps_position_,door_openings_,live_poses_);
+            }
         }
         const bool fps_planning=fps_route_.has_value();
         if (fps_route_) {
             if (auto plan=fps_route_->step(routes_)) {
-                fps_reply_=pack_fps_route(*plan);
+                fps_reply_=pack_fps_route(*plan,fps_seat_?&*fps_seat_:nullptr);
                 fps_route_.reset();
                 if (!fps_reply_) throw std::runtime_error("Cannot allocate FPS route");
             }
         }
-        if (fps_reply_ && p.can_publish(p.host,22,1) && p.publish(p.host,22,&fps_reply_,sizeof(fps_reply_))) fps_reply_=0;
+        const int fps_output=fps_seat_?24:22;
+        if (fps_reply_ && p.can_publish(p.host,fps_output,1) && p.publish(p.host,fps_output,&fps_reply_,sizeof(fps_reply_))) {
+            fps_reply_=0;
+            fps_seat_.reset();
+        }
         if (!journey_ && !journey_reply_ && ready) {
             JourneyRequest request{};
             if(p.consume(p.host,12,&request,sizeof(request),&bytes) && bytes==sizeof(request)) {

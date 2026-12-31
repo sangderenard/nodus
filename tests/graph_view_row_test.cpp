@@ -32,7 +32,13 @@ std::vector<std::uint8_t> snapshot(std::uint64_t tag) {
         // Lamps 5 to 12 could be one row; 14 to 16 are one already, as table 19; board 6 runs rows sent to it.
         if (c && m >= 5 && m <= 12) t.head.flags |= hook::timing_table_joinable;
         if (c && m >= 14 && m <= 16) t.head.flags |= hook::timing_table_paused;
-        if (c && m == 19) t.name = "fused 14,15,16";
+        if (c && m == 14) t.head.flags |= hook::timing_table_python;
+        if (!c && m == 4) t.head.flags |= hook::timing_table_python;
+        if (c && m == 18) t.head.flags |= hook::timing_table_gpu_work;
+        if (c && m == 19) {
+            t.name = "fused 14,15,16";
+            t.head.flags |= hook::timing_table_python_callout;
+        }
         if (!c && m == 7) t.name = "kit 00aa";      // a kit's own table, as the instance that was given it shows it
         s.tables.push_back(t);
         s.rows.push_back({{c, m, 0, 1, 0, 1, 0}, c ? (m == 19 ? "nodus.fused.lamps_ver_1" : "lamp_ver_1") : m == 1 ? "up.bulk.send" : m == 2 ? "up.bulk.receive" : m == 6 ? "nodus.row.worker_ver_1" : "lamp_ver_1"});
@@ -41,6 +47,7 @@ std::vector<std::uint8_t> snapshot(std::uint64_t tag) {
         s.edges.push_back({c, m - 1, 7, m, 2, 0});
         hook::PathReading r;
         r.feeds = ticks; r.writes = m % 3 ? ticks * std::uint64_t(m) : 0; r.bytes = r.writes * 64; r.slots = 8; r.refused = m == 5 ? ticks : 0; r.metered = true;
+        r.ssbo = c && (m == 15 || m == 18);
         s.edge_readings.push_back(r);
     }
     // Lamps 5 to 8 are a kit handed to the instance at the far end of link "up": laid there, both roots linked.
@@ -155,7 +162,82 @@ void save(const char* path) {
 }
 }  // namespace
 
+// A connection identity joins the two transport endpoints even when they
+// share one root. An observation of the very same endpoint is not a wire.
+static void check_local_transport() {
+    Reading g;
+    g.canvases = {0};
+    for (const auto* endpoint : {"stack-peer", "stack-dial"})
+        for (const auto* suffix : {".bulk.send", ".bulk.receive", ".control.send", ".control.receive"}) {
+            Table t;
+            t.module = int(g.tables.size());
+            t.rows = std::string(endpoint) + suffix;
+            g.tables.push_back(t);
+        }
+    g.connections = {{0, 1, {1}, {}}, {4, 2, {1}, {}}};
+    connect_reported_links(g);
+    connect_reported_links(g);
+    assert(g.paths.size() == 4);
+    for (const auto& p : g.paths) assert(p.link && p.a != p.b && !p.r.writes);
+    assert(g.paths[0].a == 0 && g.paths[0].b == 5 && g.paths[1].a == 4 && g.paths[1].b == 1);
+    assert(g.paths[2].a == 2 && g.paths[2].b == 7 && g.paths[3].a == 6 && g.paths[3].b == 3);
+    g.paths.clear();
+    g.connections[1].table = 0;
+    connect_reported_links(g);
+    assert(g.paths.empty());
+    g.connections[1].table = 4;
+    for (auto& t : g.tables) t.rows.clear();
+    connect_reported_links(g);
+    assert(g.paths.size() == 1 && g.paths[0].a == 0 && g.paths[0].b == 4 && !g.paths[0].r.metered);
+}
+
+static void check_parallel_members() {
+    for (int slices : {2, 3, 12}) {
+        Reading g;
+        g.canvases = {0};
+        for (int i = 0; i < slices; ++i) {
+            Table holder;
+            holder.module = i;
+            holder.kids = {i + 1};
+            holder.supercanvas_member = true;
+            g.tables.push_back(holder);
+        }
+        for (int i = 0; i < slices; ++i) {
+            g.canvases.push_back(int(g.tables.size()));
+            for (int m = 0; m < 64; ++m) {
+                Table t;
+                t.module = m;
+                t.canvas = i + 1;
+                t.name = m ? "pass" : "ROOT";
+                g.tables.push_back(t);
+            }
+        }
+        Reading other = g;
+        other.tables[0].supercanvas_member = false;
+        assert(!g.same_graph(other));
+        other = g;
+        std::swap(other.tables[0].kids, other.tables[1].kids);
+        assert(!g.same_graph(other));
+        Shape shape(g);
+        assert(shape.balls.size() == std::size_t(1 + slices));
+        for (int i = 1; i <= slices; ++i) {
+            const Ball& ball = shape.balls[i];
+            assert(ball.c[0] == 0 && ball.c[1] == 0 && ball.slice_band > 0);
+            const auto& root = shape.nodes[shape.leaf[g.canvases[i]]];
+            assert(root.core > 0 && root.p == ball.c);
+            const float height = ball.r * (1 + shell_out) * std::sin(ball.slice_band);
+            if (i > 1) assert(ball.c[2] - shape.balls[i-1].c[2] + 1e-6f >= 2 * height);
+            for (int m = 0; m < 64; ++m) {
+                const auto& node = shape.nodes[shape.leaf[g.canvases[i] + m]];
+                assert(node.on == i && std::abs(node.p[2] - ball.c[2]) + node.core <= height);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
+    check_local_transport();
+    check_parallel_members();
     std::unique_ptr<ITool> row(make_graph_view());
     ports.available.fill(true);
     // Closed: the shell and the house reach one another, and nothing is asked.

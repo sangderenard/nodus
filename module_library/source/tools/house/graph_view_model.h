@@ -28,12 +28,14 @@ inline float length(V a) { const float l = std::sqrt(a[0] * a[0] + a[1] * a[1] +
 
 struct Table {
     int canvas{}, module{}, mode{-1};
+    bool python{}, python_callout{}, gpu_work{};
     std::string name, rows;          // rows: the plugins on it, for reading
     std::vector<int> kids;           // the canvases its rows hold
     std::uint64_t runs{};
     double seconds{};                // its own work, the measuring taken out
     int inst{};                      // which of the reading's instances it runs in; 0 the one looked at
     bool paused{};
+    bool supercanvas_member{};
     bool suppression_allowed{};
     bool supply{};
 };
@@ -104,11 +106,11 @@ struct Reading {
     // A copy of this whole instance as a process of its own (kit_records.h CopyStage), as far as it has really got.
     struct Copy { int stage{}, rows{}, done{}, built{}, pid{}; bool child{}; std::string name, said; };
     std::vector<Copy> copies;
-    // The tables a unit stands for, and the unit: what gold bands mark.
-    std::vector<char> gold() const {
+    // Bands identify local fusion and handed-over kits separately.
+    std::vector<char> fusion_bands() const {
         std::vector<char> on(tables.size(), 0);
+        for (const auto& k : kits) if (k.handed) for (int t : k.tables) on[std::size_t(t)] = 5;   // another instance runs them
         for (const auto& g : groups) if (g.unit >= 0) { on[std::size_t(g.unit)] = 1; if (!g.shell) for (int t : g.tables) on[std::size_t(t)] = 1; }
-        for (const auto& k : kits) if (k.handed) for (int t : k.tables) on[std::size_t(t)] = 1;   // another instance runs them
         return on;
     }
     // The tables asleep inside a shell.
@@ -189,7 +191,9 @@ struct Reading {
     bool same_graph(const Reading& o) const {
         if (tables.size() != o.tables.size() || paths.size() != o.paths.size() || joined.size() != o.joined.size()) return false;
         for (std::size_t i = 0; i < joined.size(); ++i) if (joined[i].name != o.joined[i].name) return false;
-        for (std::size_t i = 0; i < tables.size(); ++i) if (tables[i].name != o.tables[i].name) return false;
+        for (std::size_t i = 0; i < tables.size(); ++i)
+            if (tables[i].name != o.tables[i].name || tables[i].kids != o.tables[i].kids ||
+                tables[i].supercanvas_member != o.tables[i].supercanvas_member) return false;
         for (std::size_t i = 0; i < paths.size(); ++i)
             if (paths[i].a != o.paths[i].a || paths[i].b != o.paths[i].b || paths[i].from != o.paths[i].from ||
                 paths[i].to != o.paths[i].to) return false;
@@ -211,6 +215,10 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
         Table made;
         made.canvas = t.head.canvas; made.module = t.head.module; made.mode = t.head.mode; made.runs = t.head.runs;
         made.paused = (t.head.flags & timing_table_paused) != 0;
+        made.supercanvas_member = (t.head.flags & timing_table_supercanvas_member) != 0;
+        made.python = (t.head.flags & timing_table_python) != 0;
+        made.python_callout = (t.head.flags & timing_table_python_callout) != 0;
+        made.gpu_work = (t.head.flags & timing_table_gpu_work) != 0;
         made.name = t.name.empty() ? "#" + std::to_string(t.head.module) : t.name;
         made.seconds = std::max(0., t.head.wall_seconds - measuring[out.tables.size()] * 1e-9);
         for (std::uint32_t k = 0; k < t.head.row_count; ++k) {
@@ -284,7 +292,9 @@ inline Reading read(const nodus::canvas_hook::TimingSnapshot& s) {
 
 // Draw the four transport paths, including when the connection has no traffic.
 inline void connect_link(Reading& to, int first, int own, int here, int tables, int theirs, int there,
-                         const std::array<uint64_t, 9>& n, int inst) {
+                         const std::array<uint64_t, 9>& n, int inst, bool reported = false) {
+    if (here < 0 || there < 0 || here >= own - first || there >= theirs - tables ||
+        first + here == tables + there) return;
     const auto ends = [&](int first, int last, int sender, const char* kind) -> std::pair<int, int> {
         const auto rows = [&](int t) { std::vector<std::string> of; const auto& all = to.tables[std::size_t(t)].rows; for (std::size_t at = 0; at <= all.size();) { const auto end = std::min(all.find(" | ", at), all.size()); of.push_back(all.substr(at, end - at)); at = end + 3; } return of; };
         if (sender < 0 || first + sender >= last) return {-1, 0};
@@ -293,11 +303,13 @@ inline void connect_link(Reading& to, int first, int own, int here, int tables, 
         if (!id.empty()) for (int t = first; t < last; ++t) { const auto of = rows(t); for (std::size_t r = 0; r < of.size(); ++r) if (of[r] == id + kind) return {t, int(r)}; }
         return {-1, 0};
     };
+    bool connected = false;
     const auto lay = [&](bool out, const char* kind, std::uint64_t packets, std::uint64_t bytes, std::uint64_t refused, std::uint64_t dropped) {
         const std::string send = std::string(kind) + ".send", receive = std::string(kind) + ".receive";
         const auto a = out ? ends(first, own, here, send.c_str()) : ends(tables, theirs, there, send.c_str());
         const auto b = out ? ends(tables, theirs, there, receive.c_str()) : ends(first, own, here, receive.c_str());
-        if (a.first < 0 || b.first < 0) return;
+        if (a.first < 0 || b.first < 0 || a == b) return;
+        connected = true;
         if (std::any_of(to.paths.begin(), to.paths.end(), [&](const auto& p) {
             return p.link && p.a == a.first && p.b == b.first && p.from == a.second && p.to == b.second;
         })) return;
@@ -307,14 +319,20 @@ inline void connect_link(Reading& to, int first, int own, int here, int tables, 
     };
     lay(true, ".bulk", n[4], n[2], n[7], 0); lay(false, ".bulk", n[5], n[3], 0, n[8]);
     lay(true, ".control", n[0], 256 * n[0], n[6], 0); lay(false, ".control", n[1], 256 * n[1], 0, 0);
+    // Known counterpart identities still connect when a snapshot omits transport rows.
+    if (reported && !connected && here >= 0 && first + here < own && there >= 0 && tables + there < theirs) {
+        const int a = first + here, b = tables + there;
+        if (std::none_of(to.paths.begin(), to.paths.end(), [&](const auto& p) { return p.link && p.a == a && p.b == b; }))
+            to.paths.push_back(Path{a, b, 0, 0, -2, int(to.paths.size()), true, {}, inst, true});
+    }
 }
 
 // A linked instance's reading joins after this one's tables and canvases, whose numbers stay as they are. One that another
 // passed on is joined to that other, which came before it.
 inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
     const auto by = std::find_if(to.joined.begin(), to.joined.end(), [&](const auto& j) { return j.name == peer.link.via; });
-    if (!peer.link.via.empty() && by == to.joined.end()) return;
-    const std::size_t home = peer.link.via.empty() ? 0 : std::size_t(by->canvas);
+    const bool have_hop = peer.link.via.empty() || by != to.joined.end();
+    const std::size_t home = by == to.joined.end() ? 0 : std::size_t(by->canvas);
     auto from = read(peer.snapshot);
     const int tables = int(to.tables.size()), canvases = int(to.canvases.size()), inst = int(to.joined.size()) + 1;
     to.joined.push_back({peer.name, from.run, double(peer.snapshot.ticks), canvases});
@@ -345,7 +363,7 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
     }
     const int first = to.canvases.empty() ? 0 : to.canvases[home], own = int(home) + 1 < canvases ? to.canvases[home + 1] : tables;
     // The link it is seen over, as this instance names it: what a kit planted for it says.
-    if (peer.link.here >= 0 && first + peer.link.here < own) {
+    if (have_hop && peer.link.here >= 0 && first + peer.link.here < own) {
         const auto& all = to.tables[std::size_t(first + peer.link.here)].rows;
         if (const auto end = all.find(".bulk.send"); end != std::string::npos) { const auto from_at = all.rfind(" | ", end); to.joined.back().link = all.substr(from_at == std::string::npos ? 0 : from_at + 3, end - (from_at == std::string::npos ? 0 : from_at + 3)); }
         if (!peer.link.via.empty()) to.joined.back().link = peer.link.via + "/" + to.joined.back().link;
@@ -355,7 +373,7 @@ inline void join(Reading& to, const nodus::graph_peer::Peer& peer) {
         link.table += tables;
         to.connections.push_back(link);
     }
-    connect_link(to, first, own, peer.link.here, tables, theirs, peer.snapshot.asked_by, peer.link.counts, inst);
+    if (have_hop) connect_link(to, first, own, peer.link.here, tables, theirs, peer.snapshot.asked_by, peer.link.counts, inst);
 }
 
 // Connections belong to the transports, whether or not an observer looks across them.
@@ -363,6 +381,7 @@ inline void connect_reported_links(Reading& reading) {
     using Endpoints = std::array<const nodus::canvas_hook::TimingLink*, 2>;
     std::map<std::array<uint8_t, 16>, Endpoints> pairs;
     for (const auto& link : reading.connections) {
+        if (!nodus::canvas_hook::valid_timing_link(link, uint32_t(reading.tables.size()))) continue;
         auto& end = pairs[link.connection][link.role - 1];
         if (!end) end = &link;
     }
@@ -374,10 +393,10 @@ inline void connect_reported_links(Reading& reading) {
     for (const auto& [_, pair] : pairs) {
         const auto* host = pair[0];
         const auto* dialer = pair[1];
-        if (!host || !dialer || first(host->table) == first(dialer->table)) continue;
+        if (!host || !dialer || host->table == dialer->table) continue;
         const int a = first(host->table), b = first(dialer->table);
         connect_link(reading, a, limit(host->table), host->table - a, b, limit(dialer->table), dialer->table - b,
-                     host->counts, reading.tables[std::size_t(host->table)].inst);
+                     host->counts, reading.tables[std::size_t(host->table)].inst, true);
     }
 }
 
@@ -405,7 +424,7 @@ inline Reading between(const Reading& a, Reading b) {
     return b;
 }
 
-struct Ball { V c{}; float r{1}; V to{}; bool worker{}; };   // the sphere an instance sits on; the table there that runs rows sent to it
+struct Ball { V c{}; float r{1}; V to{}; bool worker{}; float slice_band{}; };   // nonzero only for a supercanvas slice
 // A node of the tree: one table, or a branch of one or two.
 struct Node { int table{-1}, kids[2]{-1, -1}, holder{-1}, up{-1}, depth{}, size{1}; bool canvas{}; V p{}; int instance{-1}; bool apart{}; std::array<float, 4> box{}; int on{}; float core{}; bool through{}; };   // box: a leaf's patch of the band; on: its sphere
 inline constexpr float band = .6f;
@@ -449,6 +468,7 @@ struct Shape {
         walk(root, 0, -1, deep);
         if (own.size() > 1) spread(own, deep);
         else put(root, deep, -1.5707963f, 4.7123890f, -band, band);
+        place_stacks(own.empty() ? std::vector<int>{root} : own);
         place_nuclei();
         // A unit's cable runs from the opening in its shell; one from a sleeping table elsewhere from where that is drawn.
         const auto asleep = g.asleep();
@@ -473,6 +493,48 @@ struct Shape {
         nodes.resize(real);
     }
 private:
+    void place_stacks(const std::vector<int>& own) {
+        const auto collect = [&](auto&& self, int n, std::vector<int>& stack) -> void {
+            const auto& x = nodes[std::size_t(n)];
+            if (x.holder >= 0 && graph.tables[std::size_t(x.holder)].supercanvas_member) {
+                stack.push_back(n);
+                return;
+            }
+            for (int k : x.kids) if (k >= 0) self(self, k, stack);
+        };
+        const auto depth = [&](auto&& self, int n) -> int {
+            const auto& x = nodes[std::size_t(n)];
+            int result = x.depth;
+            for (int k : x.kids) if (k >= 0) result = std::max(result, self(self, k));
+            return result;
+        };
+        for (int instance : own) {
+            std::vector<int> stack;
+            collect(collect, instance, stack);
+            if (stack.empty()) continue;
+            std::sort(stack.begin(), stack.end(), [&](int a, int b) {
+                return nodes[std::size_t(a)].holder < nodes[std::size_t(b)].holder;
+            });
+            const Ball center = ball_of(nodes[std::size_t(instance)]);
+            const float radius = .72f * center.r;
+            const float span = std::min(1.6f, .36f * float(stack.size() - 1)) * center.r;
+            // Reserve half a pitch per face, including its raised shell. Keep
+            // the same latitude grid for the leaves and for the shell mask.
+            const float pitch = stack.size() > 1 ? span / float(stack.size() - 1) : 0.f;
+            const float latitude = pitch > 0 ? std::asin(pitch / (2 * radius * (1 + shell_out))) : band;
+            for (std::size_t i = 0; i < stack.size(); ++i) {
+                const int n = stack[i];
+                const float offset = stack.size() > 1 ? (float(i) / float(stack.size() - 1) - .5f) * span : 0.f;
+                const V by = center.c + V{0.f, 0.f, offset};
+                base = nodes[std::size_t(n)].depth;
+                put(n, depth(depth, n), -1.5707963f, 4.7123890f, -latitude, latitude);
+                sphere = int(balls.size());
+                balls.push_back({by, radius});
+                balls.back().slice_band = latitude;
+                pull(n, radius, by);
+            }
+        }
+    }
     void place_nuclei() {
         std::vector<std::vector<int>> roots(balls.size());
         for (std::size_t i = 0; i < graph.tables.size(); ++i) {
@@ -492,7 +554,8 @@ private:
         for (std::size_t i = 0; i < roots.size(); ++i) {
             const int count = std::min(int(roots[i].size()), nodus_graph_nucleus_count());
             const auto& ball = balls[i];
-            const float size = nodus_graph_nucleus_radius(count, ball.r);
+            const float extent = ball.slice_band ? std::min(1.f, std::sin(ball.slice_band) / .06f) : 1.f;
+            const float size = nodus_graph_nucleus_radius(count, ball.r * extent);
             for (int j = 0; j < count; ++j) {
                 auto& node = nodes[std::size_t(roots[i][std::size_t(j)])];
                 const V cell{nodus_graph_nucleus_point(j, 0), nodus_graph_nucleus_point(j, 1),

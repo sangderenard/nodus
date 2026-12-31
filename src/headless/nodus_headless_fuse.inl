@@ -73,7 +73,7 @@ std::filesystem::path own_source(const ToolRegistry::Entry& entry, const std::fi
 
 // What one table brings to a group, or why it cannot be in one. Reads the table alone, not its cables.
 struct FuseTable {
-    struct Row { std::string id, library; std::filesystem::path source; int32_t at = 0; std::vector<uint8_t> set; };
+    struct Row { std::string id, library; std::filesystem::path source; int32_t at = 0; std::vector<uint8_t> set; bool python = false, gpu = false; };
     struct End { int32_t contact; bool output; int32_t empty = nodus::kPortEmptyZero; };
     std::vector<Row> rows;
     struct Step { bool row; int32_t at; };                               // a row of `rows`, or an end of `ends`
@@ -151,11 +151,16 @@ std::string read_fuse_table(const FusePlace& p, const std::filesystem::path& rep
         }
         if (info.kind != 1 || !id[0]) return " has a row that is no plugin";
         if (row_base(id) == nodus::canvas_row::kCanvasRowToolId) return " holds a canvas: the tables in it can be in the group, the row that holds it cannot";
+        if (nodus::instance_policy::CapsulePolicy p; gp_canvas_get_module_capsule(g->ctx, m, &p)) return " is encapsidated";
         if (gp_canvas_module_row_apart(g->ctx, m, r)) return ": " + std::string(id) + " runs in a process of its own";
         const auto* entry = tool_registry_global().find(tool_registry_global().resolve(id));
         if (!entry) return ": " + std::string(id) + " is not registered here";
         if (!gp_canvas_module_row_tool(g->ctx, m, r)) return ": " + std::string(id) + " was not here when the table was laid, so the table does nothing";
-        FuseTable::Row row{id, entry->library_path, {}, r, {}};
+        const auto* live = static_cast<const ITool*>(gp_canvas_module_row_tool(g->ctx, m, r));
+        const ToolCaps caps = entry->caps | live->caps();
+        const bool uses_python = entry->interprets_python() || (caps & ToolCaps::PythonInterpreter) != ToolCaps::None ||
+                                 (caps & ToolCaps::PythonCallout) != ToolCaps::None;
+        FuseTable::Row row{id, entry->library_path, {}, r, {}, uses_python, (caps & ToolCaps::GpuWork) != ToolCaps::None};
         if (!entry->library_path.empty())
             if (const auto& cannot = row_cannot(entry->library_path); !cannot.empty()) return ": " + std::string(id) + cannot;
         // Its source, if it is here and is what the running row was built from. Else the row is called as built.
@@ -178,6 +183,16 @@ std::string read_fuse_table(const FusePlace& p, const std::filesystem::path& rep
         t.steps.push_back({true, int32_t(t.rows.size())});
         t.rows.push_back(std::move(row));
     }
+    // A table whose flow rows do not pair does nothing (thread_manager.cpp), and one row with it in would do nothing either.
+    TableFlow flow;
+    std::vector<ToolFlow> roles;
+    std::vector<double> cases;
+    std::vector<ToolFlowLoop> loops;
+    for (const auto& row : t.rows) {
+        const auto* live = static_cast<const ITool*>(gp_canvas_module_row_tool(g->ctx, m, row.at));
+        roles.push_back(live->flow_role()); cases.push_back(live->flow_case()); loops.push_back(live->flow_loop());
+    }
+    if (std::string unpaired; !flow.pair(std::move(roles), std::move(cases), std::move(loops), &unpaired)) return ": its flow rows do not pair (" + unpaired + ")";
     const int count = gp_canvas_list_module_port_empty(g->ctx, m, nullptr, nullptr, 0);
     if (count > 0) {
         std::vector<int> contacts(static_cast<size_t>(count)), settings(static_cast<size_t>(count));
@@ -244,7 +259,7 @@ bool plan_fuse(NodusHeadlessGraph* home, const std::vector<FusePlace>& asked, co
         // One row runs by one setting: the one most of its tables have.
         std::map<std::tuple<int32_t, int32_t, int32_t>, int32_t> votes;
         for (const auto& t : tables) ++votes[{t.mode, t.clock, t.skip}];
-        if (votes.empty()) return no("none of the tables can be in one row");
+        if (votes.empty()) return no(fit ? "no more groups" : "none of the tables can be in one row");
         // `flags` may ask for the next setting after it, and so on: a graph that gained nothing from its largest group has others.
         const int32_t past = (flags >> kFusePastShift) & 0xff;
         if (past >= int32_t(votes.size())) return no("no more groups");
@@ -283,7 +298,7 @@ bool plan_fuse(NodusHeadlessGraph* home, const std::vector<FusePlace>& asked, co
         plan.group = {}; plan.outer.clear(); plan.inside.clear();
     };
     for (;;) {
-    if (places.empty()) return no("none of the tables can be in one row");
+    if (places.empty()) return no(fit ? "no more groups" : "none of the tables can be in one row");
     plan.places = places;
     std::map<std::pair<NodusHeadlessGraph*, int32_t>, int32_t> of;       // a table -> its place in the group
     for (size_t i = 0; i < places.size(); ++i) of.emplace(std::pair(places[i].canvas, places[i].module), int32_t(i));
@@ -408,6 +423,8 @@ bool plan_fuse(NodusHeadlessGraph* home, const std::vector<FusePlace>& asked, co
                     if (found.second) plan.group.sources.push_back(r.source);
                     plan.group.rows.push_back(found.first->second); plan.group.built.push_back({});
                 }
+                plan.group.python_callout |= r.python;
+                plan.group.gpu_work |= r.gpu;
                 states.push_back(std::move(r.set));
                 continue;
             }
@@ -661,8 +678,15 @@ std::array<int32_t, 2> libraries_key(const std::vector<FusePlace>& places) {
 }
 
 // Which tables a fused table stands for, kept in its row's settings: u32 how many; each one i32 depth, the tables of the
-// canvas rows on the way down from the fused table's canvas, its own number, and whether it is a holder stopped with them; then
-// libraries_key of them.
+// canvas rows on the way down from the fused table's canvas (and which of that table's canvases it is, times kHeldStep: a table
+// may hold several), its own number, and whether it is a holder stopped with them; then libraries_key of them.
+constexpr int32_t kHeldStep = 1 << 20;
+// The `which`th canvas the rows of a table hold.
+static NodusHeadlessGraph* held_canvas_of(NodusHeadlessGraph* g, int32_t module, int32_t which) {
+    for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, module); r < rows; ++r)
+        if (auto* held = nodus_headless_row_canvas(g, module, r); held && held != g && which-- == 0) return held;
+    return nullptr;
+}
 std::vector<uint8_t> write_members(NodusHeadlessGraph* home, const std::vector<FusePlace>& places, const std::vector<FusePlace>& holders) {
     std::vector<uint8_t> out;
     const auto put = [&](int32_t v) { out.insert(out.end(), reinterpret_cast<uint8_t*>(&v), reinterpret_cast<uint8_t*>(&v) + 4); };
@@ -670,18 +694,17 @@ std::vector<uint8_t> write_members(NodusHeadlessGraph* home, const std::vector<F
     for (const auto* list : {&places, &holders})
         for (const auto& p : *list) {
             std::vector<int32_t> down;
-            for (auto* c = p.canvas; c != home && c; c = c->parent) down.push_back(c->parent_module);
+            for (auto* c = p.canvas; c != home && c; c = c->parent) {
+                int32_t which = 0;
+                for (int32_t r = 0; r < c->parent_row; ++r) if (auto* held = nodus_headless_row_canvas(c->parent, c->parent_module, r); held && held != c->parent) ++which;
+                down.push_back(c->parent_module + which * kHeldStep);
+            }
             put(int32_t(down.size()));
             for (auto it = down.rbegin(); it != down.rend(); ++it) put(*it);
             put(p.module); put(list == &holders);
         }
     for (const int32_t v : libraries_key(places)) put(v);
     return out;
-}
-static NodusHeadlessGraph* held_canvas_of(NodusHeadlessGraph* g, int32_t module) {
-    for (int32_t r = 0, rows = nodus_headless_get_module_row_count(g, module); r < rows; ++r)
-        if (auto* held = nodus_headless_row_canvas(g, module, r); held && held != g) return held;
-    return nullptr;
 }
 bool read_members(NodusHeadlessGraph* home, const std::vector<uint8_t>& bytes, std::vector<FusePlace>& places, std::vector<FusePlace>& holders, std::array<int32_t, 2>* key = nullptr) {
     size_t at = 0;
@@ -692,7 +715,7 @@ bool read_members(NodusHeadlessGraph* home, const std::vector<uint8_t>& bytes, s
         int32_t depth = 0, module = 0, holder = 0;
         if (!get(depth) || depth < 0 || depth > 64) return false;
         auto* c = home;
-        for (int32_t d = 0; d < depth; ++d) { if (!get(module) || !(c = held_canvas_of(c, module))) return false; }
+        for (int32_t d = 0; d < depth; ++d) { if (!get(module) || module < 0 || !(c = held_canvas_of(c, module % kHeldStep, module / kHeldStep))) return false; }
         if (!get(module) || !get(holder)) return false;
         (holder ? holders : places).push_back({c, module});
     }
@@ -949,6 +972,20 @@ extern "C" int32_t nodus_headless_fuse_tables(NodusHeadlessGraph* g, const int32
     return nodus_headless_fuse_group(g, nullptr, modules, count, repo, library, 0, error, error_capacity);
 }
 
+namespace {
+// A table encapsidated, set again or undone (canvas_abi.h gp_canvas_set_module_capsule), and off the tick for as long.
+bool set_capsule(NodusHeadlessGraph* g, int32_t m, const nodus::instance_policy::CapsulePolicy* policy, char* why, int32_t room) {
+    const auto before = [&] { return nodus::row_capsule_before(static_cast<ITool*>(gp_canvas_module_row_tool(g->ctx, m, 0))); };
+    nodus::CapsuleBefore was;
+    const auto* is = before();
+    if (is) was = *is;
+    else if (!nodus_headless_get_module_exec_mode(g, m, &was.mode) || !nodus_headless_get_module_free_clock(g, m, &was.clock)) return false;
+    const WorkersStand still(g);
+    if (!gp_canvas_set_module_capsule(g->ctx, m, policy, why, room)) return false;
+    if (policy) *before() = was;
+    return nodus_headless_set_module_free_clock(g, m, policy ? 0 : was.clock) && nodus_headless_set_module_exec_mode(g, m, policy ? 3 : was.mode);
+}
+}  // namespace
 extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t fused) {
     int32_t paused = 0;
     if (!g || !g->ctx || !nodus_headless_get_module_paused(g, fused, &paused) || paused) return 0;
@@ -956,6 +993,12 @@ extern "C" int32_t nodus_headless_unfuse_tables(NodusHeadlessGraph* g, int32_t f
     std::vector<NodusHeadlessGraph*> all;
     canvases_of(g, all);
     for (auto* c : all) still.push_back(std::make_unique<WorkersStand>(c));
+    // What waits inside it changes hands only from a row that runs here.
+    if (nodus::instance_policy::CapsulePolicy p; gp_canvas_get_module_capsule(g->ctx, fused, &p))
+        if (char said[256] = {}; !set_capsule(g, fused, nullptr, said, int(sizeof(said)))) {
+            std::fprintf(stderr, "[fuse] %s is not taken apart: %s\n", label_of(g, fused).c_str(), said);
+            return 0;
+        }
     FusedTable was;
     if (!read_fused(g, fused, false, was)) return 0;
     const bool ports = move_ports(g, was.ends, fused, false);

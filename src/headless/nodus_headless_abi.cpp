@@ -1,11 +1,13 @@
 // Winsock headers must precede anything that may pull in <windows.h>.
 #include "clock_source.h"
+#include "row_capsule.h"
 #include "contract_port_canvas.h"
 #include "contract_negotiator_registry.h"
 #include "canvas_file_records.h"
 #include "turing_compile_host_tool.h"
 #include "cron_tool.h"
 #include "tcp_byte_stream_tool.h"
+#include "root_concentrator.h"
 #include "nodus_link_rows.h"
 #include "nodus_headless_abi.h"
 #include "port_empty.h"
@@ -42,6 +44,7 @@
 #include "row_program.h"
 #include "exec_pipe.h"
 #include "fuse_source.h"
+#include "table_flow.h"
 #include "fuse_checks.h"
 #include "process_cost.h"
 #include "kit_records.h"
@@ -58,6 +61,7 @@
 #include <iomanip>
 #include <map>
 #include <memory>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -105,6 +109,12 @@ struct EdgeBinding {
 
 struct InstanceCopy;                                                // nodus_headless_copy.inl
 struct InstanceKit;                                                 // nodus_headless_tuning.inl
+// Orders for one linked instance, the oldest first; the answered ones stay a while to be asked for (nodus_headless_policy.inl).
+struct PeerOrder {
+    uint64_t number = 0, left_ns = 0, given_ns = 0;
+    std::string text, answer;
+    bool answered = false, good = false;
+};
 struct CanvasLook;                                                  // what a canvas last said of itself, below
 static void copy_seen(struct NodusHeadlessGraph* top, const std::string& name);
 
@@ -281,6 +291,14 @@ struct NodusHeadlessGraph {
     uint64_t watched_ns = 0, watched_here_ns = 0, watched_all_ns = 0;
     std::map<std::string, uint64_t> watched_feeds;
     std::atomic<bool> resting{false};        // tables of this one rest because nobody looks
+    // What it may fuse with when an administrator switches that on (nodus_headless_may_fuse), how often it was told how to fuse and
+    // encapsidate itself, and the orders for the instances it looks at, by their names here (nodus_headless_policy.inl).
+    // `capsule_periods`: what the next table to be encapsidated gets; saved as CAPSULE_PERIODS.
+    nodus::instance_policy::CapsulePolicy capsule_periods = nodus::kCapsuleAsMade;
+    std::string fuse_checkout, fuse_builder;
+    uint64_t policy_told = 0, order_number = 0;
+    bool stop_asked = false;           // an order said so; the host that runs this graph looks
+    std::map<std::string, std::deque<PeerOrder>> peer_orders;
     uint64_t watched_last() const { uint64_t at = std::max({watched_ns, watched_here_ns, watched_all_ns}); for (const auto& [n, t] : watched_feeds) at = std::max(at, t); return at; }
     std::string meter_name;
     double meter_tensor_ns = 0.;     // what sizing one tensor at a publish costs here, timed when the meter begins
@@ -306,6 +324,13 @@ struct NodusHeadlessGraph {
     std::vector<LookWaiting> looks_waiting;
     uint64_t report_asked_ns = 0;    // the same for the graph report's reading, 0: none is waiting
     int32_t report_tries = 0;
+    struct HookPatch {
+        NodusHeadlessGraph* canvas;
+        std::string port;
+        std::vector<uint8_t> bytes;
+    };
+    std::mutex hook_patch_mutex;
+    std::vector<HookPatch> hook_patches;
 };
 
 namespace {
@@ -1164,6 +1189,9 @@ namespace {
 int32_t graph_peer_row(NodusHeadlessGraph* g, const char* link_id, const char* row, int32_t sorted, const std::vector<uint8_t>& state) {
     if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60)) return 0;
     const std::string id = link_id;
+    if (!sorted && std::any_of(g->link_hosts.begin(), g->link_hosts.end(), [&](const auto& host) {
+        return host.id == id && nodus::link::leased_link_name(id);
+    })) return 0;
     const int32_t send = module_by_label(g, "link " + id + " bulk send"), receive = module_by_label(g, "link " + id + " bulk receive");
     if (send < 0 || receive < 0) return 0;
     if (const int32_t there = row_of(g, send, row); there >= 0)
@@ -1494,10 +1522,28 @@ extern "C" int32_t nodus_headless_share_graph(NodusHeadlessGraph* g, const char*
     return graph_peer_row(g, link_id, "nodus.graph.share", 0, {});
 }
 
-extern "C" int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on) {
-    const uint32_t state[2] = {0x3153474Eu, on ? 1u : 0u};      // graph_share.cpp
+// One of the things the row that shares this graph on that link may allow (graph_share.cpp): the others stay as they are.
+static int32_t share_allows(NodusHeadlessGraph* g, const char* link_id, uint32_t what, int32_t on) {
+    if (!g || !g->ctx || g->parent || !link_id) return 0;
+    constexpr uint32_t kMagic = 0x3153474Eu;
+    uint32_t state[2] = {kMagic, 0};
+    if (const int32_t send = module_by_label(g, std::string("link ") + link_id + " bulk send"); send >= 0)
+        if (const int32_t row = row_of(g, send, "nodus.graph.share"); row >= 0) {
+            size_t size = 0;
+            if (!nodus_headless_get_row_state(g, send, row, reinterpret_cast<uint8_t*>(state), sizeof(state), &size) || size != sizeof(state) || state[0] != kMagic) state[1] = 0;
+        }
+    state[0] = kMagic;
+    state[1] = on ? state[1] | what : state[1] & ~what;
     const auto* bytes = reinterpret_cast<const uint8_t*>(state);
     return graph_peer_row(g, link_id, "nodus.graph.share", 0, std::vector<uint8_t>(bytes, bytes + sizeof(state)));
+}
+
+extern "C" int32_t nodus_headless_share_samples(NodusHeadlessGraph* g, const char* link_id, int32_t on) {
+    return share_allows(g, link_id, 1, on);
+}
+
+extern "C" int32_t nodus_headless_share_control(NodusHeadlessGraph* g, const char* link_id, int32_t on) {
+    return share_allows(g, link_id, 2, on);
 }
 
 extern "C" int32_t nodus_headless_view_graph(NodusHeadlessGraph* g, const char* link_id, const char* name, int32_t period_ms) {
@@ -1525,6 +1571,43 @@ extern "C" int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, const ch
     }
     g->link_hosts.push_back(std::move(record));
     return bound;
+}
+
+extern "C" int32_t nodus_headless_arm_play_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
+                                                const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew) {
+    return nodus_headless_arm_leased_link(g, id, key_file, link_id16, account, expires_at, renew, nullptr);
+}
+
+extern "C" int32_t nodus_headless_arm_leased_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
+                                                  const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew,
+                                                  const char* name) {
+    if (!g || !g->ctx || g->parent || !id || !nodus::link::leased_link_name(id) || !key_file || !*key_file ||
+        !link_id16 || !account || (renew != 0 && renew != 1)) return 0;
+    if (name && (!*name || std::strlen(name) > 200 || std::strpbrk(name, "\r\n"))) return 0;
+    const auto now = uint64_t(std::time(nullptr));
+    nodus::link::LinkId link;
+    std::copy_n(link_id16, link.size(), link.begin());
+    if (link == nodus::link::LinkId{} || expires_at <= now || expires_at - now > 300) return 0;
+    const auto host = std::find_if(g->link_hosts.begin(), g->link_hosts.end(), [&](const auto& h) { return h.id == id; });
+    if (host == g->link_hosts.end()) {
+        if (renew || !nodus_headless_open_link_host(g, id, id, 0, NODUS_LINK_ROUTE, key_file)) return 0;
+    } else if (host->name != id || host->key_file != key_file || !(host->flags & NODUS_LINK_ROUTE)) return 0;
+    if (!renew) {
+        const int32_t send = module_by_label(g, std::string("link ") + id + " bulk send");
+        if (send < 0 || row_of(g, send, "nodus.graph.share") >= 0) return 0;
+        if (row_of(g, send, "nodus.graph.view") < 0 && !nodus_headless_view_graph(g, id, name ? name : id, 2000)) return 0;
+    }
+    return nodus::link::arm_play_link(id, link, account, expires_at, renew != 0) ? 1 : 0;
+}
+
+extern "C" int32_t nodus_headless_disarm_play_link(NodusHeadlessGraph* g, const char* id, const uint8_t* link_id16) {
+    if (!g || !g->ctx || g->parent || !id || !link_id16 || !nodus::link::leased_link_name(id)) return 0;
+    const auto hosted = std::any_of(g->link_hosts.begin(), g->link_hosts.end(), [&](const auto& h) {
+        return h.id == id && h.name == id && (h.flags & NODUS_LINK_ROUTE);
+    });
+    nodus::link::LinkId link;
+    std::copy_n(link_id16, link.size(), link.begin());
+    return hosted && nodus::link::disarm_play_link(id, link) ? 1 : 0;
 }
 
 extern "C" int32_t nodus_headless_link_reason(const char* tool_id, char* out, int32_t capacity) {
@@ -1603,6 +1686,25 @@ struct ScopedModuleRoot {
 
 } // namespace
 
+namespace {
+thread_local bool loading_supercanvas_member = false;
+struct SupercanvasMemberLoad {
+    const bool previous = std::exchange(loading_supercanvas_member, true);
+    ~SupercanvasMemberLoad() { loading_supercanvas_member = previous; }
+};
+constexpr std::string_view supercanvas_member = "supercanvas/member/";
+constexpr std::string_view supercanvas_trunk = "supercanvas/trunk/";
+bool supercanvas_route_owner(NodusHeadlessGraph* g, int32_t module) {
+    if (!g) return false;
+    const auto identity = g->module_identity.find(module);
+    return identity != g->module_identity.end() &&
+        (identity->second.starts_with(supercanvas_member) || identity->second.starts_with(supercanvas_trunk));
+}
+}
+
+// A named Input/Output cable must share a direct wire's FIFO when they meet at the same contact.
+static bool wire_shares_own_cable(NodusHeadlessGraph* top, NodusHeadlessGraph* canvas, int32_t table, int32_t contact, int32_t wire);
+
 // Load a saved canvas (`append` false: nodus_headless_load_file) or unite one into this graph's canvas (`append`
 // true: nodus_headless_union_file). United, the file's modules follow the ones here and every module index its
 // records name (the canvas body's and the trailer's: EDGE_FIFO, PORT, MODULE_POLICY, MODULE_STACK_LOOPBACK,
@@ -1613,7 +1715,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     // LINK_HOST records first: the link's endpoint and rows are registered before the canvas body loads, so the rows
     // its tables name resolve as they load (run_canvas registered --link-host before its load for the same reason).
     std::vector<NodusHeadlessGraph::LinkHostRecord> trailer_links;
-    std::vector<NodusHeadlessGraph::LinkDialRecord> trailer_dials;
+    std::vector<NodusHeadlessGraph::LinkDialRecord> trailer_dials;
     struct LinkOptionsRecord { std::string id; int32_t pack = -1, repair = -1, seal = 0; uint64_t out = 0, in = 0; };
     std::vector<LinkOptionsRecord> trailer_options;
     std::vector<NodusHeadlessGraph::LinkCableRecord> trailer_cables;
@@ -1622,6 +1724,8 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
         std::ifstream ifs(path, std::ios::binary);
         std::string line;
         while (nodus::canvas_file::next_canvas_line(ifs, line)) {
+            if (loading_supercanvas_member && (line.starts_with("LINK_") || line.starts_with("CONTRACT_PAIR ") ||
+                                               line.starts_with("CONTRACT_PORT "))) return 0;
             if (line.rfind("CONTRACT_PAIR ", 0) == 0) {
                 std::istringstream ss(line.substr(14));
                 std::string prefix;
@@ -1765,6 +1869,7 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
     std::vector<std::pair<int32_t, int32_t>> trailer_batches;       // MODULE_BATCH module most
     std::vector<std::array<int32_t, 3>> trailer_stress;             // MODULE_STRESS module level budget
     std::vector<std::pair<int32_t, int32_t>> trailer_apart;         // ROW_APART module row
+    std::vector<std::tuple<int32_t, nodus::instance_policy::CapsulePolicy, nodus::CapsuleBefore>> trailer_capsules;   // MODULE_CAPSULE module fast slow idle awake asleep, and how it ran before: mode clock
     std::vector<std::pair<int32_t, int32_t>> trailer_free_clocks;   // MODULE_FREE_CLOCK module clock
     struct EdgeDelay { GP_CanvasEdgeDesc desc; int32_t frames; };
     std::vector<EdgeDelay> trailer_delays;                         // EDGE_DELAY a_module a_contact b_module b_contact frames
@@ -1895,6 +2000,25 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                     return 0;
                 }
                 trailer_apart.emplace_back(module + base, row);
+            } else if (tag == "MODULE_CAPSULE") {
+                int32_t module = -1;
+                nodus::instance_policy::CapsulePolicy p;
+                p.changed = 1;
+                int32_t asleep = 0;
+                nodus::CapsuleBefore was;
+                if (!(ss >> module >> p.fast_ms >> p.slow_ms >> p.idle_ms >> p.awake >> asleep >> was.mode >> was.clock) || module < 0 || !p.ok()) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                if (!asleep) p.now = p.again;
+                trailer_capsules.emplace_back(module + base, p, was);
+            } else if (tag == "CAPSULE_PERIODS") {
+                auto p = nodus::kCapsuleAsMade;
+                if (!(ss >> p.fast_ms >> p.slow_ms >> p.idle_ms) || !p.ok()) {
+                    std::fprintf(stderr, "nodus_headless_load_file: malformed record: %s\n", line.c_str());
+                    return 0;
+                }
+                if (!base) g->capsule_periods = p;
             } else if (tag == "MODULE_FREE_CLOCK") {
                 int32_t module = -1, clock = 0;
                 if (!(ss >> module >> clock) || module < 0) {
@@ -2053,6 +2177,10 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
         }
         std::fprintf(stderr, "nodus_headless_load_file: row %d of module %d runs in this process: %s\n", row, module, why.c_str());
     }
+    for (const auto& [module, policy, was] : trailer_capsules)
+        if (char said[256] = {}; !gp_canvas_set_module_capsule(g->ctx, module, &policy, said, int(sizeof(said))))
+            std::fprintf(stderr, "nodus_headless_load_file: table %d is not encapsidated: %s\n", module, said);
+        else *nodus::row_capsule_before(static_cast<ITool*>(gp_canvas_module_row_tool(g->ctx, module, 0))) = was;
     for (const auto& [module, clock] : trailer_free_clocks) {
         if (!nodus_headless_set_module_free_clock(g, module, clock)) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore MODULE_FREE_CLOCK %d\n", module);
@@ -2203,7 +2331,11 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
                                                            why, sizeof(why));
         const int32_t plugged = c.plugged;
         c.plugged = 1;
-        if (wire < 0 || !nodus_headless_set_wire_contract(g, wire, &c) ||
+        const bool root_route = plugged && (supercanvas_route_owner(from, fm) || supercanvas_route_owner(to, tm));
+        if (wire < 0 ||
+            (root_route && w.from_contact < GP_CANVAS_ROW_PORT_CONTACT_BASE && !wire_shares_own_cable(g, from, fm, w.from_contact, wire)) ||
+            (root_route && w.to_contact < GP_CANVAS_ROW_PORT_CONTACT_BASE && !wire_shares_own_cable(g, to, tm, w.to_contact, wire)) ||
+            !nodus_headless_set_wire_contract(g, wire, &c) ||
             (!plugged && !nodus_headless_set_wire_plugged(g, wire, 0))) {
             std::fprintf(stderr, "nodus_headless_load_file: cannot restore TREE_WIRE %s > %s %s\n", w.from.c_str(),
                          w.to.c_str(), why);
@@ -2216,6 +2348,223 @@ static int32_t headless_load_impl(NodusHeadlessGraph* g, const char* path, bool 
 
 extern "C" int32_t nodus_headless_load_file(NodusHeadlessGraph* g, const char* path) {
     return headless_load_impl(g, path, false);
+}
+
+extern "C" int32_t nodus_headless_load_supercanvas(
+    NodusHeadlessGraph* g, const char* path, int32_t copies, int32_t mode,
+    char* error, int32_t error_capacity) {
+    int32_t added = 0;
+    const auto fail = [&](const char* why) {
+        while (added > 0 && nodus_headless_remove_last_module(g, nullptr, 0)) --added;
+        if (error && error_capacity > 0) std::snprintf(error, size_t(error_capacity), "%s", why);
+        return int32_t{0};
+    };
+    if (!g || !g->ctx || g->parent || g->clock_running || nodus_headless_get_module_count(g) != 0)
+        return fail("A supercanvas must start from an empty root between ticks");
+    if (!path || !*path || copies < 1 || mode < -1 || mode > 3)
+        return fail("Specify a saved program, a positive copy count and a valid run mode");
+
+    // These are process-wide bindings. The separately configured host opens
+    // them once on the root, after mounting the offline program.
+    {
+        std::ifstream source(path, std::ios::binary);
+        if (!source) return fail("Cannot open the saved program");
+        for (std::string line; nodus::canvas_file::next_canvas_line(source, line);)
+            if (line.starts_with("LINK_") || line.starts_with("CONTRACT_PAIR ") ||
+                line.starts_with("CONTRACT_PORT "))
+                return fail("The program has saved host bindings; configure those once on the supercanvas host");
+    }
+    constexpr std::string_view empty = "CANVAS V4\n1280 720 48\nOFFSET 0 0\n";
+    const uint32_t header[] = {0x3152434E, 1};
+    const uint64_t length = empty.size();
+    MemoryOutputArchive state;
+    if (!state.write(header, sizeof(header)) || !state.write(&length, sizeof(length)) ||
+        !state.write(empty.data(), empty.size())) return fail("Cannot encode the child canvas row");
+
+    const SupercanvasMemberLoad offline;
+    for (int32_t copy = 0; copy < copies; ++copy) {
+        GP_CanvasModuleDesc desc{};
+        desc.x = float(80 + 180 * (copy % 6));
+        desc.y = float(80 + 110 * (copy / 6));
+        desc.w = 150;
+        desc.h = 80;
+        std::snprintf(desc.label, sizeof(desc.label), "Instance %d", copy + 1);
+        const int32_t holder = nodus_headless_add_module(g, &desc);
+        if (holder < 0) return fail("Cannot add the child canvas holder");
+        ++added;
+        const auto identity = std::string(supercanvas_member) + std::to_string(copy + 1);
+        const int32_t row = nodus_headless_bind_plugin_tool(g, holder, nodus::canvas_row::kCanvasRowToolId);
+        if (row < 0 || !nodus_headless_set_module_identity(g, holder, identity.c_str()) ||
+            !nodus_headless_set_row_state(g, holder, row, state.bytes.data(), state.bytes.size()) ||
+            !nodus_headless_set_module_empty_input(g, holder, 1) ||
+            !nodus_headless_set_module_stack_contract(g, holder, 1) ||
+            !nodus_headless_set_module_exec_mode(g, holder, mode))
+            return fail("Cannot configure the child canvas holder; load the native canvas row first");
+        auto* child = nodus_headless_row_canvas(g, holder, row);
+        if (!child || !nodus_headless_load_file(child, path))
+            return fail("Cannot load the saved program into a child canvas");
+        nodus_headless_row_canvas(g, holder, row);  // refresh the holder's declared boundary ports
+    }
+    return 1;
+}
+
+namespace {
+bool supercanvas_port(NodusHeadlessGraph* g, int32_t member, const char* port, bool outward, int32_t& contact) {
+    const auto identity = g->module_identity.find(member);
+    if (identity == g->module_identity.end() || !identity->second.starts_with(supercanvas_member)) return false;
+    auto* child = nodus_headless_row_canvas(g, member, 0);
+    if (!child || nodus_headless_canvas_port_carries_tensors(child, port) != 1) return false;
+    const std::string ref = "#" + std::to_string(member) + ".0:" + port;
+    int32_t module = -1;
+    return gp_canvas_resolve_port_ref(g->ctx, ref.c_str(), outward ? 1 : 0, &module, &contact, nullptr, 0) && module == member;
+}
+
+int32_t root_bulk_table(NodusHeadlessGraph* g, const char* link, bool outward) {
+    // Only an owned network endpoint has authority over a bulk connection.
+    if (std::find(g->registered_links.begin(), g->registered_links.end(), link) == g->registered_links.end()) return -1;
+    if (nodus::link::link_endpoint_transport(link) == nodus::link::EndpointTransport::Unresolved ||
+        nodus::link::leased_link_name(link)) return -1;
+    const auto role = outward ? nodus::link::LinkRowRole::BulkSend : nodus::link::LinkRowRole::BulkReceive;
+    const int32_t table = module_by_label(g, std::string("link ") + link + (outward ? " bulk send" : " bulk receive"));
+    return table >= 0 && row_of(g, table, std::string(link) + nodus::link::link_row_suffix(role)) >= 0 ? table : -1;
+}
+
+bool root_contact_available(NodusHeadlessGraph* g, int32_t module, int32_t contact, bool outward) {
+    for (int32_t e = 0; e < nodus_headless_get_edge_count(g); ++e) {
+        GP_CanvasEdgeDesc edge{};
+        int32_t type = 0;
+        if (!nodus_headless_get_edge(g, e, &edge, &type)) continue;
+        if (outward ? edge.a_module == module && edge.a_contact_idx == contact
+                    : edge.b_module == module && edge.b_contact_idx == contact) return false;
+    }
+    for (const auto& wire : g->tree_wire_ends) {
+        if (!wire.plugged) continue;
+        if (outward ? wire.from == g && wire.from_module == module && wire.from_contact == contact
+                    : wire.to == g && wire.to_module == module && wire.to_contact == contact) return false;
+    }
+    return true;
+}
+
+bool idle_bulk_port(NodusHeadlessGraph* g, const std::string& name, int32_t owner, bool output) {
+    const auto& ports = output ? g->output_ports : g->input_ports;
+    const auto route = ports.find(name);
+    return route == ports.end() || (route->second.module_idx == owner && route->second.row_idx == 0 &&
+                                   gp_table_edge_waiting(g->table, route->second.edge_idx) == 0);
+}
+
+void release_bulk_port(NodusHeadlessGraph* g, const std::string& name, bool output) {
+    auto& ports = output ? g->output_ports : g->input_ports;
+    const auto route = ports.find(name);
+    if (route == ports.end()) return;
+    if (output) gp_table_edge_unsubscribe(g->table, route->second.edge_idx, kHostKey);
+    ports.erase(route);
+}
+
+NodusHeadlessFifoConfig supercanvas_tensor_fifo(int32_t slots) {
+    NodusHeadlessFifoConfig fifo{};
+    fifo.token_bytes = 8; fifo.slots = slots; fifo.type_id = nodus_headless_abstract_tensor_type_id();
+    fifo.layout = 2; fifo.dtype = 16;
+    return fifo;
+}
+
+int32_t supercanvas_wire(NodusHeadlessGraph* g, int32_t from, int32_t from_contact, int32_t to, int32_t to_contact,
+                        const NodusHeadlessFifoConfig& fifo) {
+    return nodus_headless_connect_across(g, from, from_contact, g, to, to_contact, "", &fifo, nullptr, 0);
+}
+
+void restore_bulk_port(NodusHeadlessGraph* g, const std::string& name, bool output) {
+    auto& ports = output ? g->output_ports : g->input_ports;
+    const auto route = ports.find(name);
+    if (route == ports.end()) return;
+    const auto& port = route->second;
+    const uint64_t reader = output ? kHostKey : scalar_reader_key(port.module_idx, port.row_idx);
+    if (gp_table_edge_unshare(g->table, port.edge_idx) && configure_table_edge(g, port.edge_idx, port.config))
+        gp_table_edge_subscribe_ex(g->table, port.edge_idx, reader, port.start_at_head);
+}
+} // namespace
+
+extern "C" int32_t nodus_headless_supercanvas_link(
+    NodusHeadlessGraph* g, int32_t member, const char* port, const char* link, int32_t slots) {
+    if (!g || !g->ctx || g->parent || g->clock_running || !port || !*port || !link || !*link || slots < 1 || slots > 65536) return 0;
+    const WorkersStand still(g);
+    int32_t contact = -1;
+    const bool outward = supercanvas_port(g, member, port, true, contact);
+    if (!outward && !supercanvas_port(g, member, port, false, contact)) return 0;
+    const int32_t endpoint = root_bulk_table(g, link, outward);
+    const std::string port_name = std::string(link) + (outward ? ".send" : ".received");
+    if (endpoint < 0 || !root_contact_available(g, endpoint, 0, !outward) ||
+        !root_contact_available(g, member, contact, outward) || !idle_bulk_port(g, port_name, endpoint, !outward)) return 0;
+    const auto fifo = supercanvas_tensor_fifo(slots);
+    const int32_t wire = outward ? supercanvas_wire(g, member, contact, endpoint, 0, fifo)
+                                : supercanvas_wire(g, endpoint, 0, member, contact, fifo);
+    if (wire < 0) return 0;
+    if (!wire_shares_own_cable(g, g, endpoint, 0, wire)) {
+        gp_canvas_remove_tree_wire(g->ctx, g->tree_wires, g->tree_wire_ends.back().edge);
+        g->tree_wire_ends.pop_back();
+        return 0;
+    }
+    release_bulk_port(g, port_name, !outward);
+    return 1;
+}
+
+extern "C" int32_t nodus_headless_supercanvas_trunk(
+    NodusHeadlessGraph* g, const char* link, const NodusSupercanvasLobe* lobes, int32_t count, int32_t slots) {
+    using namespace nodus::concentrator;
+    if (!g || !g->ctx || g->parent || g->clock_running || !link || !*link || !lobes || count < 1 ||
+        size_t(count) > kMaxLobes || slots < 1 || slots > 65536) return 0;
+    const WorkersStand still(g);
+    const int32_t send = root_bulk_table(g, link, true), receive = root_bulk_table(g, link, false);
+    const std::string send_port = std::string(link) + ".send", receive_port = std::string(link) + ".received";
+    if (send < 0 || receive < 0 || !root_contact_available(g, send, 0, false) || !root_contact_available(g, receive, 0, true) ||
+        !idle_bulk_port(g, send_port, send, false) || !idle_bulk_port(g, receive_port, receive, true)) return 0;
+    std::vector<Lobe> routes;
+    std::vector<std::pair<int32_t, int32_t>> contacts;
+    std::set<int32_t> members;
+    for (int32_t i = 0; i < count; ++i) {
+        const auto& l = lobes[i];
+        if (!members.insert(l.member).second) return 0;
+        int32_t out = -1, in = -1;
+        if (l.send_port && *l.send_port && (!supercanvas_port(g, l.member, l.send_port, true, out) ||
+            !root_contact_available(g, l.member, out, true))) return 0;
+        if (l.receive_port && *l.receive_port && (!supercanvas_port(g, l.member, l.receive_port, false, in) ||
+            !root_contact_available(g, l.member, in, false))) return 0;
+        routes.push_back({l.local_address, l.remote_address, out >= 0, in >= 0});
+        contacts.emplace_back(out, in);
+    }
+    const auto state = settings(routes);
+    if (state.empty()) return 0;
+    GP_CanvasModuleDesc desc{};
+    desc.x = 40; desc.y = 40; desc.w = 220; desc.h = 100;
+    std::snprintf(desc.label, sizeof(desc.label), "IBM ring to %s", link);
+    const int32_t table = nodus_headless_add_module(g, &desc);
+    if (table < 0) return 0;
+    const auto identity = std::string(supercanvas_trunk) + link;
+    const int32_t row = nodus_headless_bind_plugin_tool(g, table, "nodus.root.concentrator");
+    bool laid = row == 0 && nodus_headless_set_row_state(g, table, row, state.data(), state.size()) &&
+        nodus_headless_set_module_identity(g, table, identity.c_str()) && nodus_headless_set_module_empty_input(g, table, 1);
+    const auto fifo = supercanvas_tensor_fifo(slots);
+    const auto pin = [](int32_t p) { return GP_CANVAS_ROW_PORT_CONTACT_BASE + p; };
+    const int32_t from_bulk = laid ? supercanvas_wire(g, receive, 0, table, pin(kBulkIn), fifo) : -1;
+    const int32_t to_bulk = from_bulk >= 0 ? supercanvas_wire(g, table, pin(kBulkOut), send, 0, fifo) : -1;
+    laid = to_bulk >= 0;
+    for (int32_t i = 0; laid && i < count; ++i) {
+        const auto [out, in] = contacts[size_t(i)];
+        const auto member = lobes[i].member;
+        laid = (out < 0 || supercanvas_wire(g, member, out, table, pin(from_member(i)), fifo) >= 0) &&
+               (in < 0 || supercanvas_wire(g, table, pin(to_member(i)), member, in, fifo) >= 0);
+    }
+    if (laid) {
+        laid = wire_shares_own_cable(g, g, receive, 0, from_bulk);
+        if (laid && !wire_shares_own_cable(g, g, send, 0, to_bulk)) {
+            restore_bulk_port(g, receive_port, true);
+            laid = false;
+        }
+    }
+    if (laid) {
+        release_bulk_port(g, send_port, false);
+        release_bulk_port(g, receive_port, true);
+    } else nodus_headless_remove_last_module(g, nullptr, 0);
+    return laid ? 1 : 0;
 }
 
 extern "C" int32_t nodus_headless_union_file(NodusHeadlessGraph* g, const char* path) {
@@ -2293,6 +2642,10 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         if (int32_t level = 0, budget = 0; gp_canvas_get_module_stress(g->ctx, module, &level, &budget) && (level || budget)) trailer << "MODULE_STRESS " << module << " " << level << " " << budget << "\n";
         for (int32_t row = 0, rows = nodus_headless_get_module_row_count(g, module); row < rows; ++row)
             if (gp_canvas_module_row_apart(g->ctx, module, row)) trailer << "ROW_APART " << module << " " << row << "\n";
+        if (nodus::instance_policy::CapsulePolicy p; gp_canvas_get_module_capsule(g->ctx, module, &p)) {
+            const auto was = *nodus::row_capsule_before(static_cast<ITool*>(gp_canvas_module_row_tool(g->ctx, module, 0)));
+            trailer << "MODULE_CAPSULE " << module << " " << p.fast_ms << " " << p.slow_ms << " " << p.idle_ms << " " << p.awake << " " << (p.state == p.dormant) << " " << was.mode << " " << was.clock << "\n";
+        }
         if (!nodus_headless_get_module_free_clock(g, module, &free_clock)) return 0;
         if (free_clock) trailer << "MODULE_FREE_CLOCK " << module << " " << free_clock << "\n";
         int32_t needed = 0;
@@ -2380,6 +2733,8 @@ extern "C" int32_t nodus_headless_save_file(NodusHeadlessGraph* g, const char* p
         for (const auto& [at, value] : g->policy_built)
             trailer << "BUILT_SETTING " << std::get<0>(at) << " " << std::quoted(std::get<1>(at)) << " " << std::get<2>(at) << " "
                     << std::quoted(std::get<3>(at)) << " " << std::get<4>(at) << " " << value << "\n";
+        if (const auto &p = g->capsule_periods, &made = nodus::kCapsuleAsMade; p.fast_ms != made.fast_ms || p.slow_ms != made.slow_ms || p.idle_ms != made.idle_ms)
+            trailer << "CAPSULE_PERIODS " << p.fast_ms << " " << p.slow_ms << " " << p.idle_ms << "\n";
         for (const auto& [name, profile] : g->run_profiles) {
             const auto bytes = nodus::graph_policy::encode(profile);
             static constexpr char digits[] = "0123456789abcdef";
@@ -2670,6 +3025,11 @@ static int32_t move_row_impl(NodusHeadlessGraph* g, int32_t module, int32_t from
         if (e < 0 || (l.has_contract && !nodus_headless_set_edge_contract(g, e, &l.contract)))
             lost += (lost.empty() ? "" : ", ") + std::to_string(l.desc.a_module) + ":" + std::to_string(l.desc.a_contact_idx);
     }
+    if (const auto set = g->row_address_set.find(module); set != g->row_address_set.end()) {   // set by hand: with its row
+        std::map<int32_t, uint64_t> with;
+        for (const auto& [r, a] : set->second) with[moved(r)] = a;
+        set->second = std::move(with);
+    }
     refresh_row_addresses(g, module);
     if (!lost.empty()) return fail("moved, but cables not re-laid: " + lost);
     return 1;
@@ -2757,6 +3117,11 @@ extern "C" int32_t nodus_headless_remove_row(NodusHeadlessGraph* g, int32_t modu
     for (const auto& w : wires)
         if (!gp_canvas_add_tree_wire(g->ctx, module, w.contact, w.writer, w.table, w.edge))
             lost += (lost.empty() ? "" : ", ") + std::string("wire at ") + std::to_string(w.contact);
+    if (const auto set = g->row_address_set.find(module); set != g->row_address_set.end()) {
+        std::map<int32_t, uint64_t> with;
+        for (const auto& [r, a] : set->second) if (r != row) with[r > row ? r - 1 : r] = a;
+        set->second = std::move(with);
+    }
     refresh_row_addresses(g, module);
     if (!lost.empty()) return fail("removed, but cables not re-laid: " + lost);
     return 1;
@@ -2805,7 +3170,9 @@ extern "C" int32_t nodus_headless_add_rack(NodusHeadlessGraph* g, const char* id
         const NodusHeadlessFifoConfig fifo{8, 8, 0, nodus_headless_abstract_tensor_type_id(), 2, 0, 0};
         const int32_t port = GP_CANVAS_ROW_PORT_CONTACT_BASE + row * GP_CANVAS_ROW_PORT_STRIDE;
         const GP_CanvasEdgeDesc out{rack, port + 0, root, contact}, back{root, contact, rack, port + 1};
+        // An answer addressed to a machine leaves by RING OUT and comes to it on the next turn: the pack takes it along.
         if (contact < 0 || root < 0 || !nodus_headless_set_module_stack_addressed(g, rack, 1) ||
+            !nodus_headless_set_row_address(g, rack, row + 1, nodus::kStackEveryAddress) ||
             !nodus_headless_set_row_state(g, rack, row, state, sizeof(state)))
             return -1;
         const int32_t e1 = nodus_headless_add_edge(g, &out, 0), e2 = nodus_headless_add_edge(g, &back, 0);
@@ -3764,7 +4131,9 @@ extern "C" int32_t nodus_headless_set_wire_plugged(NodusHeadlessGraph* tree, int
     if (nodus_headless_wire_plugged(tree, wire) < 0) return 0;
     auto& ends = top->tree_wire_ends[static_cast<size_t>(wire)];
     if (ends.plugged == (plugged != 0)) return 1;
-    if (ends.joined) return 0;   // a joined wire stays seated
+    const bool bulk = (ends.from_contact < GP_CANVAS_ROW_PORT_CONTACT_BASE && supercanvas_route_owner(ends.to, ends.to_module)) ||
+                      (ends.to_contact < GP_CANVAS_ROW_PORT_CONTACT_BASE && supercanvas_route_owner(ends.from, ends.from_module));
+    if (ends.joined || bulk) return 0;   // a shared named bulk port stays seated
     if (plugged) {
         // A cable pulled lost what was on it: reseated, the wire runs on a fresh FIFO with the same configuration
         // (a FIFO's configuration is fixed once it has carried a signal).
@@ -4631,6 +5000,7 @@ struct TimingObservation {
         nodus::canvas_hook::PathReading r;
         r.keep = now.fifo.top_k; r.on_change = now.on_change; r.empty = now.empty; r.delay = now.delay;
         r.slots = uint32_t(now.fifo.slots);
+        r.ssbo = now.fifo.backend_type == GP_MEM_BACKEND_VULKAN;
         if (slot < 0 || size_t(slot) >= totals.size()) return r;
         const auto& t = totals[size_t(slot)];
         if (!t.feeds || !(t.flags & GP_META_FLAG_CONFIGURED)) return r;     // not listened to yet
@@ -4705,12 +5075,37 @@ struct TimingObservation {
                     }
                     row.name.resize(size_t(needed));
                 }
+                if (info.kind == 1 && !row.name.empty()) {
+                    const auto* tool = static_cast<const ITool*>(gp_canvas_module_row_tool(g->ctx, m, r));
+                    auto& registry = tool_registry_global();
+                    const auto* entry = registry.find(row.name);
+                    ToolCaps caps = tool ? tool->caps() : ToolCaps::None;
+                    if (entry) caps |= entry->caps;
+                    if ((caps & ToolCaps::PythonInterpreter) != ToolCaps::None)
+                        t.flags |= timing_table_python;
+                    if ((caps & ToolCaps::PythonCallout) != ToolCaps::None)
+                        t.flags |= timing_table_python_callout;
+                    if ((caps & ToolCaps::GpuWork) != ToolCaps::None)
+                        t.flags |= timing_table_gpu_work;
+                    if ((caps & ToolCaps::Capsule) != ToolCaps::None)
+                        t.flags |= timing_table_capsule;
+                    if ((caps & ToolCaps::CapsuleDormant) != ToolCaps::None)
+                        t.flags |= timing_table_capsule_dormant;
+                    if ((caps & ToolCaps::CapsuleWaking) != ToolCaps::None)
+                        t.flags |= timing_table_capsule_waking;
+                    if ((caps & ToolCaps::CapsuleFailed) != ToolCaps::None)
+                        t.flags |= timing_table_capsule_failed;
+                }
                 if (canvas_holder(row.name)) {
                     if (auto* nested = static_cast<NodusHeadlessGraph*>(gp_canvas_row_nested_canvas(g->ctx, m, r))) {
                         children.push_back({nested, m, r});
                     }
                 }
                 ++t.row_count;
+                if (rows == 1 && canvas_holder(row.name) && table.name.starts_with(supercanvas_member)) {
+                    t.flags |= timing_table_supercanvas_member;
+                    table.name = "Instance " + table.name.substr(supercanvas_member.size());
+                }
                 snapshot.rows.push_back(std::move(row));
             }
             snapshot.tables.push_back(std::move(table));
@@ -4870,7 +5265,10 @@ void see_links(NodusHeadlessGraph* g, nodus::canvas_hook::TimingSnapshot& snapsh
         const int32_t table = module_by_label(g, "link " + id + " bulk send");
         if (table < 0 || uint32_t(table) >= snapshot.canvases.front().module_count) continue;
         nodus::link::EndpointReport report;
-        if (!nodus::link::link_endpoint_report(id, &report) || report.state != nodus::link::EndpointState::Linked) continue;
+        if (!nodus::link::link_endpoint_report(id, &report)) continue;
+        if (g->graph_report && nodus::link::play_link_name(id) && report.role == nodus::link::Role::Host)
+            g->graph_report->observe_play_seat(id, table, report.connection);
+        if (report.state != nodus::link::EndpointState::Linked) continue;
         nodus::canvas_hook::TimingLink link{table, uint32_t(report.role), report.connection, {}};
         if (!nodus::canvas_hook::valid_timing_link(link, snapshot.canvases.front().module_count)) continue;
         uint64_t counters[16]{};
@@ -5072,23 +5470,28 @@ int32_t take_peer_graph(NodusHeadlessGraph* top, const nodus::canvas_hook::Reque
     // The link it came over: the one whose bulk send row stands in the table that hands this on.
     house_load::GraphPeerLink link;
     link.here = h.module;
+    std::optional<nodus::link::LinkId> play;
     for (int32_t r = 0, n = nodus_headless_get_module_row_count(top, h.module); r < n; ++r) {
         GP_CanvasModuleRowInfo info{};
         char id[256] = {};
         if (!nodus_headless_get_module_row(top, h.module, r, &info, id, sizeof(id))) continue;
         const std::string row(id), suffix = ".bulk.send";
         if (row.size() <= suffix.size() || row.compare(row.size() - suffix.size(), suffix.size(), suffix)) continue;
-        int32_t state = 0;
+        const auto endpoint = row.substr(0, row.size() - suffix.size());
+        nodus::link::EndpointReport report;
+        if (!nodus::link::link_endpoint_report(endpoint, &report)) continue;
+        if (endpoint == name && nodus::link::play_link_name(endpoint) && report.role == nodus::link::Role::Host)
+            play = report.connection;
         uint64_t c[16] = {};
-        if (nodus_headless_link_report(row.substr(0, row.size() - suffix.size()).c_str(), &state, c))
-            link.counts = {c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]};
+        nodus::link::link_report_counters(report, c);
+        link.counts = {c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10]};
     }
-    return top->graph_report->offer_peer(name, std::move(snapshot), link) ? tables : -1;
+    return top->graph_report->offer_peer(name, std::move(snapshot), link, play) ? tables : -1;
 }
 
 // Somebody looks for so many ticks of a sixtieth of a second; 0 ends it. `until` is one of the top's watched_... times.
 void see_watcher(uint64_t& until, int32_t ticks) {
-    until = ticks > 0 ? std::max(until, steady_ns() + uint64_t(ticks) * 1000000000ull / 60) : 0;
+    until = ticks > 0 ? std::max(until, steady_ns() + uint64_t(ticks) * uint64_t{1000000000} / 60) : 0;
 }
 // The page's viewers, by what each has on it: lines "all", "here" and "feed <name>".
 void see_viewers(NodusHeadlessGraph* top, int32_t ticks, const std::string& text) {
@@ -5935,7 +6338,71 @@ extern "C" int32_t nodus_headless_set_shift_route(NodusHeadlessGraph* g, int32_t
 #include "nodus_headless_kits.inl"
 #include "nodus_headless_copy.inl"
 #include "nodus_headless_tuning.inl"
+#include "nodus_headless_policy.inl"
 namespace {
+
+int32_t patch_input(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h,
+                    const nodus::canvas_hook::PatchNormal& normal, const std::string& medium) {
+    const auto fail = [&h](const char* why) {
+        std::fprintf(stderr, "[canvas patch] %d.%d to %d.%d: %s\n", h.module, h.row, h.a, h.b, why);
+        return -1;
+    };
+    NodusCableContract contract{};
+    if (medium.empty() || medium.size() >= sizeof(contract.medium) || medium.find('\0') != std::string::npos ||
+        h.row < 0 || h.b < 0 || (h.a == h.module && h.row == h.b)) return fail("invalid cable endpoints or medium");
+    const GP_CanvasEdgeDesc cable{h.module, h.row, h.a, h.b};
+    int32_t old = -1, idle = -1, type = 0, idle_type = 0;
+    const GP_CanvasEdgeDesc termination{h.module, h.row, normal.terminator, normal.terminator_contact};
+    NodusCableContract idle_contract{};
+    for (int32_t i = 0, n = nodus_headless_get_edge_count(g); i < n; ++i) {
+        GP_CanvasEdgeDesc edge{};
+        int32_t candidate_type = 0;
+        if (!nodus_headless_get_edge(g, i, &edge, &candidate_type)) return fail("could not inspect a local edge");
+        if (edge.a_module == h.module && edge.a_contact_idx == h.row) {
+            if (idle >= 0 || edge.b_module != termination.b_module || edge.b_contact_idx != termination.b_contact_idx ||
+                !nodus_headless_get_edge_contract(g, i, &idle_contract)) return fail("the source has an unexpected local connection");
+            idle = i;
+            idle_type = candidate_type;
+        }
+        if (edge.b_module == h.a && edge.b_contact_idx == h.b) {
+            if (old >= 0 || edge.a_module != normal.module || edge.a_contact_idx != normal.contact) return fail("the destination has an unexpected local connection");
+            old = i;
+            type = candidate_type;
+        }
+    }
+    if (old < 0 || (normal.terminator >= 0 && idle < 0) ||
+        !nodus_headless_get_edge_contract(g, old, &contract)) return fail("the expected normal or terminator is missing");
+    for (int32_t i = 0, n = nodus_headless_wire_count(g); i < n; ++i) {
+        NodusHeadlessGraph *from = nullptr, *to = nullptr;
+        int32_t from_table = -1, from_contact = -1, to_table = -1, to_contact = -1;
+        if (nodus_headless_wire_ends(g, i, &from, &from_table, &from_contact, &to, &to_table, &to_contact) &&
+            nodus_headless_wire_plugged(g, i) == 1 &&
+            ((from == g && from_table == h.module && from_contact == h.row) ||
+             (to == g && to_table == h.a && to_contact == h.b))) return fail("a physical wire is already plugged in");
+    }
+    std::memset(contract.medium, 0, sizeof(contract.medium));
+    std::memcpy(contract.medium, medium.data(), medium.size());
+    const auto added = nodus_headless_add_edge(g, &cable, type);
+    if (added < 0) return fail("could not add the patch edge");
+    const GP_CanvasEdgeDesc normal_edge{normal.module, normal.contact, h.a, h.b};
+    // The new cable takes over the input's existing FIFO.
+    if (!nodus_headless_set_edge_contract(g, added, &contract) ||
+        !gp_table_edge_share(g->table, g->edges[size_t(added)].table_edge_idx,
+                             g->table, g->edges[size_t(old)].table_edge_idx) ||
+        (idle >= 0 && !nodus_headless_remove_edge(g, idle)) ||
+        !nodus_headless_remove_edge(g, gp_canvas_find_edge(g->ctx, &normal_edge))) {
+        const auto at = gp_canvas_find_edge(g->ctx, &cable);
+        if (at >= 0) nodus_headless_remove_edge(g, at);
+        if (idle >= 0 && gp_canvas_find_edge(g->ctx, &termination) < 0) {
+            const auto restored = nodus_headless_add_edge(g, &termination, idle_type);
+            if (restored >= 0) nodus_headless_set_edge_contract(g, restored, &idle_contract);
+        }
+        return fail("could not configure the patch or retire its normals");
+    }
+    const auto patched = gp_canvas_find_edge(g->ctx, &cable);
+    if (patched >= 0) gp_table_edge_release_writer(g->table, g->edges[size_t(patched)].table_edge_idx);
+    return patched;
+}
 
 int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::RequestHead& h, const std::string& text,
                          const uint8_t* data) {
@@ -5959,6 +6426,31 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         return apply_path_policy(g, policy.data(), static_cast<int32_t>(policy.size()), true) ? 1 : -1;
     }
     const int32_t modules = nodus_headless_get_module_count(g);
+    if (static_cast<Op>(h.op) == Op::PatchInput) {
+        nodus::canvas_hook::PatchNormal normal{};
+        if (h.data_bytes != sizeof(normal) || h.module < 0 || h.module >= modules) {
+            std::fprintf(stderr, "[canvas patch] invalid source table %d of %d or normal size %u\n",
+                         h.module, modules, h.data_bytes);
+            return -1;
+        }
+        std::memcpy(&normal, data, sizeof(normal));
+        if (h.a < 0 || h.a >= modules || normal.module < 0 || normal.module >= modules || normal.contact < 0 ||
+            normal.terminator < -1 || normal.terminator >= modules ||
+            (normal.terminator >= 0 && normal.terminator_contact < 0)) {
+            std::fprintf(stderr, "[canvas patch] destination %d.%d, normal %d.%d, terminator %d.%d in %d tables\n",
+                         h.a, h.b, normal.module, normal.contact, normal.terminator, normal.terminator_contact, modules);
+            return -1;
+        }
+        if (nodus_current_thread_runs_tables()) return -1;
+        auto* top = g;
+        while (top->parent) top = top->parent;
+        std::vector<FusePlace> edited{{g, h.module}, {g, h.a}, {g, normal.module}};
+        if (normal.terminator >= 0) edited.push_back({g, normal.terminator});
+        open_units(top, edited);
+        const auto edge = patch_input(g, h, normal, text);
+        if (edge >= 0) ++top->fuse_epoch;
+        return edge;
+    }
     if (h.module < 0 || h.module >= modules) return -1;
     int32_t mode = -1;
     if (nodus_headless_get_module_exec_mode(g, h.module, &mode) && mode == 3) return -1;   // free-running: parked first
@@ -6000,6 +6492,7 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
         }
         return idx;
     }
+    case Op::PatchInput: return -1; // handled above as a three-table edit
     case Op::SetEdgeContract: {
         GP_CanvasEdgeDesc e{};
         int32_t type = 0;
@@ -6052,6 +6545,8 @@ int32_t run_hook_request(NodusHeadlessGraph* g, const nodus::canvas_hook::Reques
     case Op::GraphPage:
         return -1;   // answered with the reading by answer_hook_request
     case Op::Watched:
+    case Op::InstancePolicy:
+    case Op::PeerPolicy:
         return -1;   // answered with what it found by answer_hook_request
     case Op::MeterEdges: {
         const int32_t paths = h.data_bytes ? -1 : request_edge_meter(g, h.a, text, h.b);
@@ -6205,9 +6700,12 @@ void answer_hook_request(NodusHeadlessGraph* g, const char* name, const std::vec
             payload.resize(sizeof(result) + said.size());
             std::memcpy(payload.data(), &result, sizeof(result));
             if (!said.empty()) std::memcpy(payload.data() + sizeof(result), said.data(), said.size());
-        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Watched)) {
+        } else if (h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Watched) || h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::InstancePolicy) ||
+                   h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::PeerPolicy)) {
             std::string said;
-            result.value = run_watched(g, h, text, data, said);
+            result.value = h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::Watched) ? run_watched(g, h, text, data, said) :
+                           h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::PeerPolicy) ? run_peer_policy(g, h, text, data, said) :
+                           h.data_bytes ? -1 : run_instance_policy(g, text, said);
             result.status = result.value >= 0 ? 1 : 0;
             payload.resize(sizeof(result) + said.size());
             std::memcpy(payload.data(), &result, sizeof(result));
@@ -6307,6 +6805,21 @@ void serve_linked_clocks(NodusHeadlessGraph* top) {
     }
 }
 
+void serve_hook_patches(NodusHeadlessGraph* top) {
+    if (top->parent || nodus_current_thread_runs_tables()) return;
+    std::vector<NodusHeadlessGraph::HookPatch> pending;
+    {
+        std::lock_guard lock(top->hook_patch_mutex);
+        pending.swap(top->hook_patches);
+    }
+    if (pending.empty()) return;
+    std::vector<NodusHeadlessGraph*> canvases;
+    canvases_of(top, canvases);
+    for (const auto& patch : pending)
+        if (std::find(canvases.begin(), canvases.end(), patch.canvas) != canvases.end())
+            answer_hook_request(patch.canvas, patch.port.c_str(), patch.bytes);
+}
+
 void serve_hook_ports(NodusHeadlessGraph* g) {
     if (g->policy_trial) expire_policy_trial(g);
     serve_linked_clocks(g);
@@ -6369,7 +6882,15 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             std::string text;
             const uint8_t* data = nullptr;
             int32_t mode = -1;
-            if (nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data) &&
+            const bool parsed = nodus::canvas_hook::parse(bytes.data(), bytes.size(), h, text, data);
+            if (parsed && h.op == static_cast<uint32_t>(nodus::canvas_hook::Op::PatchInput)) {
+                // Apply the edge operations at the host boundary, outside the canvas rows.
+                auto* top = tree_top(g);
+                std::lock_guard lock(top->hook_patch_mutex);
+                top->hook_patches.push_back({g, name, std::move(bytes)});
+                continue;
+            }
+            if (parsed &&
                 !nodus::canvas_hook::is_timing_request(h) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetPathPolicy) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::SetGraphPolicy) &&
@@ -6378,6 +6899,8 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::GraphPage) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::EdgeSamples) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::Watched) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::InstancePolicy) &&
+                h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::PeerPolicy) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::ReplaceRows) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::RowVersion) &&
                 h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LayKit) && h.op != static_cast<uint32_t>(nodus::canvas_hook::Op::LiftKit) &&
@@ -6394,6 +6917,7 @@ void serve_hook_ports(NodusHeadlessGraph* g) {
             answer_hook_request(g, name, bytes);
         }
     }
+    serve_hook_patches(g);
 }
 } // namespace
 
@@ -7110,12 +7634,27 @@ extern "C" int32_t nodus_headless_find_place(NodusHeadlessGraph* tree, const cha
 
 extern "C" int32_t nodus_headless_place_of(NodusHeadlessGraph* g, int32_t module, char* out, int32_t capacity) {
     if (!g || !g->ctx || module < 0) return -1;
-    if (const auto found = g->module_identity.find(module); found != g->module_identity.end()) {
-        const std::string place = "@" + found->second;
-        if (out && capacity > 0) std::snprintf(out, static_cast<size_t>(capacity), "%s", place.c_str());
-        return static_cast<int32_t>(place.size());
+    bool scoped = false;
+    for (auto* child = g; child->parent; child = child->parent) {
+        const auto identity = child->parent->module_identity.find(child->parent_module);
+        if (identity != child->parent->module_identity.end() && identity->second.starts_with(supercanvas_member)) {
+            scoped = true;
+            break;
+        }
     }
-    const auto label = [](NodusHeadlessGraph* canvas, int32_t m, std::string& text) {
+    if (!scoped) {
+        const auto found = g->module_identity.find(module);
+        if (found != g->module_identity.end()) {
+            const std::string place = "@" + found->second;
+            if (out && capacity > 0) std::snprintf(out, static_cast<size_t>(capacity), "%s", place.c_str());
+            return static_cast<int32_t>(place.size());
+        }
+    }
+    const auto label = [scoped](NodusHeadlessGraph* canvas, int32_t m, std::string& text) {
+        if (scoped) {
+            const auto name = canvas->module_identity.find(m);
+            if (name != canvas->module_identity.end()) { text = "@" + name->second; return true; }
+        }
         GP_CanvasModuleDesc desc{};
         if (!gp_canvas_get_module_desc(canvas->ctx, m, &desc)) return false;
         text = desc.label;

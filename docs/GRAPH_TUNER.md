@@ -1,5 +1,9 @@
 # The graph tuner
 
+**Deprecated by the owner, 2026-12-29: do not run it, and start nothing with `--tune-first` or `--offer-tuning`.** It
+has never shown its worth on a complex graph. Fusing and encapsidation (`include/instance_policy.h`) are what this work goes on with. The program and its trials stay
+here as the record.
+
 A Nodus canvas instance whose whole work is to make another Nodus graph cheaper to run. It dials that graph, or is dialled by
 it, asks for its full kit, lays the kit in a child instance of its own, tunes the child, sends its findings back and shuts the
 child down. It changes how a graph runs, never what its rows compute.
@@ -199,6 +203,8 @@ and the head's swap. Repeated pictures may leave presentation timing unmeasured.
 and control-to-video latency additionally needs a causal input marker.
 
 ## Tuning as a graph starts
+
+Deprecated with the rest: no start-up calls the tuner. What follows is how it was done.
 
 For a start-up that has the graph tuned before its tables are fused and compiled:
 

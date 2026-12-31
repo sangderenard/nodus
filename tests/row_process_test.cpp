@@ -274,6 +274,12 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 300; ++i) CHECK(through(tensor(1, 4096)).first == 2);
     nodus_tensor_arena_stats(&now);
     CHECK(now.active_leases <= was.active_leases + 4);   // nothing kept for the copies
+    // Several that the row ends in one run: the library gives their number again, and the house's own end all the same.
+    for (int i = 0; i < 40; ++i) { for (int k = 0; k < 5; ++k) put(tensor(252, 4096)); step(2); }
+    step(4);
+    nodus_tensor_arena_stats(&now);
+    CHECK(now.active_leases <= was.active_leases + 4);
+    if (now.active_leases > was.active_leases + 4) std::printf("%llu tensors kept of 200\n", static_cast<unsigned long long>(now.active_leases - was.active_leases));
 
     // Saved apart, it is apart when the file is read, with its state.
     const std::string file = (work / "apart.canvas").string();

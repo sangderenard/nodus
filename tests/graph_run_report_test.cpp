@@ -39,8 +39,88 @@ std::string entry(const std::string& page, const std::string& id) {
     return page.substr(at, end == std::string::npos ? end : end-at);
 }
 
+int python_execution_report() {
+    auto original = sample(.1);
+    Result result{};
+    result.op = static_cast<uint32_t>(Op::TimingSnapshot);
+    result.status = 1;
+    result.value = 1;
+    const auto plain = GraphDump::snapshot_entry("plain", "plain", true, 1., 1, original);
+    CHECK(plain.find("\"python\"") == std::string::npos);
+    CHECK(plain.find("\"pythonCallout\"") == std::string::npos);
+    original.edges.push_back({0,0,0,0,1,0});
+    original.edge_readings.emplace_back();
+    original.edge_readings[0].metered = true;
+    original.edge_readings[0].ssbo = true;
+    original.header.flags |= timing_readings;
+    original.canvas_meter_ns = {0};
+    for (const auto flag : {timing_table_python, timing_table_python_callout, timing_table_gpu_work, timing_table_supercanvas_member}) {
+        original.tables[0].head.flags = timing_table_measured | flag;
+        std::vector<uint8_t> encoded;
+        CHECK(encode_timing_snapshot(result, original, encoded));
+        TimingSnapshot decoded;
+        Result received{};
+        CHECK(decode_timing_snapshot(encoded.data(), encoded.size(), received, decoded));
+        CHECK(decoded.tables[0].head.flags == (timing_table_measured | flag));
+        CHECK(decoded.edge_readings.size() == 1 && decoded.edge_readings[0].ssbo);
+        const auto page = GraphDump::snapshot_entry("python", "python", true, 1., 1, decoded);
+        CHECK((page.find("\"python\":true") != std::string::npos) == (flag == timing_table_python));
+        CHECK((page.find("\"pythonCallout\":true") != std::string::npos) == (flag == timing_table_python_callout));
+        CHECK((page.find("\"supercanvasMember\":true") != std::string::npos) == (flag == timing_table_supercanvas_member));
+        CHECK((page.find("\"gpuWork\":true") != std::string::npos) == (flag == timing_table_gpu_work));
+        CHECK(page.find("\"edges\":[[0,0,0,1,[17,") != std::string::npos);
+    }
+    return 0;
+}
+
+int play_seat_report() {
+    GraphRunReport report("", "portal", "portal");
+    const auto start = GraphRunReport::Clock::now();
+    CHECK(report.start_clock(start));
+    const std::string seat = "play-0123456789abcdef0123456789abcdef-3";
+    house_load::GraphPeerLink browser, world;
+    browser.here = 53;
+    world.here = 32;
+    GraphRunReport::Connection first{1}, second{2}, none{};
+    const auto published = [&](int tick, bool present) {
+        report.offer(sample(tick), start + tick * 1s, tick);
+        for (int i = 0; i < 200; ++i) {
+            const auto page = report.reading().second;
+            if (page && page->find("\"ticks\":" + std::to_string(tick) + ",") != std::string::npos &&
+                page->find("True Blank") != std::string::npos && (page->find(seat) != std::string::npos) == present)
+                return true;
+            std::this_thread::sleep_for(10ms);
+        }
+        return false;
+    };
+    CHECK(report.offer_peer("True Blank", sample(.1), world));
+    CHECK(report.offer_peer(seat, sample(.2), browser, first));
+    CHECK(published(101, true));
+    report.observe_play_seat(seat, 53, first);        // renewal or transient transport silence
+    report.observe_play_seat(seat, 99, none);         // not this link's table
+    CHECK(published(102, true));
+    report.observe_play_seat(seat, 53, none);         // confirmed disarm or expiry
+    CHECK(!report.offer_peer(seat, sample(.3), browser, none)); // queued late answer
+    CHECK(published(103, false));
+    CHECK(report.offer_peer(seat, sample(.4), browser, second));
+    CHECK(published(104, true));
+    report.observe_play_seat(seat, 53, first);        // replacement before a quiet sample
+    CHECK(published(105, false));
+    CHECK(report.offer_peer(seat, sample(.5), browser, first));
+    report.observe_play_seat("True Blank", 32, none); // a normal service peer has no seat lease
+    CHECK(published(106, true));
+    for (int i = 0; i < 96; ++i)
+        CHECK(report.offer_peer("instance " + std::to_string(i), sample(.1), world));
+    nodus::graph_peer::Peer selected;
+    CHECK(report.peer(0, selected) == 98);
+    std::puts("Play seat publication, renewal, disarm, late reply, reconnect and reuse passed");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
+    if (const int why = python_execution_report()) return why;
+    if (const int why = play_seat_report(); why || std::string(argv[1]) == "--play") return why;
     const fs::path path(argv[1]);
     if (argc > 2 && std::string(argv[2]) == "--abrupt") {
         GraphRunReport report(path.string(),"abrupt","Abrupt process test");

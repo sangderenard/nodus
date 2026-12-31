@@ -28,6 +28,8 @@ using RowInstance = std::unique_ptr<ITool, std::function<void(ITool*)>>;
 
 // Empty when this row may run apart, else why not. `library` must be loaded here; `object_bytes`: the size of its table's shared fields.
 std::string why_not_apart(ITool& row, const std::string& library, size_t object_bytes);
+// The same for a row whose program is to end when no packet comes: not one that something else than a packet speaks to.
+std::string why_not_asleep(ITool& row, const std::string& library, size_t object_bytes);
 // A process with the library loaded and one row made from it; null with `why`. Takes a while, and touches no graph.
 std::shared_ptr<RowProcess> start_row_process(const std::string& library, std::string& why);
 // The stand-in for that process's row, to be initialised and given its state like any other.

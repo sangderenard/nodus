@@ -42,6 +42,18 @@ struct FpsDestination {
     std::int32_t room{-1}, object{-1};
 };
 static_assert(sizeof(FpsDestination)==16);
+// Only the player controller supplies a seat and its current observation.
+// The session distinguishes routes planned before a disconnect.
+struct PlayerJourneySeat {
+    std::array<char,64> identity{};
+    std::uint64_t session{};
+    bool operator==(const PlayerJourneySeat&) const = default;
+};
+struct PlayerJourneyRequest {
+    PlayerJourneySeat seat{};
+    FpsDestination destination{};
+    Position position{};
+};
 struct JourneyHeader {
     std::uint64_t ticket{};
     int room{}, portal{}, destination_room{-1};
@@ -61,6 +73,10 @@ struct JourneyResult {
     std::array<double,3> eye{};
     std::int32_t arrival_room{-1};
     std::uint32_t reserved{};
+};
+struct PlayerJourneyResult {
+    PlayerJourneySeat seat{};
+    JourneyResult result{};
 };
 // One lossless Resident wire carries observations and terminal receipts.
 // Keeping the receipt attached to the observed pose preserves FIFO order.
