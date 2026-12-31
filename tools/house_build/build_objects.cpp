@@ -1401,9 +1401,9 @@ void lay_photo_settings(HouseBuild& h, const std::vector<CameraSeat>& seats) {
         if (seat != seats.end()) h.cable(route + "camera_" + std::to_string(k) + " > @" + seat->board + ".camera_head:photo settings", lines);
     }
 }
-void lay_photo_desk(HouseBuild& h) {
+std::vector<std::string> lay_photo_desk(HouseBuild& h) {
     const auto board = photo_desk_board(h);
-    if (board.empty()) return;
+    if (board.empty()) return {};
     using namespace studio::machines;
     PhotoDeskSettings desk;
     const auto invalid = [&](const std::string& what) { return std::runtime_error("The photo desk's " + what + " is missing or invalid"); };
@@ -1606,6 +1606,8 @@ void lay_photo_desk(HouseBuild& h) {
         }
         const auto sync_board = photo_rack_board(h);
         const auto pin = [](std::size_t camera, int k) { return std::to_string(camera ? 6 + 4 * int(camera - 1) + k : k); };
+        std::vector<std::string> spectral_heads;
+        spectral_heads.reserve(seats.size());
         for (std::size_t k = 0; k < seats.size(); ++k) {
             const auto& seat = seats[k];
             const bool studio = seat.owner == kStudioCamera;
@@ -1684,6 +1686,7 @@ void lay_photo_desk(HouseBuild& h) {
                 h.cable(spool + "shutter > " + here + "photo order", tensors);
                 h.cable(here + "photo taken > " + spool + "photo", photos);
             }
+            spectral_heads.push_back(seat.board);
         }
         if (!sync_board.empty()) {
             lay_photo_rack(h, sync_board, int(seats.size()));
@@ -1698,7 +1701,7 @@ void lay_photo_desk(HouseBuild& h) {
             h.cable(sync + "lamp levels > @" + board + ".studio_lights:rack levels", tensors);
         }
         lay_photo_settings(h, seats);
-        return;
+        return spectral_heads;
     }
     if (const auto rack = photo_rack_board(h); !rack.empty() && !lamps.lamps.empty()) {
         lay_photo_rack(h, rack, 1);
@@ -1712,6 +1715,7 @@ void lay_photo_desk(HouseBuild& h) {
         h.cable(at + "photo order > " + shutter, tensors);
         h.cable(picture + " > " + at + "photo", photos);
     }
+    return {};
 }
 
 // The monitors that show a row's own picture (panel_screen: the glass, its place and pixels, whose picture it is): the
@@ -1830,7 +1834,7 @@ void lay_wall_press(HouseBuild& h) {
         h.cable(at + "ground order > @Pond ground.pond_ground:orders", "bytes " + std::to_string(sizeof(GroundOrder)) + " slots 64 empty skip");
 }
 
-void lay_control_desk(HouseBuild& h) {
+void lay_control_desk(HouseBuild& h, const std::vector<std::string>& spectral_heads = {}) {
     const auto controls_id = h.tool_id("board_controls");
     if (controls_id.empty()) throw std::runtime_error("The row board_controls did not build");
     std::vector<ControlTarget> targets;
@@ -1963,13 +1967,13 @@ void lay_control_desk(HouseBuild& h) {
         auto readers=h.lines_of("map_joystick_reader");
         if (readers.size()==1) readers.front()>>std::quoted(joystick);
     }
-    std::vector<std::string> camera_heads;
+    std::vector<std::pair<std::string,std::string>> camera_heads;
     if (std::ifstream input(h.package/"camera-heads.txt");input)
         for (std::string owner,board;input>>std::quoted(owner)>>std::quoted(board);) {
             std::array<double,6> pose{};
             for(auto& value:pose) input>>value;
             if(!input)throw std::runtime_error("Invalid placed camera head");
-            camera_heads.push_back(owner);
+            camera_heads.emplace_back(std::move(owner),std::move(board));
         }
     if (auto lines=h.lines_of("map_machine");!lines.empty()) lines.front()>>std::quoted(map_circuit)>>std::quoted(map_board)>>std::quoted(map_chip);
     const auto photo_desk=photo_desk_board(h), photo_rack=photo_rack_board(h);
@@ -2090,11 +2094,12 @@ void lay_control_desk(HouseBuild& h) {
         } else if (machine=="nodus.studio.geometry.filter" && !camera.empty() && (action=="mesh_detail" || action=="sampled_visibility")) {
             route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(action=="mesh_detail"?camera_order::detail:camera_order::sampled),0.},true);
         } else if (machine=="nodus.studio.camera.head" && !camera.empty()) {
-            const int code=action_index(camera_heads,owner);
-            if(code<0)continue;
-            if ((action=="direct_mis" || action=="manifold_nee") && h.has("map_studio_spectral_photo"))
-                route(face,"@"+owner+".camera_head:"+(action=="direct_mis" ? "direct MIS" : "manifold NEE"),
-                      std::int32_t(1));
+            const auto placed=std::ranges::find_if(camera_heads,[&](const auto& head) { return head.first==owner; });
+            if(placed==camera_heads.end())continue;
+            const int code=int(placed-camera_heads.begin());
+            // House Spectral exposures support direct MIS. The House geometry has no authored manifold boundaries.
+            if (action=="direct_mis" && std::ranges::find(spectral_heads, placed->second) != spectral_heads.end())
+                route(face,"@"+placed->second+".camera_head:direct MIS",std::int32_t(1));
             else if (action=="view" || action=="finder")
                 route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
             else continue;
@@ -2237,9 +2242,10 @@ void lay_control_desk(HouseBuild& h) {
         const auto output=endpoint+std::to_string(desk.boards+3+int(k));
         if (native_targets[k].starts_with("rocker ")) { h.paddles[native_targets[k].substr(7)]=output; continue; }
         auto wire=size<0 ? "bytes 8 slots 8 type abstract-tensor dtype 16" : "bytes "+std::to_string(size)+" slots 8";
-        // A rear or front rocker keeps its position between hand actions.
+        // Switch and sampling presses arrive only when the player works the control.
         if (native_targets[k].ends_with(".power_switch:paddle") ||
-            native_targets[k].ends_with(".joystick_reader:pad selector")) wire += " empty skip";
+            native_targets[k].ends_with(".joystick_reader:pad selector") ||
+            native_targets[k].ends_with(".camera_head:direct MIS")) wire += " empty skip";
         if (native_targets[k].ends_with(".bench_cable_stock:plug")) wire += h.has("map_bnc_mesh") ? " empty skip" : " empty any";
         h.cable(output+" > "+native_targets[k],wire);
     }
@@ -2477,10 +2483,10 @@ void build_objects(HouseBuild& h) {
     cable_avatar_learning(h);
     lay_objects(h);
     lay_inventory(h);
-    lay_photo_desk(h);
+    const auto spectral_heads = lay_photo_desk(h);
     lay_panel_screens(h);
     lay_wall_press(h);
-    lay_control_desk(h);
+    lay_control_desk(h,spectral_heads);
     lay_edit_asker(h);
 }
 

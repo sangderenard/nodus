@@ -117,9 +117,19 @@ public:
         const auto send = [&](std::size_t i,bool refresh) {
             const auto& state=photo_.states[i];
             const auto values=field(state.field.data());
-            if (values.empty() || !std::isfinite(values.front())) return false;
+            double value{};
+            if (!values.empty()) value = values.front();
+            else {
+                std::uint64_t count{};
+                const char* storage{};
+                const auto* setting = static_cast<const std::int64_t*>(
+                    table.field(table.host, state.field.data(), &count, &storage));
+                if (!setting || count != 1 || !storage || std::string_view(storage) != "int64") return false;
+                value = double(*setting);
+            }
+            if (!std::isfinite(value)) return false;
             auto sample=state.visual;
-            sample.key=photo_key(state,values.front());
+            sample.key=photo_key(state,value);
             if (!refresh && last_keys_[i]==sample.key) return false;
             if (ports.publish(ports.host,1,&sample,sizeof(sample))) last_keys_[i]=sample.key;
             return true;

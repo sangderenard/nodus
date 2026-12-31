@@ -409,6 +409,17 @@ std::optional<bool> rear_rocker(const HouseBuild& h, const std::string& owner) {
 }
 
 std::string rocker_board(const HouseBuild& h, const std::string& owner) {
+    if (h.has("house_power_kernel")) {
+        for (auto& line : h.lines_of("map_compute_board")) {
+            std::string board, tool, supply;
+            if (line >> std::quoted(board) >> std::quoted(tool) >> supply && supply == "mains" &&
+                board.substr(0, board.rfind('/')) == owner) return board;
+        }
+        for (auto& line : h.lines_of("map_material_library")) {
+            std::string board;
+            if (line >> std::quoted(board) && board.substr(0, board.rfind('/')) == owner) return board;
+        }
+    }
     for (auto& line : h.lines_of("map_blank_power")) {
         std::string floor, ups;
         if (line >> std::quoted(floor) >> std::quoted(ups) && owner == ups) return ups + "/Output switch";
@@ -477,10 +488,51 @@ std::vector<RockerCircuit> rocker_circuits(const HouseBuild& h) {
     if (h.has("map_av_dish")) boards("map_antenna_driver", itself);   // without a dish the mast is the player's own radio
     boards("map_photo_desk", [](const auto& b) { return std::vector{b, b + " album"}; });
     boards("map_photo_rack", itself);
-    boards("map_video_lab_vcr", [](const auto& b) {
-        return std::vector{b + " mains", b + "/DVI", b + "/Capture", b + "/Refinement",
-                           b + "/Remote decision", b + "/Places", b + "/Decision clock"};
-    });
+    if (h.has("house_power_kernel")) {
+        // Use the House's fitted rack outlets for the two view machines. A standalone venue can still supply its own.
+        std::set<std::string> seated;
+        for (auto& line : h.lines_of("house_power_rack_outlet")) {
+            int index;
+            std::string owner;
+            if (line >> index >> std::quoted(owner)) seated.insert(std::move(owner));
+        }
+        // Fabricator-fitted compute boards take the strip's solved voltage through the chassis rocker.
+        // Multiple boards in one chassis share that one switch and outlet.
+        std::map<std::string, std::vector<std::string>> compute;
+        const auto fit_compute = [&](const std::string& board, bool capture = false) {
+            const auto owner = board.substr(0, board.rfind('/'));
+            if (!seated.contains(owner) || !rear_rocker(h, owner))
+                throw std::runtime_error(board + ": the compute board needs its fitted rack outlet and rear rocker");
+            auto& tables = compute[owner];
+            tables.push_back(board);
+            if (capture) tables.push_back(board + " Still capture");
+        };
+        for (auto& line : h.lines_of("map_compute_board")) {
+            std::string board, tool, supply;
+            if (line >> std::quoted(board) >> std::quoted(tool) >> supply && supply == "mains")
+                fit_compute(board, tool == "nodus.studio.hdr");
+        }
+        for (auto& line : h.lines_of("map_material_library")) {
+            std::string board;
+            if (line >> std::quoted(board) && seated.contains(board.substr(0, board.rfind('/')))) fit_compute(board);
+        }
+        for (auto& [owner, tables] : compute) {
+            const auto first = tables.front();
+            add(owner, first, std::move(tables));
+        }
+        for (auto& line : h.lines_of("map_view_rack")) {
+            std::string camera, filter;
+            if (!(line >> std::quoted(camera) >> std::quoted(filter))) continue;
+            for (const auto& board : {camera, filter}) {
+                const auto owner = board.substr(0, board.rfind('/'));
+                if (!seated.contains(owner) || !rear_rocker(h, owner))
+                    throw std::runtime_error(board + ": the House view board needs its fitted rack outlet and rear rocker");
+                if (board == camera) add(owner, board, {board});
+                else add(owner, board, {board, board + " visibility chip", "Emissive importance"});
+            }
+        }
+    }
+    // The live House keeps the recorder's tap and capture boards running for the player's picture.
     for (auto& line : h.lines_of("map_fabricator")) {
         std::string owner;
         if (line >> std::quoted(owner) && rocker_board(h, owner).empty())

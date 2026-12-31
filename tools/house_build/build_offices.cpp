@@ -59,6 +59,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -1657,10 +1658,6 @@ void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
         h.cable(station->screen_source + " > @Native readout packet.frame_tensor_packet:tensor in", image);
         h.cable("@Native readout packet.frame_tensor_packet:tensor out > @Native readout.tcp_byte_stream:send", image);
     }
-    if (h.has("map_photo_state")) {
-        // Each board says one layer's state a turn. Every one of them counts, so they queue: a broadcast keeps only the last.
-        head_stream(h,canvas,"Native equipment pose",device_port(h,head_photo_pose_port),sizeof(PhotoVisualState),true,false,false,false,0,64);
-    }
 }
 
 std::string go_to_board(HouseBuild& h) {
@@ -1732,7 +1729,7 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     if (!wired)
         h.cable("@Native head input.tcp_byte_stream:receive > @"+receiver+".sdl_input:shell input v2",
             cable_text(sizeof(NodusShellInputV2),16)+" empty wait");
-    if (h.has("map_walk_board"))
+    if (wired && h.has("map_walk_board") && h.has("map_joystick_reader"))
         head_stream(h,canvas,"Native head photo controls",device_port(h,head_photo_control_port),
                     sizeof(studio::machines::PhotoControlUse),false,false);
     head_stream(h,canvas,"Native head display info",device_port(h,head_display_info_port),sizeof(NodusShellDisplayInfo),false,false,false,true);
@@ -1751,6 +1748,10 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     }
     head_stream(h,canvas,"Native head pointer",device_port(h,head_pointer_port),sizeof(NodusShellPointer),true,false,true);
     lay_work_station(h, canvas);
+    if (h.has("map_photo_state")) {
+        // Each board says one layer's state a turn. Every one of them counts, so they queue: a broadcast keeps only the last.
+        head_stream(h,canvas,"Native equipment pose",device_port(h,head_photo_pose_port),sizeof(PhotoVisualState),true,false,false,false,0,64);
+    }
     // Where the player stands and looks, for the head's work view; the newest.
     if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
         const auto walker=word(walkers.front(),"walk board");
@@ -2120,9 +2121,12 @@ void lay_work_view(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas
     const auto folder=(house.home/"photos").u8string();
     const auto [shelf,reader]=lay_row(canvas,"Photo shelf",shelf_tool.c_str(),saved(PhotoAlbumSettings{{folder.begin(),folder.end()}}));
     lay_view_between(canvas,view,row);
-    const auto action=head_stream(peer,canvas,"Device photo controls",device_port(house,head_photo_control_port),
-                                  sizeof(PhotoControlUse),true,true);
-    lay_cable(canvas,{view,row_contact(row,14),action.table,contact(action.row,0)},fifo(sizeof(PhotoControlUse),8));
+    // The wired hand reaches the Automator by the control's name. The A/V head uses aim and E through its usual input.
+    if (house.has("map_wired_head") && house.has("map_joystick_reader")) {
+        const auto action=head_stream(peer,canvas,"Device photo controls",device_port(house,head_photo_control_port),
+                                      sizeof(PhotoControlUse),true,true);
+        lay_cable(canvas,{view,row_contact(row,14),action.table,contact(action.row,0)},fifo(sizeof(PhotoControlUse),8));
+    }
     lay_cable(canvas,{aim.table,contact(aim.row,1),view,row_contact(row,5)},fifo(sizeof(InventoryPickupRay),2));
     lay_cable(canvas,{view,row_contact(row,11),shelf,row_contact(reader,0)},fifo(sizeof(PhotoAsk),2));
     lay_cable(canvas,{shelf,row_contact(reader,1),view,row_contact(row,12)},fifo(sizeof(PhotoWorkPrint),2));

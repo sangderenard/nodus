@@ -206,6 +206,13 @@ struct Layout {
     bool switched_supply = false;   // supplied by a rear rocker on another table
     bool power_before_input = false;
 };
+void fitted_compute_power(HouseBuild& h, const std::string& board, Layout& spec) {
+    if (const auto circuit = rocker_circuit(h, board)) {
+        spec.switched_supply = true;
+        spec.power_before_input = true;
+        if (circuit->tables.front() == board) spec.rocker = circuit->closed;
+    }
+}
 // The power latch of a compute board: always on (the rack's boards are fed from the rack itself).
 Bytes board_latch() { return latch_settings(3, 1., 0., 1); }
 
@@ -658,6 +665,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     std::vector<StillRaster> still_rasters;
     for (const auto& [name, tool] : c.boards) {
         Layout spec;
+        fitted_compute_power(h, name, spec);
         std::vector<std::string> jobs;   // per work row of spec.work: the job it holds, if it is a work row
         int first = 0, t = -1;
         if (tool == "nodus.volunteer.library") {
@@ -817,6 +825,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             // save is the one system call, the exec row the host declares (still_save_row, NODUS_EXEC_ROWS). A row the
             // build cannot bind is left out and printed as a note; the table then holds the contacts and the rows that bind.
             Layout still;
+            fitted_compute_power(h, name + " Still capture", still);
             still.work.push_back(row_of("still_contact", StillContactSettings{0}));
             const bool render = tool_exists(h, still_render_row);
             const bool save = tool_exists(h, still_save_row);
@@ -950,6 +959,10 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             if(rack.archive)settings.refinement_archive=rack.archive->workspace.archive;
             for (const auto* row_name : phong_row_names) spec.work.push_back(row_of(row_name, settings));
             if (!h.lines_of("map_slime_core").empty()) spec.work.push_back({"slime_dvi", {}});
+            const auto photos = board_photos(h, name, [](const std::string& field) {
+                return phong_class.find("field " + field + " int64 1\n") != std::string::npos;
+            });
+            if (!photos.states.empty()) spec.work.push_back(row_of("board_controls", photos));
             t = board(h, R, name, phong_class, spec, &first);
             rack.phong = t;
             rack.phong_name = name;
@@ -1083,6 +1096,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         for (int k = 0; k < 4; ++k) shape.stride[k] = std::uint32_t(sizes[k] / 4 / shape.render_records);
         shape.catalogue_bytes = std::size_t(sizes[4]) + 4096;
         Layout spec;
+        fitted_compute_power(h, placement, spec);
         spec.bios.push_back(row_of("matlib_file", studio::machines::MatlibFileSettings{}));
         for (const char* file : files) {
             const auto path = (material_package/file).u8string();
@@ -1414,21 +1428,10 @@ Matrix lay_matrix(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& 
 // A receiver machine (the Lab TV, the Lab VCR): its boundary takes the DVI frame in. A receiver with a screen holds the
 // newest frame on a "pixel_hold" row and passes it out on its "screen" port: the Lab TV's, which the raster draws.
 struct Receiver { int holder = -1, row = -1; };
-bool lay_recorder_mains(HouseBuild& h, NodusHeadlessGraph* recorder, const std::string& name) {
-    const auto circuit = rocker_circuit(h, name + " mains");
-    if (!circuit) return false;
-    // The switch must still see presses when the DVI or capture queues stop moving.
-    Layout mains;
-    mains.rocker = circuit->closed;
-    board(h, recorder, name + " mains", cls("VcrMains"), mains);
-    return true;
-}
-
 Receiver lay_receiver(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& name, bool screen = false) {
     Receiver r;
     auto* canvas = h.machine(parent, name, &r.holder, &r.row);
     if (!screen) {
-        lay_recorder_mains(h, canvas, name);
         declare(canvas, "dvi_in", true);
         return r;
     }
@@ -1544,15 +1547,13 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             if (player_recording_path) throw std::runtime_error("The player DVI has two VCRs");
             int holder=-1, row=-1;
             auto* recorder=h.machine(parent,name,&holder,&row);
-            const bool switched_supply = lay_recorder_mains(h, recorder, name);
+            // Keep the live House recording path available while the player's picture waits for the capture queues.
             Layout tap_layout;
-            tap_layout.switched_supply = switched_supply;
             const bool archive_geometry=h.has("map_data_dish");
             tap_layout.work.push_back(row_of("vcr_tap",studio::machines::VcrTapSettings{std::uint8_t(archive_geometry?3:2)}));
             int tap_pin=-1;
             const auto tap=board(h,recorder,name+"/DVI",cls("VcrDvi"),tap_layout,&tap_pin);
             Layout capture_layout;
-            capture_layout.switched_supply = switched_supply;
             auto ffmpeg=std::filesystem::u8path(nodus::exec::process_environment("NODUS_VCR_FFMPEG"));
             if (ffmpeg.empty()) {
 #ifdef _WIN32
@@ -1569,7 +1570,6 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             const auto capture=board(h,recorder,name+"/Capture",cls("VcrCapture"),capture_layout,&capture_pin);
             if(rack->archive) {
                 Layout candidates;
-                candidates.switched_supply = switched_supply;
                 ArchiveRefinementCandidateSettings settings{rack->archive->workspace.archive,1,0,2048,1024,true};
                 candidates.work.push_back(row_of("archive_refinement_candidates",settings));
                 int candidate_row=-1;
@@ -1589,14 +1589,12 @@ void lay_video(HouseBuild& h, const Rack* rack) {
                         ".archive_workspace:variant receipt","bytes "+std::to_string(sizeof(PanoramaVariantReceipt))+" slots 1 keep 0 empty skip");
             }
             Layout session_layout;
-            session_layout.switched_supply = switched_supply;
             session_layout.work.push_back(row_of("remote_session",studio::machines::VcrSettings{(h.home/"vcr").generic_string()}));
             int session_pin=-1;
             const auto session=board(h,recorder,name+"/Remote decision",cls("RemoteDecision"),session_layout,&session_pin);
             // The map's places, pictured whenever no journey is on: the list beside the takes says which, and without
             // one the row has nothing to ask for.
             Layout places_layout;
-            places_layout.switched_supply = switched_supply;
             PanoramaPlacesSettings place_settings{
                 (h.home/"vcr"/"places"/"places.txt").generic_string(),(h.home/"vcr").generic_string()};
             if(auto heavens=h.lines_of("map_heavens");!heavens.empty()) {
@@ -1623,7 +1621,6 @@ void lay_video(HouseBuild& h, const Rack* rack) {
                !nodus_headless_set_port_empty(recorder,session,pin(session_pin,19),nodus::kPortEmptySkip))
                 throw std::runtime_error("Cannot schedule the map's places");
             Layout clock_layout;
-            clock_layout.switched_supply = switched_supply;
             clock_layout.work.push_back({"timing_system_clock",{}});
             int clock_pin=-1;
             const auto clock=board(h,recorder,name+"/Decision clock",cls("DecisionClock"),clock_layout,&clock_pin);
@@ -2246,6 +2243,7 @@ void lay_view(HouseBuild& h, const Rack& rack) {
     int camera_table = -1, camera_row = -1;
     {
         Layout spec;
+        if (const auto circuit = rocker_circuit(h, camera_board)) spec.rocker = circuit->closed;
         spec.work.push_back(row_of("rack_camera", setup.camera));
         int first = 0;
         camera_table = board(h, camera, camera_board, cls("PlayerCamera",
@@ -2314,6 +2312,8 @@ void lay_view(HouseBuild& h, const Rack& rack) {
     int filter_table = -1, filter_row = 0;
     {
         Layout filter_spec;
+        const auto circuit = rocker_circuit(h, filter_board);
+        if (circuit) filter_spec.rocker = circuit->closed;
         filter_spec.work.push_back(row_of("rack_filter", RackFilterSettings{instances, setup.has_layout ? h.package.string() : std::string{}}));
         filter_table = board(h, filter, filter_board, cls("GeometryFilter"), filter_spec, &filter_row);
         for (auto& mode : h.lines_of("map_table_mode")) {
@@ -2332,6 +2332,8 @@ void lay_view(HouseBuild& h, const Rack& rack) {
             Layout chip_spec;
             chip_spec.inputs = 6;
             chip_spec.outputs = 1;
+            chip_spec.switched_supply = circuit.has_value();
+            chip_spec.power_before_input = chip_spec.switched_supply;
             chip_spec.work.push_back({deploy_chip(h, house_rows() / "rack_sampled_visibility.pyrow", h.library, "the Geometry Filter"), {}});
             const int chip_table = board(h, filter, filter_board + " visibility chip", cls("GeometryFilterChip"), chip_spec);
             if (!nodus_headless_set_module_empty_input(filter, chip_table, 1) ||
@@ -2361,6 +2363,7 @@ void lay_view(HouseBuild& h, const Rack& rack) {
             for (const auto* field : importance_fields) fields += std::string("field ") + field + " float64 " + std::to_string(emissive_batch) + "\n";
             fields += importance_batch_fields;
             Layout spec;
+            spec.switched_supply = rocker_circuit(h, "Emissive importance").has_value();
             spec.work.push_back({"rack_importance_in", {}});
             spec.work.push_back({tool, {}});
             spec.work.push_back({"rack_importance_out", {}});
