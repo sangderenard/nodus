@@ -241,6 +241,11 @@ NODUS_HEADLESS_API int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, 
 // the listener and view. Renewal and release require the original connection. No lease is saved.
 NODUS_HEADLESS_API int32_t nodus_headless_arm_play_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
     const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew);
+// The same for any leased link name (nodus_link_rows.h leased_link_name: a Play seat or a run). `name`, when given, is
+// what the graph reader shows for the peer (at most 200 bytes, one line); null shows the link id.
+NODUS_HEADLESS_API int32_t nodus_headless_arm_leased_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
+    const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew, const char* name);
+// Release a leased link (a Play seat or a run) with its original connection.
 NODUS_HEADLESS_API int32_t nodus_headless_disarm_play_link(NodusHeadlessGraph* g, const char* id, const uint8_t* link_id16);
 // Keeps a link open from this side with the link's own key (32 bytes in key_file), and dials again whenever it closes.
 // transport "wss" or "ws": a web socket at host:port (host's side: nodus_headless_open_link_host, directly or behind a

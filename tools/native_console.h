@@ -1504,6 +1504,8 @@ private:
         } else if (op == "play_arm" || op == "play_disarm") {
             // This action enters only via the authenticated console on the host thread.
             // Link tickets and portal credentials never enter the saved canvas.
+            // It arms any leased link: a Play seat (play-...) or a run on the shared graph (run-...). A run's optional
+            // name is what the graph reader shows for it.
             const Json id = value_or("id", Json::null()), pair = value_or("link_id", Json::null());
             std::string link;
             if (id.t != Json::T::Str || id.s.find('\0') != std::string::npos ||
@@ -1516,7 +1518,11 @@ private:
             } else {
                 const Json key = value_or("key_file", Json::null()), account = value_or("account", Json::null());
                 const Json until = value_or("expires_at", Json::null()), renew = value_or("renew", Json::boolean(false));
-                if (!subset({"op", "expected_revision", "id", "link_id", "key_file", "account", "expires_at", "renew"}) ||
+                const Json label = value_or("name", Json::null());
+                if (label.t != Json::T::Null && (label.t != Json::T::Str || label.s.empty() || label.s.size() > 200 ||
+                                                 label.s.find_first_of(std::string("\0\r\n", 3)) != std::string::npos))
+                    throw ValueError("name must be one line of at most 200 bytes");
+                if (!subset({"op", "expected_revision", "id", "link_id", "key_file", "account", "expires_at", "renew", "name"}) ||
                     key.t != Json::T::Str || key.s.empty() || key.s.find('\0') != std::string::npos || account.t != Json::T::Str ||
                     account.s.empty() || account.s.front() == '0' || until.t != Json::T::Int || until.big || until.i <= 0 ||
                     renew.t != Json::T::Bool) throw ValueError("invalid play_arm fields");
@@ -1524,7 +1530,8 @@ private:
                 const auto end = account.s.data() + account.s.size();
                 const auto parsed = std::from_chars(account.s.data(), end, number);
                 if (parsed.ec != std::errc{} || parsed.ptr != end) throw ValueError("account must be an unsigned decimal string");
-                handled = nodus_headless_arm_play_link(c_.g, id.s.c_str(), key.s.c_str(), bytes, number, uint64_t(until.i), renew.b) != 0;
+                handled = nodus_headless_arm_leased_link(c_.g, id.s.c_str(), key.s.c_str(), bytes, number, uint64_t(until.i), renew.b,
+                                                         label.t == Json::T::Str ? label.s.c_str() : nullptr) != 0;
                 if (handled && std::find(c_.link_ids.begin(), c_.link_ids.end(), id.s) == c_.link_ids.end()) c_.link_ids.push_back(id.s);
             }
             if (!handled) throw RuntimeError("play admission refused");

@@ -30,18 +30,27 @@
 
 namespace nodus::link {
 
-// One seat on one graph. The portal derives the graph digest and seat ordinal
-// from the admitted native roster. A player prefix can never name a service link.
-inline bool play_link_name(const std::string& name) {
-    if (!name.starts_with("play-") || name.size() < 39 || name.size() > 48 || name[37] != '-') return false;
-    for (size_t i = 5; i < 37; ++i)
+// <family>-<32 lowercase hex>-<decimal ordinal, no leading zero>: the name of a link the service arms with
+// short-lived tickets. The service derives the digest and the ordinal from its own receipts.
+inline bool leased_link_name(const std::string& name, const std::string& family) {
+    const size_t at = family.size() + 1, dash = at + 32;
+    if (!name.starts_with(family + "-") || name.size() < dash + 2 || name.size() > dash + 11 || name[dash] != '-') return false;
+    for (size_t i = at; i < dash; ++i)
         if (!(name[i] >= '0' && name[i] <= '9') && !(name[i] >= 'a' && name[i] <= 'f')) return false;
-    if (name[38] == '0' && name.size() != 39) return false;
-    uint32_t seat{};
+    if (name[dash + 1] == '0' && name.size() != dash + 2) return false;
+    uint32_t ordinal{};
     const auto end = name.data() + name.size();
-    const auto parsed = std::from_chars(name.data() + 38, end, seat);
+    const auto parsed = std::from_chars(name.data() + dash + 1, end, ordinal);
     return parsed.ec == std::errc{} && parsed.ptr == end;
 }
+// One seat on one graph. The portal derives the graph digest and seat ordinal
+// from the admitted native roster. A player prefix can never name a service link.
+inline bool play_link_name(const std::string& name) { return leased_link_name(name, "play"); }
+// One run an account put on the shared graph (Meowdoku's /api/nodus/graph-link). The service derives the digest
+// from the account and the run's label; the ordinal counts that account's runs.
+inline bool run_link_name(const std::string& name) { return leased_link_name(name, "run"); }
+// A graph-only link armed by the authenticated console: a Play seat or a run.
+inline bool leased_link_name(const std::string& name) { return play_link_name(name) || run_link_name(name); }
 
 struct LinkHostConfig {
     std::string id;                 // rows are <id>.control.send/.receive and <id>.bulk.send/.receive

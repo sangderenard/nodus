@@ -1182,7 +1182,7 @@ int32_t graph_peer_row(NodusHeadlessGraph* g, const char* link_id, const char* r
     if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60)) return 0;
     const std::string id = link_id;
     if (!sorted && std::any_of(g->link_hosts.begin(), g->link_hosts.end(), [&](const auto& host) {
-        return host.id == id && nodus::link::play_link_name(id);
+        return host.id == id && nodus::link::leased_link_name(id);
     })) return 0;
     const int32_t send = module_by_label(g, "link " + id + " bulk send"), receive = module_by_label(g, "link " + id + " bulk receive");
     if (send < 0 || receive < 0) return 0;
@@ -1567,8 +1567,15 @@ extern "C" int32_t nodus_headless_open_link_host(NodusHeadlessGraph* g, const ch
 
 extern "C" int32_t nodus_headless_arm_play_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
                                                 const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew) {
-    if (!g || !g->ctx || g->parent || !id || !nodus::link::play_link_name(id) || !key_file || !*key_file ||
+    return nodus_headless_arm_leased_link(g, id, key_file, link_id16, account, expires_at, renew, nullptr);
+}
+
+extern "C" int32_t nodus_headless_arm_leased_link(NodusHeadlessGraph* g, const char* id, const char* key_file,
+                                                  const uint8_t* link_id16, uint64_t account, uint64_t expires_at, int32_t renew,
+                                                  const char* name) {
+    if (!g || !g->ctx || g->parent || !id || !nodus::link::leased_link_name(id) || !key_file || !*key_file ||
         !link_id16 || !account || (renew != 0 && renew != 1)) return 0;
+    if (name && (!*name || std::strlen(name) > 200 || std::strpbrk(name, "\r\n"))) return 0;
     const auto now = uint64_t(std::time(nullptr));
     nodus::link::LinkId link;
     std::copy_n(link_id16, link.size(), link.begin());
@@ -1580,13 +1587,13 @@ extern "C" int32_t nodus_headless_arm_play_link(NodusHeadlessGraph* g, const cha
     if (!renew) {
         const int32_t send = module_by_label(g, std::string("link ") + id + " bulk send");
         if (send < 0 || row_of(g, send, "nodus.graph.share") >= 0) return 0;
-        if (row_of(g, send, "nodus.graph.view") < 0 && !nodus_headless_view_graph(g, id, id, 2000)) return 0;
+        if (row_of(g, send, "nodus.graph.view") < 0 && !nodus_headless_view_graph(g, id, name ? name : id, 2000)) return 0;
     }
     return nodus::link::arm_play_link(id, link, account, expires_at, renew != 0) ? 1 : 0;
 }
 
 extern "C" int32_t nodus_headless_disarm_play_link(NodusHeadlessGraph* g, const char* id, const uint8_t* link_id16) {
-    if (!g || !g->ctx || g->parent || !id || !link_id16 || !nodus::link::play_link_name(id)) return 0;
+    if (!g || !g->ctx || g->parent || !id || !link_id16 || !nodus::link::leased_link_name(id)) return 0;
     const auto hosted = std::any_of(g->link_hosts.begin(), g->link_hosts.end(), [&](const auto& h) {
         return h.id == id && h.name == id && (h.flags & NODUS_LINK_ROUTE);
     });
@@ -2408,7 +2415,7 @@ int32_t root_bulk_table(NodusHeadlessGraph* g, const char* link, bool outward) {
     // Only an owned network endpoint has authority over a bulk connection.
     if (std::find(g->registered_links.begin(), g->registered_links.end(), link) == g->registered_links.end()) return -1;
     if (nodus::link::link_endpoint_transport(link) == nodus::link::EndpointTransport::Unresolved ||
-        nodus::link::play_link_name(link)) return -1;
+        nodus::link::leased_link_name(link)) return -1;
     const auto role = outward ? nodus::link::LinkRowRole::BulkSend : nodus::link::LinkRowRole::BulkReceive;
     const int32_t table = module_by_label(g, std::string("link ") + link + (outward ? " bulk send" : " bulk receive"));
     return table >= 0 && row_of(g, table, std::string(link) + nodus::link::link_row_suffix(role)) >= 0 ? table : -1;
