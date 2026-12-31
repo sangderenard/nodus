@@ -66,9 +66,6 @@ inline constexpr int raster_panel_pin = 51, raster_panel_count = 8;
 inline constexpr int raster_cable_meter_pin = raster_panel_pin + raster_panel_count;
 // The machines' claims on their own spaces (confine_claim.h).
 inline constexpr int raster_claim_pin = raster_cable_meter_pin + 1;
-// The fixed work camera shares the raster with the studio shutter. Each keeps its own reply and image handle.
-inline constexpr int raster_work_photo_order_pin = raster_claim_pin + 1;
-inline constexpr int raster_work_photo_pin = raster_work_photo_order_pin + 1;
 inline constexpr std::size_t photo_head = 39;
 
 inline std::vector<double> encode_photo_order(const PhotoOrder& o) {

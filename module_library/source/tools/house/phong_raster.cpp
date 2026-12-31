@@ -5181,7 +5181,7 @@ public:
     // materials (the material library's).
     static_assert(raster_profile_pin == raster_bake_video_pin+1 && raster_photo_order_pin == raster_profile_pin+1 &&
                   raster_photo_pin == raster_photo_order_pin+1 && raster_panel_pin == raster_photo_pin+1);
-    int32_t row_port_count() const override { return raster_work_photo_pin+1; }
+    int32_t row_port_count() const override { return raster_claim_pin+1; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -5215,8 +5215,6 @@ public:
         if (i == raster_profile_pin) return {ToolPortKind::Return,1.f,.93f,"profile",sizeof(PhongProfile)};
         if (i == raster_photo_order_pin) return {ToolPortKind::Argument,0.f,.95f,"photo order",sizeof(std::uint64_t)};
         if (i == raster_photo_pin) return {ToolPortKind::Return,1.f,.95f,"photo",sizeof(PhotoTaken)};
-        if (i == raster_work_photo_order_pin) return {ToolPortKind::Argument,0.f,.95f,"work photo order",sizeof(std::uint64_t)};
-        if (i == raster_work_photo_pin) return {ToolPortKind::Return,1.f,.95f,"work photo",sizeof(PhotoTaken)};
         if (i >= raster_panel_pin && i < raster_panel_pin+raster_panel_count) {
             static constexpr const char* panels[raster_panel_count]{"panel 1","panel 2","panel 3","panel 4","panel 5","panel 6","panel 7","panel 8"};
             return {ToolPortKind::Argument,0.f,.96f+.004f*float(i-raster_panel_pin),panels[i-raster_panel_pin],8};
@@ -5271,23 +5269,19 @@ private:
                 signs_=next;
                 mark_render_input(navigation::raster_signs);
             }
-        const auto receive_photos = [&](int pin, Photos& photos) {
-            // Only the newest order on this input waits; the order it replaces is answered with no picture.
-            drain(port,pin,[&](std::uint64_t handle) {
-                const auto b = any_bytes(handle);    // an F64 tensor; bytes_of reads byte tensors
-                std::vector<double> words(b.size()%sizeof(double) ? 0 : b.size()/sizeof(double));
-                if (!words.empty()) std::memcpy(words.data(),b.data(),b.size());
-                auto order = decode_photo_order(words);
-                if (!order) {
-                    std::fprintf(stderr,"[phong_raster] a photo order did not decode (%zu bytes)\n",b.size());
-                    return;
-                }
-                if (photos.order) photos.answers.push_back({photos.order->ticket,0});
-                photos.order = std::move(order);
-            });
-        };
-        receive_photos(raster_photo_order_pin, studio_photos_);
-        receive_photos(raster_work_photo_order_pin, work_photos_);
+        // Only the newest photo order waits; one it replaces is answered with no picture.
+        drain(port,raster_photo_order_pin,[&](std::uint64_t handle) {
+            const auto b = any_bytes(handle);    // an F64 tensor; bytes_of reads byte tensors
+            std::vector<double> words(b.size()%sizeof(double) ? 0 : b.size()/sizeof(double));
+            if (!words.empty()) std::memcpy(words.data(),b.data(),b.size());
+            auto order = decode_photo_order(words);
+            if (!order) {
+                std::fprintf(stderr,"[phong_raster] a photo order did not decode (%zu bytes)\n",b.size());
+                return;
+            }
+            if (photo_order_) photo_answers_.push_back({photo_order_->ticket,0});
+            photo_order_ = std::move(order);
+        });
         const auto& a = s_.phong.addresses;
         for (std::uint64_t handle{}; port->consume(port->host,5,&handle,sizeof(handle),&bytes);) {
             if (bytes != sizeof(handle)) continue;
@@ -6245,33 +6239,21 @@ private:
     // The linear faces use one exposure calculation after stitching.
     // The shutter. The order waits, without blocking, for the scene and for room on the photo port.
     void take_photo(ToolStackContext& context) {
-        send_photo_answers(context, studio_photos_, raster_photo_pin);
-        send_photo_answers(context, work_photos_, raster_work_photo_pin);
-        // Leave room for the player's own shutter while the fixed camera is preparing the work album.
-        if (!take_photo(context, studio_photos_, raster_photo_pin))
-            take_photo(context, work_photos_, raster_work_photo_pin);
-    }
-    struct Photos {
-        std::optional<PhotoOrder> order;
-        std::deque<PhotoTaken> answers;
-    };
-    bool take_photo(ToolStackContext& context, Photos& photos, int pin) {
+        send_photo_answers(context);
         const auto* port = context.row_ports;
-        if (!photos.order || !port || !port->can_publish || !port->publish) return false;
-        if (photos.order->width && !port->can_publish(port->host,pin,1)) return false;
-        if (!raster_.studio() && !scene_complete()) return false;
-        PhotoTaken taken{photos.order->ticket,0};
+        if (!photo_order_ || !port || !port->can_publish || !port->publish) return;
+        if (photo_order_->width && !port->can_publish(port->host,raster_photo_pin,1)) return;
+        if (!raster_.studio() && !scene_complete()) return;
+        PhotoTaken taken{photo_order_->ticket,0};
         try {
             const auto fail = open();
             if (!fail.empty()) throw std::runtime_error(fail);
             auto* studio = raster_.studio();
-            if (!studio) return false;
-            const auto order = std::move(*photos.order);
-            photos.order.reset();
-            if (pin == raster_photo_pin) {
-                studio->set_subject(order);
-                subject_ = order;
-            }
+            if (!studio) return;
+            const auto order = std::move(*photo_order_);
+            photo_order_.reset();
+            studio->set_subject(order);
+            subject_ = order;
             if (order.width) {
                 struct Stands {
                     StudioGeometryState& state; Studio& studio;
@@ -6291,20 +6273,19 @@ private:
             }
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] photo %llu: %s\n",static_cast<unsigned long long>(taken.ticket),error.what());
-            photos.order.reset();
+            photo_order_.reset();
         }
-        photos.answers.push_back(taken);
-        send_photo_answers(context, photos, pin);
-        return true;
+        photo_answers_.push_back(taken);
+        send_photo_answers(context);
     }
     // An answer the port does not take loses its picture and goes again, with image 0, on a later run.
-    void send_photo_answers(ToolStackContext& context, Photos& photos, int pin) {
+    void send_photo_answers(ToolStackContext& context) {
         const auto* port = context.row_ports;
-        while (!photos.answers.empty()) {
-            auto& taken = photos.answers.front();
-            if (port && port->can_publish && port->publish && port->can_publish(port->host,pin,1) &&
-                port->publish(port->host,pin,&taken,sizeof(taken))) {
-                photos.answers.pop_front();
+        while (!photo_answers_.empty()) {
+            auto& taken = photo_answers_.front();
+            if (port && port->can_publish && port->publish && port->can_publish(port->host,raster_photo_pin,1) &&
+                port->publish(port->host,raster_photo_pin,&taken,sizeof(taken))) {
+                photo_answers_.pop_front();
                 continue;
             }
             if (taken.image) { nodus_tensor_destroy(taken.image); taken.image = 0; }
@@ -6461,9 +6442,10 @@ private:
     PhongRasterScene scene_;
     std::shared_ptr<StudioGeometryState> geometry_owner_;
     bool geometry_source_dirty_{true};
-    Photos studio_photos_, work_photos_;
+    std::optional<PhotoOrder> photo_order_;    // the one order waiting for the shutter
     std::optional<PhotoOrder> subject_;        // the last one taken: what a scene loaded again shows
     const Studio* subject_scene_{};
+    std::deque<PhotoTaken> photo_answers_;
     std::map<std::uint64_t,std::vector<std::uint8_t>> inputs_;
     struct Picture { std::vector<std::uint8_t> rgba; int width{}, height{}; bool dirty{}; std::array<int,2> archive_size{}; };
     struct MeshUpdate { std::uint32_t first{}, vertices{}; std::uint64_t revision{}; std::vector<float> data; };

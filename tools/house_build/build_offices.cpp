@@ -1408,7 +1408,7 @@ HeadRow head_codec(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& n
     return {table,row};
 }
 
-std::vector<studio::machines::WorkControl> read_work_controls(HouseBuild& h, bool declared_actions_only = false) {
+std::vector<studio::machines::WorkControl> read_work_controls(HouseBuild& h) {
     using namespace studio::machines;
     std::vector<WorkControl> controls;
     for(auto& line:h.lines_of("face_control")) {
@@ -1417,7 +1417,6 @@ std::vector<studio::machines::WorkControl> read_work_controls(HouseBuild& h, boo
         bool drag{};
         std::array<double,6> plane{};
         if(!(line>>std::quoted(c.machine)>>std::quoted(identity)>>std::quoted(c.label)>>std::quoted(machine)>>std::quoted(action)>>drag))continue;
-        if (declared_actions_only && (machine.empty() || action.empty())) continue;
         for(auto& v:c.center)line>>v;
         for(auto& v:plane)line>>v;
         for(auto& v:c.normal)line>>v;
@@ -1462,157 +1461,10 @@ std::optional<WorkStation> work_station(HouseBuild& h) {
     throw std::runtime_error("Cannot find rack photograph screen " + screen);
 }
 
-std::pair<studio::machines::FacePhotoShot, studio::machines::PhotoOrder>
-frame_work_photo(const studio::machines::PhotoSubject& frame, double farthest) {
+void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
     using namespace studio::machines;
-    FacePhotoShot shot;
-    const auto copy = [](auto& destination, const std::string& in) {
-        std::copy_n(in.begin(), std::min(in.size(), destination.size() - 1), destination.begin());
-    };
-    copy(shot.print.name, frame.name);
-    copy(shot.print.title, frame.title);
-    copy(shot.print.side, frame.side);
-    shot.print.yaw = frame.yaw;
-    shot.print.middle = frame.middle;
-    const auto wide = 2.2 * frame.half[0], tall = 2.2 * frame.half[1];
-    const auto density = std::min(8000., double(photo_largest) / std::max(wide, tall));
-    PhotoOrder order;
-    order.width = std::max(16, int(std::lround(wide * density)));
-    order.height = std::max(16, int(std::lround(tall * density)));
-    shot.print.distance = std::min(std::max(wide, tall), farthest);
-    shot.print.scale = tall / order.height;
-    order.vertical_fov = 2. * std::atan(.5 * tall / shot.print.distance) * 180. / std::numbers::pi;
-    const auto facing = face_out(frame.yaw);
-    for (std::size_t i = 0; i < 3; ++i) {
-        order.eye[i] = frame.middle[i] + facing[i] * shot.print.distance;
-        order.direction[i] = -facing[i];
-    }
-    return {std::move(shot), std::move(order)};
-}
-
-void queue_work_photo(HouseBuild& h, studio::machines::FacePhotoSettings& photo, studio::machines::FacePhotoShot shot,
-                      studio::machines::PhotoOrder order, const std::vector<studio::machines::WorkControl>* placed = nullptr) {
-    using namespace studio::machines;
-    order.ticket = photo.shots.size() + 1;
-    const std::string name(shot.print.name.data());
-    std::map<int,std::array<double,16>> base;
-    for (auto& line : h.lines_of("map_photo_base"))
-        for (int pose{}; line >> pose;) {
-            auto& transform=base[pose];
-            transform[15]=1.;
-        }
-    order.stands.assign(base.begin(),base.end());
-    for (auto& line : h.lines_of("map_photo_key")) {
-        FacePhotoShot layer;
-        WorkControl footprint;
-        footprint.machine=name;
-        footprint.normal=face_out(shot.print.yaw);
-        std::string identity;
-        int count{};
-        if (!(line >> std::quoted(identity) >> layer.patch.key)) throw std::runtime_error("Invalid photo key");
-        if (placed) {
-            const auto control = std::ranges::find(*placed, identity, &WorkControl::identity);
-            if (control == placed->end() || (name != control->machine && !control->machine.starts_with(name + "/")) ||
-                dot(footprint.normal, control->normal) <= .98) continue;
-            footprint.machine = control->machine;
-            footprint.normal = control->normal;
-        }
-        for (auto& v : footprint.center) line >> v;
-        for (auto& v : footprint.half) line >> v;
-        if (!(line >> count) || count<1 || count>100) throw std::runtime_error("Invalid photo key poses for "+identity);
-        auto transforms=base;
-        while (count--) {
-            int pose{};
-            if (!(line >> pose) || pose<=0) throw std::runtime_error("Invalid photo key pose for "+identity);
-            for (auto& v : transforms[pose]) line >> v;
-        }
-        if (!line) throw std::runtime_error("Incomplete photo key for "+identity);
-        const auto box=work_box(shot.print,order.width,order.height,footprint);
-        if (!box) throw std::runtime_error("Photo key is outside the sensor: "+identity);
-        // Keep every exposure in the original sensor coordinates. The LCD slots
-        // already have disjoint extents, so round their boundaries consistently.
-        const auto [x,y,hw,hh]=*box;
-        const auto bound=[](double v,int size) { return std::clamp(int(std::lround(v*size)),0,size); };
-        const int left=bound(x-hw,order.width), top=bound(y-hh,order.height);
-        const int right=bound(x+hw,order.width), bottom=bound(y+hh,order.height);
-        if (right<=left || bottom<=top) throw std::runtime_error("Empty photo key crop for "+identity);
-        auto exposure=order;
-        exposure.ticket=2+photo.shots.size();
-        exposure.window=PhotoWindow{left,top,right-left,bottom-top};
-        exposure.stands.assign(transforms.begin(),transforms.end());
-        layer.patch.photo=shot.print.name;
-        layer.patch.side=shot.print.side;
-        std::copy_n(identity.begin(), std::min(identity.size(), layer.patch.layer.size() - 1), layer.patch.layer.begin());
-        layer.patch.sequence=exposure.ticket;
-        layer.patch.x=left; layer.patch.y=top;
-        layer.request=encode_photo_order(exposure);
-        photo.shots.push_back(std::move(layer));
-    }
-    shot.request = encode_photo_order(order);
-    photo.shots.push_back(std::move(shot));
-}
-
-studio::machines::FacePhotoSettings house_work_photos(HouseBuild& h) {
-    using namespace studio::machines;
-    FacePhotoSettings photo;
-    std::set<std::string> racks;
-    for (auto& line : h.lines_of("rack_binder")) racks.insert(word(line, "fitted rack"));
-    if (racks.empty()) return photo;
-
-    // House authoring already gives every fitted rack and control face its own subject and working side.
-    // An elevation covers its units. A separate station gets its own shot when it has a declared control on that side.
-    std::vector<PhotoSubject> elevations, stations;
-    for (auto& line : h.lines_of("photo_subject")) {
-        PhotoSubject face;
-        if (!(line >> std::quoted(face.name) >> std::quoted(face.title) >> std::quoted(face.side) >> face.yaw))
-            throw std::runtime_error("Invalid House photograph subject");
-        for (auto& value : face.middle) line >> value;
-        for (auto& value : face.half) line >> value;
-        for (auto* bounds : {&face.low, &face.high})
-            for (auto& value : *bounds) line >> value;
-        std::size_t runs{};
-        if (!(line >> runs) || !runs || runs > 100000 || face.half[0] <= 0 || face.half[1] <= 0)
-            throw std::runtime_error("Invalid House photograph framing: " + face.name);
-        for (std::size_t i = 0; i < runs; ++i) {
-            std::uint32_t first{}, count{};
-            line >> first >> count;
-        }
-        // Older packages have the elevations but no record of the side a player can walk up to.
-        line >> std::ws;
-        if (line.eof()) continue;
-        std::string standing_room;
-        if (!(line >> std::quoted(standing_room)))
-            throw std::runtime_error("Missing working side for " + face.name + " " + face.side);
-        if (standing_room.empty()) continue;
-        auto& subjects = racks.contains(face.name) ? elevations : stations;
-        subjects.push_back(std::move(face));
-    }
-
-    const auto controls = read_work_controls(h, true);
-    std::set<std::string> filenames;
-    const auto queue = [&](const PhotoSubject& face) {
-        // A work camera stands at the face, inside an ordinary House aisle.
-        auto [shot, order] = frame_work_photo(face, work_reach * .5);
-        if (!filenames.insert(photo_file_name(shot.print.name.data(), shot.print.side.data())).second)
-            throw std::runtime_error("Duplicate House work photograph " + face.name + " " + face.side);
-        queue_work_photo(h, photo, std::move(shot), std::move(order), &controls);
-    };
-    for (const auto& face : elevations) queue(face);
-    for (const auto& face : stations) {
-        const auto out = face_out(face.yaw);
-        const bool in_rack = std::ranges::any_of(elevations, [&](const auto& rack) {
-            return face.name.starts_with(rack.name + "/") && dot(out, face_out(rack.yaw)) > .98;
-        });
-        if (!in_rack && std::ranges::any_of(controls, [&](const auto& control) {
-                return control.machine == face.name && dot(out, control.normal) > .98;
-            }))
-            queue(face);
-    }
-    return photo;
-}
-
-studio::machines::FacePhotoSettings level_work_photos(HouseBuild& h, const WorkStation& station) {
-    using namespace studio::machines;
+    const auto station = work_station(h);
+    if (!station) return;
     std::ifstream scene(h.packaged("studio-property.sdl.txt"));
     FacePhotoSettings photo;
     const auto stacks = h.lines_of("map_rack_photo");
@@ -1621,20 +1473,27 @@ studio::machines::FacePhotoSettings level_work_photos(HouseBuild& h, const WorkS
     if (!stacks.empty()) {
         std::istringstream record(stacks.front().str());
         if (stacks.size() != 1 || !(record >> std::quoted(stack)) ||
-            stack.empty() || !station.glass.machine.starts_with(stack + "/"))
+            stack.empty() || !station->glass.machine.starts_with(stack + "/"))
             throw std::runtime_error("Invalid assembly for the rack photograph");
         for (std::string face; record >> std::quoted(face);) members.insert(face);
     }
-    std::optional<PhotoSubject> subject_face;
-    std::vector<PhotoSubject> faces;
+    struct Face {
+        std::string name, title;
+        Spot middle{}, low{}, high{};
+        std::array<double, 2> half{};
+        double yaw{};
+    };
+    std::optional<Face> subject_face;
+    std::vector<Face> faces;
     std::string line;
     while (std::getline(scene, line)) {
         if (!line.starts_with("photo_subject ")) continue;
         std::istringstream subject(line.substr(14));
-        PhotoSubject face;
-        if (!(subject >> std::quoted(face.name) >> std::quoted(face.title) >> std::quoted(face.side)) ||
-            face.side != station.side) continue;
-        const bool primary = face.name == station.glass.machine;
+        Face face;
+        std::string side;
+        if (!(subject >> std::quoted(face.name) >> std::quoted(face.title) >> std::quoted(side)) ||
+            side != station->side) continue;
+        const bool primary = face.name == station->glass.machine;
         if (!primary && (stack.empty() || !face.name.starts_with(stack + "/") ||
                          !(members.empty() ? face.name.ends_with("/chassis") : members.contains(face.name))))
             continue;
@@ -1649,18 +1508,18 @@ studio::machines::FacePhotoSettings level_work_photos(HouseBuild& h, const WorkS
         if (primary) subject_face = face;
         else faces.push_back(std::move(face));
     }
-    if (!subject_face) throw std::runtime_error("No authored faceplate for " + station.glass.machine);
+    if (!subject_face) throw std::runtime_error("No authored faceplate for " + station->glass.machine);
     auto& frame = *subject_face;
     const auto right = face_right(frame.yaw), facing = face_out(frame.yaw);
     if (!stack.empty()) {
-        const auto touches = [](const PhotoSubject& a, const PhotoSubject& b) {
+        const auto touches = [](const Face& a, const Face& b) {
             constexpr double contact_tolerance = .001;
             for (std::size_t axis = 0; axis < 3; ++axis)
                 if (a.high[axis] + contact_tolerance < b.low[axis] ||
                     b.high[axis] + contact_tolerance < a.low[axis]) return false;
             return true;
         };
-        std::vector<PhotoSubject> touching{frame};
+        std::vector<Face> touching{frame};
         for (std::size_t i = 0; i < touching.size(); ++i) {
             for (auto it = faces.begin(); it != faces.end();) {
                 if (dot(facing, face_out(it->yaw)) > .98 && touches(touching[i], *it)) {
@@ -1688,16 +1547,77 @@ studio::machines::FacePhotoSettings level_work_photos(HouseBuild& h, const WorkS
             frame.name = frame.title = stack;
         }
     }
-    auto [shot, order] = frame_work_photo(frame, std::numeric_limits<double>::infinity());
-    queue_work_photo(h, photo, std::move(shot), std::move(order));
-    return photo;
-}
+    FacePhotoShot shot;
+    const auto copy = [](auto& destination, const std::string& in) {
+        std::copy_n(in.begin(), std::min(in.size(), destination.size() - 1), destination.begin());
+    };
+    copy(shot.print.name, frame.name);
+    copy(shot.print.title, frame.title);
+    copy(shot.print.side, station->side);
+    shot.print.yaw = frame.yaw;
+    shot.print.middle = frame.middle;
+    const auto wide = 2.2 * frame.half[0], tall = 2.2 * frame.half[1];
+    const auto density = std::min(8000., 8192. / std::max(wide, tall));
+    PhotoOrder order;
+    order.width = std::max(16, int(std::lround(wide * density)));
+    order.height = std::max(16, int(std::lround(tall * density)));
+    shot.print.distance = std::max(wide, tall);
+    shot.print.scale = tall / order.height;
+    order.vertical_fov = 2. * std::atan(.5 * tall / shot.print.distance) * 180. / std::numbers::pi;
+    order.ticket = 1;
+    for (std::size_t i = 0; i < 3; ++i) {
+        order.eye[i] = frame.middle[i] + facing[i] * shot.print.distance;
+        order.direction[i] = -facing[i];
+    }
+    std::map<int,std::array<double,16>> base;
+    for (auto& line : h.lines_of("map_photo_base"))
+        for (int pose{}; line >> pose;) {
+            auto& transform=base[pose];
+            transform[15]=1.;
+        }
+    order.stands.assign(base.begin(),base.end());
+    for (auto& line : h.lines_of("map_photo_key")) {
+        FacePhotoShot layer;
+        WorkControl footprint;
+        footprint.machine=frame.name;
+        footprint.normal=facing;
+        std::string identity;
+        int count{};
+        if (!(line >> std::quoted(identity) >> layer.patch.key)) throw std::runtime_error("Invalid photo key");
+        for (auto& v : footprint.center) line >> v;
+        for (auto& v : footprint.half) line >> v;
+        if (!(line >> count) || count<1 || count>100) throw std::runtime_error("Invalid photo key poses for "+identity);
+        auto transforms=base;
+        while (count--) {
+            int pose{};
+            if (!(line >> pose) || pose<=0) throw std::runtime_error("Invalid photo key pose for "+identity);
+            for (auto& v : transforms[pose]) line >> v;
+        }
+        if (!line) throw std::runtime_error("Incomplete photo key for "+identity);
+        const auto box=work_box(shot.print,order.width,order.height,footprint);
+        if (!box) throw std::runtime_error("Photo key is outside the sensor: "+identity);
+        // Keep every exposure in the original sensor coordinates. The LCD slots
+        // already have disjoint extents, so round their boundaries consistently.
+        const auto [x,y,hw,hh]=*box;
+        const auto bound=[](double v,int size) { return std::clamp(int(std::lround(v*size)),0,size); };
+        const int left=bound(x-hw,order.width), top=bound(y-hh,order.height);
+        const int right=bound(x+hw,order.width), bottom=bound(y+hh,order.height);
+        if (right<=left || bottom<=top) throw std::runtime_error("Empty photo key crop for "+identity);
+        auto exposure=order;
+        exposure.ticket=2+photo.shots.size();
+        exposure.window=PhotoWindow{left,top,right-left,bottom-top};
+        exposure.stands.assign(transforms.begin(),transforms.end());
+        layer.patch.photo=shot.print.name;
+        layer.patch.side=shot.print.side;
+        copy(layer.patch.layer,identity);
+        layer.patch.sequence=exposure.ticket;
+        layer.patch.x=left; layer.patch.y=top;
+        layer.request=encode_photo_order(exposure);
+        photo.shots.push_back(std::move(layer));
+    }
+    shot.request = encode_photo_order(order);
+    photo.shots.push_back(std::move(shot));
 
-void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
-    using namespace studio::machines;
-    const auto station = work_station(h);
-    auto photo = station ? level_work_photos(h, *station) : house_work_photos(h);
-    if (photo.shots.empty()) return;
     const auto raster = h.raster_board();
     const auto make = [&](const std::string& name, const std::string& tool, const Bytes& settings) {
         const int table = h.table(canvas, name);
@@ -1706,8 +1626,7 @@ void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
         return table;
     };
     const auto folder = (h.home / "photos").u8string();
-    const bool patches = std::ranges::any_of(photo.shots, [](const auto& shot) { return shot.patch.sequence != 0; });
-    if (!station || patches) {
+    if (photo.shots.size()>1) {
         photo.album.assign(folder.begin(),folder.end());
         const auto version=fs::last_write_time(h.packaged("studio-property.sdl.txt")).time_since_epoch();
         photo.revision=std::to_string(version.count())+"-"+std::to_string(photo.shots.size());
@@ -1718,18 +1637,16 @@ void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
         throw std::runtime_error("Cannot run the rack photo album on its own");
     constexpr auto image = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
     // Skipped when empty: an "any" port here would hold back the renderer's own work until a photograph is ordered.
-    const auto order_pin = station ? raster_photo_order_pin : raster_work_photo_order_pin;
-    const auto photo_pin = station ? raster_photo_pin : raster_work_photo_pin;
-    h.cable("@Rack face camera.face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(order_pin), image);
-    h.cable("@" + raster + ".phong_raster:" + std::to_string(photo_pin) + " > @Rack face camera.face_photo:photo",
+    h.cable("@Rack face camera.face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin), image);
+    h.cable("@" + raster + ".phong_raster:" + std::to_string(raster_photo_pin) + " > @Rack face camera.face_photo:photo",
             "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 2 empty skip");
     h.cable("@Rack face camera.face_photo:print > @Rack photo album.photo_album:prints",
             "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty any");
-    if (patches)
+    if (photo.shots.size()>1)
         h.cable("@Rack face camera.face_photo:pose patch > @Rack photo album.photo_album:pose patch",
                 "bytes " + std::to_string(sizeof(PhotoPatch)) + " slots 4 empty any");
 
-    if (station && !station->screen_source.empty()) {
+    if (!station->screen_source.empty()) {
         const auto colon = station->screen_source.rfind(':');
         const auto dot = station->screen_source.rfind('.', colon);
         if (colon == std::string::npos || dot == std::string::npos)
@@ -1740,10 +1657,6 @@ void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
         head_stream(h, canvas, "Native readout", device_port(h, head_work_readout_port), -1, true, false, true);
         h.cable(station->screen_source + " > @Native readout packet.frame_tensor_packet:tensor in", image);
         h.cable("@Native readout packet.frame_tensor_packet:tensor out > @Native readout.tcp_byte_stream:send", image);
-    }
-    if (h.has("map_photo_state")) {
-        // Each board says one layer's state a turn. Every one of them counts, so they queue: a broadcast keeps only the last.
-        head_stream(h,canvas,"Native equipment pose",device_port(h,head_photo_pose_port),sizeof(PhotoVisualState),true,false,false,false,0,64);
     }
 }
 
@@ -1835,6 +1748,10 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
     }
     head_stream(h,canvas,"Native head pointer",device_port(h,head_pointer_port),sizeof(NodusShellPointer),true,false,true);
     lay_work_station(h, canvas);
+    if (h.has("map_photo_state")) {
+        // Each board says one layer's state a turn. Every one of them counts, so they queue: a broadcast keeps only the last.
+        head_stream(h,canvas,"Native equipment pose",device_port(h,head_photo_pose_port),sizeof(PhotoVisualState),true,false,false,false,0,64);
+    }
     // Where the player stands and looks, for the head's work view; the newest.
     if(auto walkers=h.lines_of("map_walk_board");!walkers.empty()) {
         const auto walker=word(walkers.front(),"walk board");
