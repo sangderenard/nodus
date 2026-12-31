@@ -54,13 +54,18 @@ inline float dot3(V a, V b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
 inline float sway(float x) { x = std::clamp(x, 0.f, 1.f); return x * x * (3 - 2 * x); }
 inline std::array<V, 2> across(V A) { const V side = unit_of(cross(A, std::fabs(A[2]) < .9f ? V{0, 0, 1} : V{1, 0, 0})); return {side, cross(A, side)}; }
 inline float ring_of(std::size_t n) { return std::clamp(float(n) * strand_wide / two_pi, .2f, .6f); }
+// Once it runs, most of them hang on the unit's own table, each at the contact of the table inside whose cable it was.
 inline std::vector<Held> held_by(const Reading& g, const Shape& shape, const Reading::Unit& group) {
     std::vector<Held> out;
-    const auto mine = [&](int t) { return std::find(group.tables.begin(), group.tables.end(), t) != group.tables.end(); };
+    const auto of = [&](int table, int contact) {
+        if (table != group.unit) return std::find(group.tables.begin(), group.tables.end(), table) != group.tables.end() ? table : -1;             // -1: outside; -2: the unit's own tie
+        const auto port = std::find_if(group.ports.begin(), group.ports.end(), [&](const auto& p) { return p.contact == contact; });
+        return port != group.ports.end() ? port->table : -2;
+    };
     for (const Path& e : g.paths) {
-        const bool away = mine(e.a);
-        if (away == mine(e.b) || e.a == group.unit || e.b == group.unit || out.size() >= 240) continue;
-        out.push_back({away, shape.nodes[std::size_t(shape.leaf[std::size_t(away ? e.a : e.b)])].p});
+        const int a = of(e.a, e.from), b = of(e.b, e.to);
+        if (a == -2 || b == -2 || (a < 0) == (b < 0) || out.size() >= 240) continue;
+        out.push_back({a >= 0, shape.nodes[std::size_t(shape.leaf[std::size_t(std::max(a, b))])].p});
     }
     return out;
 }

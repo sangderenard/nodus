@@ -51,10 +51,10 @@ const localAt=(g,p,lay)=>{ const k=g.kit, c=k&&k.local&&k.table>=0?p.canvases[k.
 // Tables one unit stands for, and the unit; and a kit's tables once another instance runs them: what gold bands mark.
 // Inside a shell nothing is banded, being asleep: the shell and its own cables are.
 const asleepOf=p=>{ if(p.asleep) return p.asleep; const s=new Set(); groupsOf(p).forEach(g=>{ if(g.shell){ g.tables.forEach(t=>s.add(t)); g.holders.forEach(t=>s.add(t)); } }); return p.asleep=s; };
-// Where a unit's cable goes through its shell: over the table whose cable it was. A contact with no table inside has none.
+// Where a unit's cable goes through its shell, or to its bud: over the table whose cable it was. A contact with no table inside has none.
 const SHELL_OFF=.1;
-function openingOf(p,lay,t,contact){ if(!p.openings){ p.openings=new Map(); groupsOf(p).forEach(g=>{ if(g.shell) g.ports.forEach(o=>p.openings.set(g.unit.key+'#'+o.contact,o)); }); }
-  const o=p.openings.get(t.key+'#'+contact), leaf=o&&lay.leaf.get(o.t.key); if(!leaf) return null; const c=(leaf.on||ORIGIN).c; return {leaf,out:o.out,p:leaf.p.map((v,d)=>c[d]+(v-c[d])*(1+SHELL_OFF))}; }
+function openingOf(p,lay,t,contact){ if(!p.openings){ p.openings=new Map(); groupsOf(p).forEach(g=>{ if(g.unit) g.ports.forEach(o=>p.openings.set(g.unit.key+'#'+o.contact,{...o,off:g.shell?SHELL_OFF:0})); }); }
+  const o=p.openings.get(t.key+'#'+contact), leaf=o&&lay.leaf.get(o.t.key); if(!leaf) return null; const c=(leaf.on||ORIGIN).c; return {leaf,out:o.out,p:leaf.p.map((v,d)=>c[d]+(v-c[d])*(1+o.off))}; }
 const fusionBands=p=>{ const marks=new Map();
   kitsOf(p).forEach(g=>{ if(g.kit.handed) g.tables.forEach(t=>marks.set(t,5)); });
   groupsOf(p).forEach(g=>{ if(g.unit){ marks.set(g.unit,1); if(!g.shell) g.tables.forEach(t=>marks.set(t,1)); } });
@@ -85,7 +85,9 @@ const fusingFor=s=>s<60?s+' s':Math.floor(s/60)+' min '+s%60+' s', fusingName=f=
 // round it, so none crosses another. They reach out while the bud draws in (way 2 to 3).
 const SOIL=.055, BALL=.15, SEAT=SOIL+.05+BALL, STRAND=.012, TENDRILS=240, REACH=[2.02,2.98], sway=x=>{ x=Math.max(0,Math.min(1,x)); return x*x*(3-2*x); };
 const dot3=(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2], across=A=>{ const side=unitOf(cross(A,Math.abs(A[2])<.9?[0,0,1]:[1,0,0])); return [side,cross(A,side)]; };
-const heldBy=(g,p,lay)=>{ const mine=new Set(g.tables); return pathsOf(p).filter(e=>mine.has(e.a)!==mine.has(e.b)&&e.a!==g.unit&&e.b!==g.unit&&lay.leaf.has((mine.has(e.a)?e.a:e.b).key)).slice(0,TENDRILS).map(e=>({away:mine.has(e.a),p:lay.leaf.get((mine.has(e.a)?e.a:e.b).key).p})); };
+// Once it runs, most of them hang on the unit's own table, each at the contact of the table inside whose cable it was.
+const heldBy=(g,p,lay)=>{ const mine=new Set(g.tables), port=new Map(g.ports.map(o=>[o.contact,o.t])), of=(t,c)=>t===g.unit?port.get(c):mine.has(t)?t:undefined, out=[];
+  for(const e of pathsOf(p)){ if(e.a===g.unit&&!port.has(e.ca)||e.b===g.unit&&!port.has(e.cb)) continue; const a=of(e.a,e.ca), b=of(e.b,e.cb), leaf=!a!==!b&&lay.leaf.get((a||b).key); if(leaf&&out.length<TENDRILS) out.push({away:!!a,p:leaf.p}); } return out; };
 const ringOf=n=>Math.max(.2,Math.min(.6,n*STRAND/(2*Math.PI)));
 function tendrilsOf(held,ball,A){ const [side,up]=across(A), n=held.length, R=ringOf(n), seat=plus(ball.c,A,ball.r*(1+SEAT)), way=q=>plus(side.map(v=>v*Math.cos(q)),up,Math.sin(q));
   const out=held.map(e=>{ const f=plus(e.p,ball.c,-1), d=len(f)>1e-4?unitOf(f):A; return {...e,far:Math.acos(Math.max(-1,Math.min(1,dot3(d,A)))),q:Math.atan2(dot3(d,up),dot3(d,side))}; }).sort((a,b)=>a.q-b.q);

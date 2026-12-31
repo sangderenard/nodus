@@ -470,13 +470,13 @@ struct Shape {
         else put(root, deep, -1.5707963f, 4.7123890f, -band, band);
         place_stacks(own.empty() ? std::vector<int>{root} : own);
         place_nuclei();
-        // A unit's cable runs from the opening in its shell; one from a sleeping table elsewhere from where that is drawn.
+        // A unit's cable runs from the opening in its shell, or from over the table in its bud whose cable it was; one from a sleeping table elsewhere from where that is drawn.
         const auto asleep = g.asleep();
-        std::map<std::pair<int, int>, int> open;
-        for (const auto& u : g.groups) if (u.shell) for (const auto& p : u.ports) open[{u.unit, p.contact}] = p.table;
+        std::map<std::pair<int, int>, std::pair<int, bool>> open;
+        for (const auto& u : g.groups) if (u.unit >= 0) for (const auto& p : u.ports) open[{u.unit, p.contact}] = {p.table, u.shell};
         const auto end = [&](int table, int contact, bool within) {
             const int at = leaf[std::size_t(table)];
-            if (const auto o = open.find({table, contact}); o != open.end()) { Node x = nodes[std::size_t(leaf[std::size_t(o->second)])]; x.p = opening(o->second); return add(x); }
+            if (const auto o = open.find({table, contact}); o != open.end()) { const auto [inside, shell] = o->second; Node x = nodes[std::size_t(leaf[std::size_t(inside)])]; if (shell) x.p = opening(inside); return add(x); }
             if (!asleep[std::size_t(table)] || within) return at;
             Node x = nodes[std::size_t(at)];
             x.p = inward(x, 1);

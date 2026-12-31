@@ -19,12 +19,19 @@ int main(int argc, char**) {
     cable(20, 4);                                                 // the unit's own: its table has a tie of its own
     Reading::Unit unit;
     unit.tables = {3, 4, 5, 6}; unit.unit = 20;
+    cable(9, 20); unit.ports.push_back({g.paths.back().to, 5, false});    // and two it took over from the tables inside
+    cable(20, 11); unit.ports.push_back({g.paths.back().from, 3, true});
     g.groups = {unit};
     const Shape shape(g);
     const auto inside = [&](int t) { return t >= 3 && t <= 6; };
     std::vector<int> into, away;                                  // the tables inside, one a cable
     for (const auto& p : g.paths) if (inside(p.a) != inside(p.b) && p.a != 20 && p.b != 20) (inside(p.a) ? away : into).push_back(inside(p.a) ? p.a : p.b);
+    into.push_back(5); away.push_back(3);
     assert(into.size() >= 2 && away.size() >= 2);
+    for (std::size_t k = g.paths.size() - 2; k < g.paths.size(); ++k) {   // each of those is drawn to the table it was of, not to the unit's
+        const V at = shape.nodes[std::size_t(shape.leaf[k == g.paths.size() - 2 ? 5 : 3])].p, end = k == g.paths.size() - 2 ? shape.curves[k].back() : shape.curves[k].front();
+        assert(std::hypot(at[0] - end[0], at[1] - end[1], at[2] - end[2]) < 1e-4f);
+    }
     const auto buds = buds_of(g, shape);
     assert(buds.size() == 1 && buds[0].unit && !buds[0].shell);
     const Bud& bud = buds[0];
