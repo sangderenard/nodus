@@ -898,7 +898,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_player_journeys", "map_retain_player_inventory", "map_inventory_board", "map_player_seat_board",
         "map_player_rack", "map_player_permission",
         "map_object_class", "map_object", "map_object_store", "map_unit",
-        "inventory_part", "inventory_portable", "inventory_game_item",
+        "inventory_part", "inventory_portable", "inventory_worn", "map_item_release", "inventory_game_item",
         "inventory_chassis", "inventory_chassis_poses", "inventory_service", "inventory_fixed_service",
         "map_wired_head", "map_wired_hand_lead", "map_hidden_pose", "map_blank_service_rack", "map_blank_power", "map_developer_item", "map_developer_catalogue", "map_developer_slot", "map_stock_pile", "map_blank_rack_line", "panel_screen", "map_bench", "map_phosphor", "map_bench_scalar", "map_face_photo", "map_rack_photo", "map_photo_base", "map_photo_key", "map_photo_state", "map_bnc_stock", "map_bnc_jack", "map_bnc_mesh", "map_bench_factory_power",
     };

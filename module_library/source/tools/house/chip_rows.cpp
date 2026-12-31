@@ -22,8 +22,8 @@ Doubles doubles_of(const ToolStackContext& context,const std::string& name) {
     auto* data=static_cast<double*>(context.object->field(context.object->host,name.c_str(),&count,&storage));
     return data && storage && std::string_view(storage)=="float64" ? Doubles{data,std::size_t(count)} : Doubles{};
 }
-// The numbers of an F64 tensor, whatever its shape. The handle is used up.
-std::optional<std::vector<double>> take(std::uint64_t handle) {
+// The numbers of an F64 tensor, whatever its shape, or where `whole` those of an I64 one too. The handle is used up.
+std::optional<std::vector<double>> take(std::uint64_t handle,bool whole=false) {
     NodusTensorDesc desc{};
     std::optional<std::vector<double>> out;
     if (nodus_tensor_describe(handle,&desc)==NODUS_OK && desc.dtype==NODUS_DTYPE_F64) {
@@ -32,11 +32,15 @@ std::optional<std::vector<double>> take(std::uint64_t handle) {
         out.emplace(std::size_t(count));
         const auto bytes=std::int64_t(count*sizeof(double));
         if (nodus_tensor_read(handle,0,out->data(),bytes)!=bytes) out.reset();
+    } else if (whole && desc.dtype==NODUS_DTYPE_I64 && desc.rank==1) {
+        std::vector<std::int64_t> numbers(std::size_t(desc.shape[0]));
+        const auto bytes=std::int64_t(numbers.size()*sizeof(std::int64_t));
+        if (nodus_tensor_read(handle,0,numbers.data(),bytes)==bytes) out.emplace(numbers.begin(),numbers.end());
     }
     nodus_tensor_destroy(handle);
     return out;
 }
-std::optional<std::vector<double>> newest(const ToolRowPortAccess& port,std::int32_t pin) {
+std::optional<std::vector<double>> newest(const ToolRowPortAccess& port,std::int32_t pin,bool whole=false) {
     std::uint64_t last{};
     std::size_t bytes{};
     for (std::uint64_t handle{};port.consume(port.host,pin,&handle,sizeof(handle),&bytes);) {
@@ -44,7 +48,7 @@ std::optional<std::vector<double>> newest(const ToolRowPortAccess& port,std::int
         if (last) nodus_tensor_destroy(last);
         last=handle;
     }
-    return last ? take(last) : std::nullopt;
+    return last ? take(last,whole) : std::nullopt;
 }
 template <class T> void send(const ToolRowPortAccess& port,std::int32_t pin,int dtype,const std::vector<T>& values) {
     if (!port.can_publish(port.host,pin,1)) return;
@@ -104,9 +108,9 @@ public:
                 if (port.can_publish(port.host,pin,1)) port.publish(port.host,pin,message.data(),message.size());
             } else if (s_.out) send(port,pin,NODUS_DTYPE_F64,std::vector<double>(field.data,field.data+field.count));
             else {
-                const auto values=newest(port,pin);
-                const bool came=values && values->size()==field.count;
-                if (came) std::ranges::copy(*values,field.data);
+                const auto values=newest(port,pin,s_.skip!=0);
+                const bool came=values && (s_.skip ? values->size()>=s_.skip+field.count : values->size()==field.count);
+                if (came) std::copy_n(values->begin()+s_.skip,field.count,field.data);
                 if (const auto told=doubles_of(context,s_.fields[std::size_t(pin)]+"_came");told.count) told.data[0]=came;
             }
         }
