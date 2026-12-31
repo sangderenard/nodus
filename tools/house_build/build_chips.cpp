@@ -3,7 +3,8 @@
 //
 // Declarations read:
 //   map_chip_timing  "<timing card table>"                         the standard card's product (build_timing.cpp)
-//   map_chip_machine "<unit>" "<board>" "<program>"                the unit as placed, its table's name, its program's file
+//   map_chip_machine "<unit>" "<board>" "<program>"                the unit as placed, its table's name, its program's file;
+//                    if the unit is a machine capsule, the board is named under the unit and sits on its canvas
 //   map_rack_strip   "<strip>" "<board>" ...                       a rack's power strip on the floor outlet, and the boards plugged into it
 //   map_chip_cable   "<board>" "<port>" "<board>" "<port>" <kind>  kind newest: a reader behind gets only the newest;
 //                    every: each one; packet:<bytes> the newest plain message; queue:<bytes> each one; poses: the walker's pose edits. A board may also be "walker", "raster", "inventory" or "trigger"
@@ -159,6 +160,8 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
     }
     if (!passive && (timing.empty() || !(crystal > 0.))) throw std::runtime_error(board + ": no timing card or fitted crystal");
     const auto photos = board_photos(h, board, [&](const std::string& field) { return widths.contains(field) && widths.at(field) == 1; });
+    const auto controls = chip_controls(h);
+    const bool operated = std::ranges::any_of(controls, [&](const auto& entry) { return entry.second.board == board; });
     const int table = h.table(canvas, board);
     if (passive) {      // nothing switches it: its fields are set on its first turn, and its time is the tick's
         constexpr double started = 1.;
@@ -167,6 +170,7 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
         h.flow(canvas, table, "flow_if", "started", 0);
         h.row(canvas, table, "field_init", saved(bios));
         h.flow(canvas, table, "flow_end");
+        if (operated) h.row(canvas, table, "board_controls", saved(photos));
     } else {
     h.table_class(canvas, table, timed_class(h, timing, std::string("nodus.table-class.v1\nclass ChipMachine\n") + kPowerBoardFields + fields));
     // Its rack's battery is on the switch's line side, so the switch is the only thing that turns it off.
@@ -299,7 +303,7 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
             for (const char* port : {"in occupant_eye", "in world", "in floor", "in levels", "in geometry", "in sheet", "out picture"}) out.ports[port] = {row, pin++};
         } else throw std::runtime_error(board + ": a chip program has no step " + key);
     }
-    if (passive && !photos.states.empty()) h.row(canvas, table, "board_controls", saved(photos));
+    if (passive && !operated && !photos.states.empty()) h.row(canvas, table, "board_controls", saved(photos));
     if (own_thread) h.own_clocks.push_back(board);
     return out;
 }
@@ -310,13 +314,16 @@ static_assert(!desk_input("moved prats"));
 
 void build_chip_machines(HouseBuild& h) {
     if (!h.has("map_chip_machine")) return;
-    auto* canvas = h.machine(h.top, "Chip machines");
+    NodusHeadlessGraph* shared = nullptr;
     std::map<std::string, Laid> boards;
     for (auto& line : h.lines_of("map_chip_machine")) {
         std::string unit, board, program;
         if (!(line >> std::quoted(unit) >> std::quoted(board) >> std::quoted(program)) || boards.contains(board))
             throw std::runtime_error("Invalid chip machine " + unit);
-        boards.emplace(board, lay_program(h, canvas, board, program));
+        const bool fitted = std::ranges::find(h.machine_capsules, unit) != h.machine_capsules.end();
+        if (fitted && !board.starts_with(unit + "/")) throw std::runtime_error("A fitted chip needs a board named under " + unit);
+        if (!fitted && !shared) shared = h.machine(h.top, "Chip machines");
+        boards.emplace(board, lay_program(h, fitted ? h.place_parent(board) : shared, board, program));
     }
     std::string walker;
     for (auto& line : h.lines_of("map_walk_board")) line >> std::quoted(walker);
@@ -332,6 +339,8 @@ void build_chip_machines(HouseBuild& h) {
         line >> std::quoted(strip);
         for (std::string board; line >> std::quoted(board);) plugged.push_back(board);
         if (strip.empty() || plugged.empty() || mains.empty()) throw std::runtime_error("Invalid rack strip " + strip);
+        if (!shared) shared = h.machine(h.top, "Chip machines");
+        auto* canvas = shared;
         const int table = h.table(canvas, strip);
         h.row(canvas, table, "power_switch", switch_settings(true));
         if (!nodus_headless_set_module_empty_input(canvas, table, 1)) throw std::runtime_error("Cannot clock " + strip);
