@@ -961,14 +961,17 @@ public:
 
     // One published slot's bytes, read the way pop() reads them.
     bool read_slot_bytes(size_t slot, void* out, size_t bytes) const {
-        if (impl->backend) {
-            const gp_mem_backend_vtable_t* vt = gp_mem_backend_get_vtable(impl->backend);
-            if (vt && vt->copy_from_backend) return vt->copy_from_backend(impl->backend, slot * bytes, out, bytes);
+        const auto storage = impl->storage_handle;
+        if (!storage) return false;
+        const size_t offset = slot * impl->stride * impl->elem_size;
+        const auto* vt = gp_mem_backend_get_vtable(storage);
+        if (vt && vt->copy_from_backend) {
+            return vt->copy_from_backend(storage, offset, out, bytes);
         }
-        void* m = gp_mem_backend_map_or_null(impl->storage_handle);
+        const void* m = gp_mem_backend_map_or_null(storage);
         if (!m) return false;
-        std::memcpy(out, reinterpret_cast<const uint8_t*>(m) + slot * bytes, bytes);
-        gp_mem_backend_unmap(impl->storage_handle);
+        std::memcpy(out, static_cast<const uint8_t*>(m) + offset, bytes);
+        gp_mem_backend_unmap(storage);
         return true;
     }
 
@@ -1354,21 +1357,9 @@ public:
         if (observed != (rseq + 1)) return false;
 
         // Read pointer bytes from the slot's storage and return as opaque pointer.
-        size_t bytes = impl->stride * impl->elem_size;
+        const size_t bytes = std::min(sizeof(void*), impl->stride * impl->elem_size);
         void* p = nullptr;
-        gp_mem_backend_handle_t shr = impl->storage_handle;
-        if (!shr) return false;
-        const gp_mem_backend_vtable_t* shr_vt = gp_mem_backend_get_vtable(shr);
-        size_t rbytes = std::min<size_t>(sizeof(void*), bytes);
-        if (shr_vt && shr_vt->copy_from_backend) {
-            size_t roff = slot * bytes;
-            if (!shr_vt->copy_from_backend(shr, roff, &p, rbytes)) return false;
-        } else {
-            void* m = gp_mem_backend_map_or_null(shr);
-            if (!m) return false;
-            std::memcpy(&p, reinterpret_cast<uint8_t*>(m) + slot * impl->stride * impl->elem_size, rbytes);
-            gp_mem_backend_unmap(shr);
-        }
+        if (!read_slot_bytes(slot, &p, bytes)) return false;
         *out_ptr = p;
         r->seq.store(rseq + 1, std::memory_order_relaxed);
         note_activity(rseq + 1, impl->last_read_seq, impl->last_read_region, impl->read_friction, impl->read_phase);
@@ -1390,27 +1381,9 @@ public:
         uint64_t observed = impl->slot_seq[slot].load(std::memory_order_acquire);
         if (observed != (rseq + 1)) return false;
 
-        size_t bytes = impl->stride * impl->elem_size;
+        const size_t bytes = std::min(sizeof(void*), impl->stride * impl->elem_size);
         void* p = nullptr;
-        if (impl->backend) {
-            const gp_mem_backend_vtable_t* vt = gp_mem_backend_get_vtable(impl->backend);
-            if (vt && vt->copy_from_backend) {
-                size_t offset = slot * bytes;
-                void* tmp = nullptr;
-                if (!vt->copy_from_backend(impl->backend, offset, &tmp, std::min<size_t>(sizeof(void*), bytes))) return false;
-                p = tmp;
-            } else {
-                void* m = gp_mem_backend_map_or_null(impl->storage_handle);
-                if (!m) return false;
-                std::memcpy(&p, reinterpret_cast<uint8_t*>(m) + slot * impl->stride * impl->elem_size, std::min<size_t>(sizeof(void*), bytes));
-                gp_mem_backend_unmap(impl->storage_handle);
-            }
-            } else {
-                void* m = gp_mem_backend_map_or_null(impl->storage_handle);
-                if (!m) return false;
-                std::memcpy(&p, reinterpret_cast<uint8_t*>(m) + slot * impl->stride * impl->elem_size, std::min<size_t>(sizeof(void*), bytes));
-                gp_mem_backend_unmap(impl->storage_handle);
-            }
+        if (!read_slot_bytes(slot, &p, bytes)) return false;
         *out_ptr = p;
         return true;
     }
@@ -1451,26 +1424,8 @@ public:
         uint64_t observed = impl->slot_seq[slot].load(std::memory_order_acquire);
         if (observed != (rseq + 1)) return false;
 
-        size_t bytes = impl->stride * impl->elem_size;
-        if (impl->backend) {
-            const gp_mem_backend_vtable_t* vt = gp_mem_backend_get_vtable(impl->backend);
-            if (vt && vt->copy_from_backend) {
-                size_t offset = slot * bytes;
-                if (!vt->copy_from_backend(impl->backend, offset, out_sample_bytes, bytes)) return false;
-            } else {
-                void* m = gp_mem_backend_map_or_null(impl->storage_handle);
-                if (!m) return false;
-                uint8_t* src = reinterpret_cast<uint8_t*>(m) + slot * impl->stride * impl->elem_size;
-                std::memcpy(out_sample_bytes, src, bytes);
-                gp_mem_backend_unmap(impl->storage_handle);
-            }
-        } else {
-            void* m = gp_mem_backend_map_or_null(impl->storage_handle);
-            if (!m) return false;
-            uint8_t* src = reinterpret_cast<uint8_t*>(m) + slot * impl->stride * impl->elem_size;
-            std::memcpy(out_sample_bytes, src, bytes);
-            gp_mem_backend_unmap(impl->storage_handle);
-        }
+        const size_t bytes = impl->stride * impl->elem_size;
+        if (!read_slot_bytes(slot, out_sample_bytes, bytes)) return false;
         r->seq.store(rseq + 1, std::memory_order_relaxed);
         note_activity(rseq + 1, impl->last_read_seq, impl->last_read_region, impl->read_friction, impl->read_phase);
         impl->cv.notify_all();
@@ -1523,26 +1478,8 @@ public:
         uint64_t observed = impl->slot_seq[slot].load(std::memory_order_acquire);
         if (observed != (rseq + 1)) return false;
 
-        size_t bytes = impl->stride * impl->elem_size;
-        if (impl->backend) {
-            const gp_mem_backend_vtable_t* vt = gp_mem_backend_get_vtable(impl->backend);
-            if (vt && vt->copy_from_backend) {
-                size_t offset = slot * bytes;
-                if (!vt->copy_from_backend(impl->backend, offset, out_sample_bytes, bytes)) return false;
-            } else {
-                void* m = gp_mem_backend_map_or_null(impl->storage_handle);
-                if (!m) return false;
-                uint8_t* src = reinterpret_cast<uint8_t*>(m) + slot * impl->stride * impl->elem_size;
-                std::memcpy(out_sample_bytes, src, bytes);
-                gp_mem_backend_unmap(impl->storage_handle);
-            }
-        } else {
-            void* m = gp_mem_backend_map_or_null(impl->storage_handle);
-            if (!m) return false;
-            uint8_t* src = reinterpret_cast<uint8_t*>(m) + slot * impl->stride * impl->elem_size;
-            std::memcpy(out_sample_bytes, src, bytes);
-            gp_mem_backend_unmap(impl->storage_handle);
-        }
+        const size_t bytes = impl->stride * impl->elem_size;
+        if (!read_slot_bytes(slot, out_sample_bytes, bytes)) return false;
         // Note: do NOT advance r->seq and do NOT call note_activity / notify.
         out_written_bytes = impl->stride * impl->elem_size;
         return true;
