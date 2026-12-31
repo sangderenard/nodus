@@ -273,6 +273,11 @@ Scene read_scene(const HouseBuild& h) {
             int pose{};
             if (!(row >> pose) || pose <= 0) throw std::runtime_error("Invalid excavation spoil tile");
             soil_poses.emplace_back(pose, studio::machines::pose_hidden());
+        } else if (key == "map_hidden_pose") {
+            // A part that starts unseen and not solid: a machine nobody has placed yet, a lamp its law has not lit.
+            int pose{};
+            if (!(row >> pose) || pose <= 0) throw std::runtime_error("Invalid hidden pose");
+            soil_poses.emplace_back(pose, studio::machines::pose_hidden());
         } else if (key == "map_avatar_pose") {
             int slot{},pose{};
             if(!(row>>slot>>pose) || slot<0 || pose<=0)throw std::runtime_error("Invalid avatar body pose");
@@ -336,6 +341,11 @@ Scene read_scene(const HouseBuild& h) {
         }
         // every other scene line belongs to another machine
     }
+    // The picture counts its own moving parts, the lighting desk's knobs after the level's, and takes no shorter table.
+    if (std::ifstream picture((h.render_package.empty() ? h.package : h.render_package) / "studio-property.sdl.txt"); picture)
+        for (std::string line; std::getline(picture, line);)
+            if (std::size_t count{}; line.starts_with("poses ") && std::istringstream(line.substr(6)) >> count && count > state.poses.size())
+                state.poses.resize(count, identity);
     if (track_rows || state.poses.empty() || state.surfaces.empty() || !camera || !(fov > 0 && fov < 180) ||
         !(state.move_speed > 0) || !(scene.settings.authored_eye > 0) || scene.dll.empty() || scene.entry.empty())
         throw std::runtime_error("Incomplete walker declarations in the property scene");
@@ -438,6 +448,11 @@ void lay_walker(HouseBuild& h) {
     }
     settings.player_journeys=h.has("map_player_journeys");
     settings.player_service=settings.player_journeys && h.has("inventory_fixed_service");
+    // A machine that claims a space of its own (house/confine_claim.h) is heard by the walker that has the pins for it.
+    for (auto& line:h.lines_of("map_chip_cable")) {
+        std::string from,out,to;
+        settings.confines=settings.confines || (line>>std::quoted(from)>>std::quoted(out)>>std::quoted(to) && to=="walker");
+    }
     const bool browser_actors = !browser_source.empty() && h.has("map_avatar_pose") && h.has("map_joystick_reader");
     settings.keyed_live_actors = (browser_actors || settings.player_journeys) &&
         h.has("map_occupancy") && h.pather_installed();
@@ -632,12 +647,19 @@ void lay_walker(HouseBuild& h) {
     if (settings.controller) boundary_out(canvas, "walk_ai_receipt", t, port(row, Tool::ai_receipt_pin), fifo(sizeof(Tool::Receipt), 4, 4));
     boundary_out(canvas, "walk_state", t, port(row, Tool::state_pin), tensor_fifo(2, 2));
     boundary_in(canvas, "walk_edit", t, port(row, Tool::edit_pin), fifo(sizeof(Tool::Edit), 256));
-    boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
+    // A level whose own machine takes the other players' commands (map_chip_cable) has their one cable go there.
+    bool commands_taken = false;
+    for (auto& line : h.lines_of("map_chip_cable")) {
+        std::string from, out;
+        commands_taken |= bool(line >> std::quoted(from) >> std::quoted(out)) && from == "walker" && out == "player commands";
+    }
+    if (!commands_taken)
+        boundary_out(canvas, "walk_player", t, port(row, Tool::player_pin), fifo(sizeof(Tool::PlayerCommand), 256));
     if (!settings.driven.empty())
         boundary_in(canvas, "curtain_seat", t, port(row, 10), fifo(sizeof(Tool::CurtainSeat), 64));
     if (h.has("map_go_to")) {
         // The connector is only the carrier's boundary traces. The same powered walker owns every contact.
-        const int legacy_contacts = contacts - (settings.player_journeys ? 2 : 0) - settings.player_service;
+        const int legacy_contacts = contacts - (settings.player_journeys ? 2 : 0) - settings.player_service - 3 * settings.confines;
         const int fps = legacy_contacts - 3;
         boundary_out(canvas, "fps_position", t, port(row, fps), fifo(sizeof(navigation::Position), 1, 1));
         boundary_in(canvas, "fps_route", t, port(row, fps + 1), tensor_fifo(1, 0));
@@ -708,7 +730,7 @@ void lay_walker(HouseBuild& h) {
         if(nav.player_journeys) {
             h.cable("@"+card+".pather:player journey route > @"+walk_board+".walk_collide:player journey route",
                     "bytes 8 slots 4 type abstract-tensor empty skip");
-            boundary_out(canvas,"player_journey_result",t,port(row,contacts-1-settings.player_service),
+            boundary_out(canvas,"player_journey_result",t,port(row,contacts-1-settings.player_service-3*settings.confines),
                          fifo(sizeof(navigation::PlayerJourneyResult),8));
         }
         if (!nodus_headless_set_module_empty_input(canvas,pt,1)) throw std::runtime_error("Cannot clock PATHER");

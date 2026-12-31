@@ -182,7 +182,13 @@ enum class Op : uint32_t {
     // name this instance gives that one. b = 0: value = the number of an order not sent yet and the text after it, or 0.
     // b = 1: tag = the order's number, data = that one's whole answer. value 1.
     PeerPolicy = 33,
+    // Replace an input's known normal connection with a physical cable.
+    // module and row identify the output contact, a and b the input contact.
+    // data names the socket's normal source and, when present, the outlet's
+    // idle terminator. text is the new cable's medium, value its edge index.
+    PatchInput = 34,
 };
+struct PatchNormal { int32_t module, contact, terminator = -1, terminator_contact = -1; };
 // In table requests, module -1 is the table whose edge carried the request to the hook port: a row asks about its own
 // table without knowing its index. A TimingSnapshot request is independent of this field.
 

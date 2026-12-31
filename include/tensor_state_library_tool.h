@@ -466,6 +466,9 @@ private:
     void pass_over_locked(const WorkPacket& packet,std::uint64_t target);
     // (target, program): orders in a row cut there for the budget, and orders in a row that went to another worker.
     std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t> cut_since_,passed_;
+    // (target, program) of batches: the level its last answer ran at, and those whose look has not yet had its answer.
+    std::map<std::pair<std::uint64_t,std::uint64_t>,std::uint64_t> ran_at_;
+    std::set<std::pair<std::uint64_t,std::uint64_t>> again_;
     std::map<std::uint64_t,std::uint32_t> lean_;         // target -> per mille, where it is not 1000
     // (target, program): that worker answered that it has not the level an order was cut to, so it is sent this program whole.
     std::set<std::pair<std::uint64_t,std::uint64_t>> whole_only_;

@@ -51,9 +51,43 @@ public:
         for (std::uint64_t told = 0; take(in_belongings, told);) receive(told);
         NodusShellInputV2 input{};
         while (can(out_input) && take(in_input, input)) {
-            if (held(input, key_i) && !held(before_, key_i)) { open_ = !open_; if (open_) begin(); }
-            else if (open_) hand(input);
+            const auto pressed = [&](int key) { return held(input,key) && !held(before_,key); };
+            const bool has_catalogue = s_.live_catalogue || !s_.developer_catalogue.empty();
+            const bool save_keys = has_catalogue &&
+                (held(input,signals::key_lctrl) || held(input,signals::key_rctrl)) && held(input,signals::key_s);
+            if (has_catalogue) {
+                if (save_keys && pressed(signals::key_s)) ask(inventory_save,0);
+                else if (!open_ && pressed(key_g)) ask(inventory_drop,0);
+            }
+            if (has_catalogue && pressed(key_f8)) {
+                developer_ = !developer_;
+                open_ = developer_;
+                if (open_) {
+                    if (s_.live_catalogue) {
+                        catalogue_.clear(); catalogue_known_ = false; catalogue_page_ = 0;
+                        ask(inventory_catalogue,0);
+                    }
+                    begin();
+                }
+            } else if (pressed(key_i)) {
+                developer_ = false;
+                open_ = !open_;
+                if (open_) begin();
+            } else if (developer_) {
+                if (catalogue_page_ && pressed(key_left)) { --catalogue_page_; dirty_ = true; }
+                if ((catalogue_page_+1)*catalogue_page_size < catalogue_size() && pressed(key_right)) {
+                    ++catalogue_page_; dirty_ = true;
+                }
+                const auto first = catalogue_page_*catalogue_page_size;
+                for (std::size_t i=0; i<catalogue_page_size && first+i<catalogue_size(); ++i)
+                    if (pressed(30 + int(i))) {
+                        ask(inventory_spawn,s_.live_catalogue ? catalogue_[first+i].first : std::int64_t(first+i));
+                        developer_ = open_ = false;
+                        break;
+                    }
+            } else if (open_) hand(input);
             before_ = input;
+            if (save_keys) input.devices.keys[0] &= ~(std::uint64_t{1} << signals::key_s);
             if (!open_) put(out_input, input);
         }
         double turned = 0;
@@ -75,20 +109,43 @@ public:
 
 private:
     static constexpr int key_i = 12;                  // USB usage, as the other keys (machine_signals.h)
+    static constexpr int key_g = 10, key_f8 = 65;
+    static constexpr int key_right = 79, key_left = 80;
+    static constexpr std::size_t catalogue_page_size = 9;
     static constexpr int bar = 34;
 
     template<class T> bool take(int pin, T& v) { std::size_t n = 0; return port_->consume(port_->host, pin, &v, sizeof(v), &n) && n == sizeof(v); }
     template<class T> bool put(int pin, const T& v) { return can(pin) && port_->publish(port_->host, pin, &v, sizeof(v)) != 0; }
     bool can(int pin) const { return port_->can_publish(port_->host, pin, 1) != 0; }
     static bool held(const NodusShellInputV2& i, int code) { return ((i.devices.keys[code >> 6] >> (code & 63)) & 1u) != 0; }
+    void ask(std::int64_t action, std::int64_t target) { asked_.push_back({0,s_.actor-1,action,target}); }
 
     void begin() { let_go_ = dirty_ = true; x_ = width_ / 2.; y_ = height_ / 2.; scroll_ = 0; point(); }
     void learn(std::vector<CarriedKind> kinds) { if (kinds != kinds_) { kinds_ = std::move(kinds); fit_ = true; } dirty_ = true; }
+    std::size_t catalogue_size() const { return s_.live_catalogue ? catalogue_.size() : s_.developer_catalogue.size(); }
+    void learn_catalogue(const std::vector<std::int64_t>& packet) {
+        if (packet.size() < 2) return;
+        std::vector<std::pair<std::int64_t,std::string>> entries;
+        for (std::size_t at=2; at<packet.size();) {
+            if (packet.size()-at < 2) return;
+            const auto target = packet[at++], length = packet[at++];
+            if (target < 0 || length < 1 || length > 400 || std::uint64_t(length) > packet.size()-at) return;
+            auto& title = entries.emplace_back(target,std::string{}).second;
+            for (int i=0; i<length; ++i) title.push_back(char(packet[at++]));
+        }
+        catalogue_ = std::move(entries);
+        catalogue_unavailable_ = packet[1] != 0;
+        catalogue_known_ = dirty_ = true;
+        if (catalogue_page_*catalogue_page_size >= catalogue_.size()) catalogue_page_ = 0;
+    }
     void receive(std::uint64_t told) {
         NodusTensorDesc d{};
         if (nodus_tensor_describe(told, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_I64 && d.rank == 1) {
             std::vector<std::int64_t> v(std::size_t(d.shape[0]));
-            if (nodus_tensor_read(told, 0, v.data(), v.size() * 8) == std::int64_t(v.size() * 8)) { known_ = true; learn(carried_kinds(v, s_.actor)); }
+            if (nodus_tensor_read(told, 0, v.data(), v.size() * 8) == std::int64_t(v.size() * 8)) {
+                if (!v.empty() && v.front() == inventory_catalogue_packet) learn_catalogue(v);
+                else { known_ = true; learn(carried_kinds(v, s_.actor)); }
+            }
         }
         nodus_tensor_destroy(told);
     }
@@ -155,6 +212,22 @@ private:
         if (fit_) lay_out();
         PixelCanvas c(wide_, high_);
         c.clear(ground);
+        if (developer_) {
+            c.text(14,12,"Developer placement",2,gold);
+            const auto first = catalogue_page_*catalogue_page_size;
+            c.text(14,36,s_.live_catalogue && !catalogue_known_ ? "Loading object catalogue..." :
+                         catalogue_unavailable_ ? "Meowdoku permissions are unavailable." :
+                         catalogue_size() == 0 ? "No approved objects for this map and account." :
+                         "Pick an item to place on the floor ahead.",1,pale);
+            for (std::size_t i=0; i<catalogue_page_size && first+i<catalogue_size(); ++i) {
+                const auto& title = s_.live_catalogue ? catalogue_[first+i].second : s_.developer_catalogue[first+i];
+                c.text(14,float(63+24*i),std::to_string(i+1) + "  " + title,2,pale);
+            }
+            c.text(14,float(high_-22),catalogue_size() > catalogue_page_size ?
+                   "Left / Right changes page   F8 closes" : "F8 closes   Ctrl+S saves the map",1,gold);
+            dirty_ = false;
+            return c.frame();
+        }
         const int from = int(std::lround(scroll_)), at = left();
         for (int y = 0; y < page_.height - from && bar + y < high_; ++y)
             std::copy_n(&page_.rgba[std::size_t(from + y) * std::size_t(page_.width) * 4], std::size_t(page_.width) * 4,
@@ -179,12 +252,15 @@ private:
     static constexpr PixelColor ground{11, 16, 19, 255}, tile{29, 42, 50, 255}, gold{230, 186, 115, 255}, pale{214, 226, 224, 255}, dark{16, 22, 27, 255};
     HotbarSettings s_;
     const ToolRowPortAccess* port_{};
-    bool open_{}, dirty_{}, fit_{true}, let_go_{}, tell_{}, known_{};
+    bool open_{}, developer_{}, dirty_{}, fit_{true}, let_go_{}, tell_{}, known_{};
     int width_{1280}, height_{720}, wide_{1280}, high_{720}, columns_{}, cell_w_{1}, cell_h_{1}, hover_{-1};
     double x_{}, y_{}, scroll_{};
     std::uint64_t frame_{};
     NodusShellInputV2 before_{};
     std::vector<CarriedKind> kinds_;
+    std::vector<std::pair<std::int64_t,std::string>> catalogue_;
+    std::size_t catalogue_page_{};
+    bool catalogue_known_{}, catalogue_unavailable_{};
     std::vector<InventoryOrder> asked_;
     PixelCanvas page_;
 };

@@ -759,7 +759,7 @@ bool TensorStateLibraryTool::configure_laws(std::vector<Law> laws,std::uint32_t 
     }
     std::lock_guard lock(cycle_mutex_);
     laws_=std::move(named);law_at_once_=at_once;law_patience_ms_=patience_ms;
-    law_timings_.clear();whole_only_.clear();cut_since_.clear();passed_.clear();
+    law_timings_.clear();whole_only_.clear();cut_since_.clear();passed_.clear();ran_at_.clear();again_.clear();
     std::erase_if(level_now_,[&](const auto& entry){return entry.first && !has_levels_locked(entry.first);});
     std::erase_if(budget_ns_,[&](const auto& entry){return entry.first && !has_levels_locked(entry.first);});
     return true;
@@ -890,7 +890,8 @@ void TensorStateLibraryTool::budget_level_locked(const WorkPacket& packet,std::u
 // What is measured only by sending work grows old where no work goes. Once `look_again_` orders in a row have passed over
 // a worker, the next one goes to it; once as many in a row have been cut for the budget at a worker, the next one leaves
 // it one level less cut. The answer replaces what was known there, so one look is enough to
-// change the choice, and a worker that is still slow costs one order in so many. `least` is the level the Level number
+// change the choice, and a worker that is still slow costs one order in so many. Where the first run at a level says
+// nothing of it (fill_and_settle_locked), the look goes on until a run that does has come back. `least` is the level the Level number
 // alone gives: a look never undoes that. 0 never looks.
 bool TensorStateLibraryTool::look_again_locked(const WorkPacket& packet,std::uint64_t least,std::uint64_t& level,std::uint64_t& target) const {
     if(!look_again_ || !target)return false;
@@ -900,7 +901,7 @@ bool TensorStateLibraryTool::look_again_locked(const WorkPacket& packet,std::uin
     }
     const std::pair<std::uint64_t,std::uint64_t> key{target,packet[6]};
     const auto cut=cut_since_.find(key);
-    if(level<=least || cut==cut_since_.end() || cut->second<look_again_)return false;
+    if(level<=least || !(again_.contains(key) || (cut!=cut_since_.end() && cut->second>=look_again_)))return false;
     --level;
     return true;
 }
@@ -1234,10 +1235,22 @@ void TensorStateLibraryTool::fill_and_settle_locked(std::vector<std::uint64_t>& 
                 const auto observed=sent==sent_at_.end()?receipt[3]:
                     static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                         std::chrono::steady_clock::now()-sent->second.when).count());
-                record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
-                                       receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed),
-                                       sent==sent_at_.end()?0:sent->second.ahead,sent!=sent_at_.end() && sent->second.look,ran);
-                measured=batch_levels_.contains(packet[6]);
+                // The first run at another level also pays for the change to it (another shader, a picture of another
+                // size), which no later run does: it says nothing of the level, so the next order goes there too.
+                const bool levels=batch_levels_.contains(packet[6]);
+                const std::pair<std::uint64_t,std::uint64_t> pair{target,packet[6]};
+                const auto before=ran_at_.find(pair);
+                const bool look=sent!=sent_at_.end() && sent->second.look;
+                if(levels && before!=ran_at_.end() && before->second!=ran) {
+                    if(look)again_.insert(pair);
+                } else {
+                    record_work_completion(ExecutionApi::Volunteer,device,found->second[6],found->second[2],
+                                           receipt[6],receipt[7],remote_target(target)?observed:std::max(receipt[3],observed),
+                                           sent==sent_at_.end()?0:sent->second.ahead,look,ran);
+                    measured=levels;
+                    if(look)again_.erase(pair);
+                }
+                if(levels)ran_at_[pair]=ran;
             }
             else if (receipt[0] == kTerminalWorkFailure) ++failed_;
             else{++retried_;work_queue_.push_front(found->second);}

@@ -300,11 +300,14 @@ int main(int argc, char** argv) {
         hd.w = 260; hd.h = 120;
         std::snprintf(hd.label, sizeof(hd.label), "nested pair");
         const int32_t holder = nodus_headless_add_module(top, &hd);
-        const GP_CanvasModuleRowDesc held[] = {{1, 0, 0, 1, holder_row}};
-        CHECK(holder >= 0 && nodus_headless_set_module_rows(top, holder, held, 1) && nodus_headless_set_module_stack_contract(top, holder, 1) &&
-              nodus_headless_set_row_state(top, holder, 0, frame.data(), frame.size()));
-        NodusHeadlessGraph* inner = nodus_headless_row_canvas(top, holder, 0);
-        CHECK(inner && inner != top);
+        // The table holds two canvases; the pair is in its second. The first has other rows at the same places.
+        const GP_CanvasModuleRowDesc held[] = {{1, 0, 0, 1, holder_row}, {1, 0, 0, 1, holder_row}};
+        CHECK(holder >= 0 && nodus_headless_set_module_rows(top, holder, held, 2) && nodus_headless_set_module_stack_contract(top, holder, 1) &&
+              nodus_headless_set_row_state(top, holder, 0, frame.data(), frame.size()) && nodus_headless_set_row_state(top, holder, 1, frame.data(), frame.size()));
+        NodusHeadlessGraph *first = nodus_headless_row_canvas(top, holder, 0), *inner = nodus_headless_row_canvas(top, holder, 1);
+        CHECK(first && first != top && inner && inner != top && inner != first);
+        g = first;
+        table("widen, in the first canvas", widen, false); table("narrow, in the first canvas", narrow, false);
         g = inner;      // `table` and `lay` work on g
         const int32_t n1 = table("narrow 1", narrow, false), w2 = table("widen 2", widen, false);
         lay(n1, 1, w2, 0);
@@ -340,6 +343,17 @@ int main(int argc, char** argv) {
         CHECK(came == sent && !wrong);
         CHECK(sends >= 0 && takes >= 0 && nodus_headless_unfuse_tables(top, takes) && nodus_headless_unfuse_tables(top, sends));
         measure("nested, apart again");
+        CHECK(came == sent && !wrong);
+        NodusHeadlessGraph* where[] = {top, inner, inner, top};
+        const int32_t which[] = {w1, n1, w2, n2};
+        why[0] = 0;
+        const int32_t across = nodus_headless_fuse_group(top, where, which, 4, repo.c_str(), nullptr, 0, why, sizeof(why));
+        std::printf("across the canvases, the inside pair in its table's second: fused as table %d %s\n", across, why);
+        CHECK(across >= 0);
+        measure("across the canvases");
+        CHECK(came == sent && !wrong);
+        CHECK(across >= 0 && nodus_headless_unfuse_tables(top, across));
+        measure("and apart");
         CHECK(came == sent && !wrong);
         CHECK(tensors() == held_before);
         nodus_headless_destroy(top);
