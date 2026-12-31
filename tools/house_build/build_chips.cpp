@@ -280,7 +280,7 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
             if (!s.valid()) throw std::runtime_error(board + ": the projector's regions do not fit its picture");
             const int row = h.row(canvas, table, "room_projector", saved(s));
             int pin = 0;
-            for (const char* port : {"in occupant_eye", "in world", "in floor", "in levels", "in geometry", "in seat", "in level", "out picture"}) out.ports[port] = {row, pin++};
+            for (const char* port : {"in occupant_eye", "in world", "in floor", "in levels", "in geometry", "in sheet", "out picture"}) out.ports[port] = {row, pin++};
         } else throw std::runtime_error(board + ": a chip program has no step " + key);
     }
     if (passive && !photos.states.empty()) h.row(canvas, table, "board_controls", saved(photos));

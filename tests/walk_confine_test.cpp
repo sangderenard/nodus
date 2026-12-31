@@ -9,6 +9,7 @@
 #include <map>
 #include <string>
 #include <memory>
+#include <numbers>
 #include <vector>
 
 using namespace studio;
@@ -140,5 +141,36 @@ int main() {
     CHECK(std::abs(step.parameters[2]-1.)<1e-12);
     step=held(*relay,ports,{.25,0,1,0,0,1},1,0);      // little power, small steps
     CHECK(std::abs(step.parameters[0]-.004)<1e-12);
+
+    // The body comes to face the way its lead does, though word of where it faces is passes late, and then rests.
+    {
+        std::map<std::string,std::vector<double>> fields{{"lead",{0,1.6,0,3.,.2}},{"observation",{0,1.65,0,-3.,-.1,1.65,.0025,2.1}}};
+        ToolTableObject table{};
+        table.host=&fields;
+        table.field=[](void* host,const char* name,uint64_t* n,const char** storage)->void* {
+            auto& at=(*static_cast<std::map<std::string,std::vector<double>>*>(host))[name];
+            *n=at.size(); *storage="float64";
+            return at.data();
+        };
+        WalkWorld body;
+        body.sensitivity=.0025; body.yaw=-3.; body.pitch=-.1;
+        std::vector<std::array<double,2>> said;
+        int turns=0;
+        for (int k=0;k<400;++k) {
+            ToolStackContext context{};
+            context.row_ports=&ports.access; context.object=&table;
+            ports.outputs[1].clear();
+            relay->execute_stack(context);
+            for (const auto& packet : ports.outputs[1]) {
+                WalkOrder order{};
+                std::memcpy(&order,packet.data(),sizeof(order));
+                if (order.command.operation==WalkOperation::look) { body.apply(order.command); ++turns; }
+            }
+            said.push_back({body.yaw,body.pitch});
+            const auto& late=said[std::size_t(std::max(0,k-30))];
+            fields["observation"][3]=late[0]; fields["observation"][4]=late[1];
+        }
+        CHECK(turns==1 && std::abs(std::remainder(body.yaw-3.,2*std::numbers::pi))<1e-6 && std::abs(body.pitch-.2)<1e-6);
+    }
     std::cout<<"walk confine: passed\n";
 }

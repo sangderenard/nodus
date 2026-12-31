@@ -53,7 +53,7 @@ struct RoomGl {
 };
 #undef RP_GL
 enum : GLenum { rp_vertex=0x8B31,rp_fragment=0x8B30,rp_compiled=0x8B81,rp_linked=0x8B82,rp_array=0x8892,rp_static=0x88E4,rp_float=0x1406,
-    rp_2d=0x0DE1,rp_cube=0x8513,rp_cube_side=0x8515,rp_unit=0x84C0,rp_min=0x2801,rp_mag=0x2800,rp_linear=0x2601,rp_wrap_s=0x2802,
+    rp_2d=0x0DE1,rp_cube=0x8513,rp_cube_side=0x8515,rp_unit=0x84C0,rp_min=0x2801,rp_mag=0x2800,rp_linear=0x2601,rp_nearest=0x2600,rp_repeat=0x2901,rp_wrap_s=0x2802,
     rp_wrap_t=0x2803,rp_wrap_r=0x8072,rp_clamp=0x812F,rp_rgba=0x1908,rp_rgba8=0x8058,rp_rgba16f=0x881A,rp_rgba32f=0x8814,rp_byte=0x1401,
     rp_half=0x140B,rp_frame=0x8D40,rp_color=0x8CE0,rp_depth_at=0x8D00,rp_depth24=0x81A6,rp_depth=0x1902,rp_uint=0x1405,rp_complete=0x8CD5,
     rp_depth_test=0x0B71,rp_triangles=4,rp_strip=5,rp_pack=0x0D05,rp_seamless=0x884F };
@@ -98,7 +98,7 @@ public:
     void render(RenderContext&) override {}
     std::int32_t row_port_count() const override { return room_projector_inputs+1; }
     ToolRowPort row_port(std::int32_t pin) const override {
-        static constexpr const char* names[]{"occupant","world","floor","levels","geometry","seat","level"};
+        static constexpr const char* names[]{"occupant","world","floor","levels","geometry","sheet"};
         if (pin<0 || pin>=row_port_count()) return {};
         const float along=(pin+1.f)/(row_port_count()+1.f);
         if (pin<room_projector_inputs) return {ToolPortKind::Argument,0.f,along,names[pin],8};
@@ -110,7 +110,7 @@ public:
         const auto& port=*context.row_ports;
         bool news=false;
         for (std::int32_t pin=0;pin<room_projector_inputs;++pin) {
-            if (pin==geometry_pin || pin==level_pin) continue;
+            if (pin==geometry_pin || pin==sheet_pin) continue;
             std::uint64_t last{};
             std::size_t bytes{};
             for (std::uint64_t handle{};port.consume(port.host,pin,&handle,sizeof(handle),&bytes);) {
@@ -127,9 +127,15 @@ public:
         }
         // Every slice counts, and one already held changes nothing.
         std::size_t bytes{};
-        for (const auto pin:{geometry_pin,level_pin})
-            for (std::uint64_t handle{};port.consume(port.host,pin,&handle,sizeof(handle),&bytes);)
-                if (bytes==sizeof(handle) && handle && hold(pin==geometry_pin ? place_ : level_,claim_numbers(handle))) news=true;
+        for (std::uint64_t handle{};port.consume(port.host,geometry_pin,&handle,sizeof(handle),&bytes);)
+            if (bytes==sizeof(handle) && handle && hold(claim_numbers(handle))) news=true;
+        std::uint64_t sheet{};
+        for (std::uint64_t handle{};port.consume(port.host,sheet_pin,&handle,sizeof(handle),&bytes);) {
+            if (bytes!=sizeof(handle) || !handle) continue;
+            if (sheet) nodus_tensor_destroy(sheet);
+            sheet=handle;
+        }
+        if (sheet && take_sheet(sheet)) news=true;
         if (context.object && context.object->field) for (std::size_t k=0;k<look_.size();++k) {
             std::uint64_t count{};
             const char* storage{};
@@ -151,23 +157,25 @@ public:
     }
 private:
     std::size_t wanted(std::int32_t pin) const {
-        return pin==0 ? 5 : pin==1 ? 5 : pin==2 ? std::size_t(s_.rows)*s_.columns*4 : pin==seat_pin ? 6 : s_.pictures.size()*4;
+        return pin==0 ? 5 : pin==1 ? 5 : pin==2 ? std::size_t(s_.rows)*s_.columns*4 : s_.pictures.size()*4;
     }
-    // A place in slices, as it comes and as it is drawn.
+    // The place in slices, as it comes and as it is drawn. Slices of another whole are another place, and nothing of the last is kept.
     struct Place {
         std::vector<std::vector<double>> slices;
+        double whole{};
         std::vector<float> vertices;
         std::size_t held{};
         bool changed{};
         GLuint buffer{},mesh{};
     };
     // One slice into a place as it is drawn: ten numbers a vertex, its place, normal, colour and shine.
-    bool hold(Place& to,const std::vector<double>& in) {
+    bool hold(const std::vector<double>& in) {
+        auto& to=place_;
         constexpr std::size_t row=13;
         if (in.size()!=row*(std::size_t(s_.slice)+1)) return false;
         const auto number=std::size_t(std::max(0.,in[0])),of=std::size_t(std::max(0.,in[1]));
         if (number>=of || of>s_.slices) return false;
-        if (to.slices.size()!=of) { to.slices.assign(of,{}); to.vertices.assign(of*s_.slice*30,0.f); to.held=0; }
+        if (to.slices.size()!=of || to.whole!=in[2]) { to.slices.assign(of,{}); to.vertices.assign(of*s_.slice*30,0.f); to.held=0; to.whole=in[2]; }
         if (to.slices[number]==in) return false;
         if (to.slices[number].empty()) ++to.held;
         to.slices[number]=in;
@@ -184,6 +192,34 @@ private:
             }
         }
         to.changed=true;
+        return true;
+    }
+    // The walls' picture, as bytes. A tensor that is no picture is let go.
+    bool take_sheet(std::uint64_t handle) {
+        NodusTensorDesc d{};
+        std::vector<std::uint8_t> points;
+        std::uint64_t width{},height{};
+        if (nodus_tensor_describe(handle,&d)==NODUS_OK && d.dtype==NODUS_DTYPE_U8) {
+            if (d.rank==3 && d.shape[2]==4 && d.shape[0]>0 && d.shape[1]>0 && d.shape[0]<=sheet_most && d.shape[1]<=sheet_most) {
+                height=d.shape[0]; width=d.shape[1];
+                points.resize(std::size_t(width*height*4));
+                if (nodus_tensor_read(handle,0,points.data(),points.size())!=std::int64_t(points.size())) points.clear();
+            }
+            nodus_tensor_destroy(handle);
+        } else {
+            const auto numbers=claim_numbers(handle);
+            if (numbers.size()>4 && numbers[0]>=1. && numbers[1]>=1. && numbers[0]<=double(sheet_most) && numbers[1]<=double(sheet_most)) {
+                width=std::uint64_t(numbers[0]); height=std::uint64_t(numbers[1]);
+                if (numbers.size()==4+width*height*4) {
+                    points.resize(numbers.size()-4);
+                    for (std::size_t k=0;k<points.size();++k) points[k]=std::uint8_t(std::isfinite(numbers[4+k]) ? std::lround(255.*std::clamp(numbers[4+k],0.,1.)) : 0);
+                }
+            }
+        }
+        if (points.empty() || (width==sheet_width_ && height==sheet_height_ && points==sheet_points_)) return false;
+        sheet_points_=std::move(points);
+        sheet_width_=width; sheet_height_=height;
+        sheet_changed_=true;
         return true;
     }
     GLuint program(const char* vertex,const char* fragment) {
@@ -219,15 +255,13 @@ private:
         world_=program(s_.world_vertex.c_str(),s_.world_fragment.c_str());
         screen_=program(region_vertex,s_.screen_fragment.c_str());
         gl_.GenVertexArrays(1,&none_);
-        for (auto* p:{&place_,&level_}) {
-            gl_.GenVertexArrays(1,&p->mesh);
-            gl_.BindVertexArray(p->mesh);
-            gl_.GenBuffers(1,&p->buffer);
-            gl_.BindBuffer(rp_array,p->buffer);
-            for (GLuint slot=0;slot<4;++slot) {
-                gl_.EnableVertexAttribArray(slot);
-                gl_.VertexAttribPointer(slot,slot==3?1:3,rp_float,0,10*sizeof(float),reinterpret_cast<const void*>(slot*3*sizeof(float)));
-            }
+        gl_.GenVertexArrays(1,&place_.mesh);
+        gl_.BindVertexArray(place_.mesh);
+        gl_.GenBuffers(1,&place_.buffer);
+        gl_.BindBuffer(rp_array,place_.buffer);
+        for (GLuint slot=0;slot<4;++slot) {
+            gl_.EnableVertexAttribArray(slot);
+            gl_.VertexAttribPointer(slot,slot==3?1:3,rp_float,0,10*sizeof(float),reinterpret_cast<const void*>(slot*3*sizeof(float)));
         }
         const auto side=GLsizei(s_.face);
         cube_=texture(rp_cube);
@@ -236,12 +270,13 @@ private:
         gl_.TexImage2D(rp_2d,0,GLint(rp_depth24),side,side,0,rp_depth,rp_uint,nullptr);
         ground_=texture(rp_2d);
         gl_.TexImage2D(rp_2d,0,GLint(rp_rgba16f),side,side,0,rp_rgba,rp_half,nullptr);
-        seen_=texture(rp_2d);
-        gl_.TexImage2D(rp_2d,0,GLint(rp_rgba16f),seen_wide,seen_high,0,rp_rgba,rp_half,nullptr);
-        seen_depth_=texture(rp_2d);
-        gl_.TexImage2D(rp_2d,0,GLint(rp_depth24),seen_wide,seen_high,0,rp_depth,rp_uint,nullptr);
         floor_=texture(rp_2d);
         gl_.TexImage2D(rp_2d,0,GLint(rp_rgba32f),GLsizei(s_.rows),GLsizei(s_.columns),0,rp_rgba,rp_float,nullptr);
+        sheet_=texture(rp_2d);
+        gl_.TexParameteri(rp_2d,rp_mag,GLint(rp_nearest));
+        gl_.TexParameteri(rp_2d,rp_wrap_s,GLint(rp_repeat));
+        const std::uint8_t clear[4]{};
+        gl_.TexImage2D(rp_2d,0,GLint(rp_rgba8),1,1,0,rp_rgba,rp_byte,clear);
         target_=texture(rp_2d);
         gl_.TexImage2D(rp_2d,0,GLint(rp_rgba8),GLsizei(s_.width),GLsizei(s_.height_pixels),0,rp_rgba,rp_byte,nullptr);
         gl_.GenFramebuffers(1,&cube_frame_);
@@ -285,7 +320,11 @@ private:
         const auto& eye=in_[0];
         const double pit=in_[1][4];
         const std::array<double,3> from{eye[0]+in_[1][0],eye[1]+pit,eye[2]+in_[1][1]};
-        load(place_);
+        if (place_.changed) {
+            gl_.BindBuffer(rp_array,place_.buffer);
+            gl_.BufferData(rp_array,GLsizeiptr(place_.vertices.size()*sizeof(float)),place_.vertices.data(),rp_static);
+            place_.changed=false;
+        }
         gl_.UseProgram(world_);
         at(world_,"uEyeWorld",from);
         gl_.BindVertexArray(place_.mesh);
@@ -327,51 +366,10 @@ private:
         gl_.DrawArrays(rp_triangles,0,GLsizei(place_.vertices.size()/10));
         gl_.Disable(rp_depth_test);
     }
-    void load(Place& p) {
-        if (!p.changed) return;
-        gl_.BindBuffer(rp_array,p.buffer);
-        gl_.BufferData(rp_array,GLsizeiptr(p.vertices.size()*sizeof(float)),p.vertices.data(),rp_static);
-        p.changed=false;
-    }
-    // The level from the eye of somebody in it. False while it has not all come.
-    bool draw_seat() {
-        const auto& seat=in_[std::size_t(seat_pin)];
-        if (seat.empty() || !level_.held || level_.held!=level_.slices.size()) return false;
-        load(level_);
-        const std::array<double,3> eye{seat[0],seat[1],seat[2]};
-        const double far_out=std::max(1e-6,std::hypot(seat[3],seat[5]));
-        const double ahead[3]{seat[3],seat[4],seat[5]},right[3]{-seat[5]/far_out,0.,seat[3]/far_out};
-        const double up[3]{right[1]*ahead[2]-right[2]*ahead[1],right[2]*ahead[0]-right[0]*ahead[2],right[0]*ahead[1]-right[1]*ahead[0]};
-        constexpr double near_plane=.05,far_plane=80.;
-        std::array<float,16> m{};
-        const auto row=[&](int r,const double* axis,double gain,double shift) {
-            double offset=shift;
-            for (int c=0;c<3;++c) { m[std::size_t(4*c+r)]=float(gain*axis[c]); offset-=gain*axis[c]*eye[std::size_t(c)]; }
-            m[std::size_t(12+r)]=float(offset);
-        };
-        row(0,right,1.,0.);
-        row(1,up,double(seen_wide)/seen_high,0.);
-        row(2,ahead,(far_plane+near_plane)/(far_plane-near_plane),-2.*far_plane*near_plane/(far_plane-near_plane));
-        row(3,ahead,1.,0.);
-        gl_.UseProgram(world_);
-        at(world_,"uEyeWorld",eye);
-        gl_.BindVertexArray(level_.mesh);
-        gl_.BindFramebuffer(rp_frame,cube_frame_);
-        gl_.FramebufferTexture2D(rp_frame,rp_depth_at,rp_2d,seen_depth_,0);
-        gl_.FramebufferTexture2D(rp_frame,rp_color,rp_2d,seen_,0);
-        gl_.Viewport(0,0,seen_wide,seen_high);
-        gl_.Enable(rp_depth_test);
-        gl_.UniformMatrix4fv(gl_.GetUniformLocation(world_,"uFace"),1,0,m.data());
-        gl_.Clear(0x4100);
-        gl_.DrawArrays(rp_triangles,0,GLsizei(level_.vertices.size()/10));
-        gl_.Disable(rp_depth_test);
-        return true;
-    }
     void draw(const ToolRowPortAccess& port) {
         if (!port.can_publish(port.host,room_projector_inputs,1)) return;
         const auto start=std::chrono::steady_clock::now();
         draw_world();
-        const bool sees=draw_seat();
         // The floor's texture runs along +x in u and +z in v; the samples come row by row along +x.
         const auto rows=std::size_t(s_.rows),columns=std::size_t(s_.columns);
         cells_.resize(rows*columns*4);
@@ -385,10 +383,11 @@ private:
         gl_.ActiveTexture(rp_unit+2);
         gl_.BindTexture(rp_2d,ground_);
         gl_.ActiveTexture(rp_unit+3);
-        gl_.BindTexture(rp_2d,seen_);
+        gl_.BindTexture(rp_2d,sheet_);
+        if (sheet_changed_) gl_.TexImage2D(rp_2d,0,GLint(rp_rgba8),GLsizei(sheet_width_),GLsizei(sheet_height_),0,rp_rgba,rp_byte,sheet_points_.data());
+        sheet_changed_=false;
         gl_.UseProgram(screen_);
-        gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uSeat"),3);
-        gl_.Uniform2f(gl_.GetUniformLocation(screen_,"uSeatHalf"),sees ? seen_half : 0.f,seen_half*float(seen_high)/float(seen_wide));
+        gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uSheet"),3);
         gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uFloorStateTex"),0);
         gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uGround"),2);
         gl_.Uniform1i(gl_.GetUniformLocation(screen_,"uWorld"),1);
@@ -420,9 +419,12 @@ private:
         if (tell && ++passes_%60==0) std::fprintf(stderr,"[room projector] %.2f ms\n",
             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count());
     }
-    static constexpr std::int32_t geometry_pin=4,seat_pin=5,level_pin=6;
-    static constexpr GLsizei seen_wide=960,seen_high=540;
-    static constexpr float seen_half=.95f;     // m: half the width it hangs at
+    static constexpr std::int32_t geometry_pin=4,sheet_pin=5;
+    static constexpr std::uint64_t sheet_most=4096;
+    std::vector<std::uint8_t> sheet_points_;
+    std::uint64_t sheet_width_{},sheet_height_{};
+    bool sheet_changed_{};
+    GLuint sheet_{};
     static constexpr double ground_depth=5.;   // how far under the room its ground is still seen
     static constexpr std::array<const char*,4> look_names{"backface","fresnel","seam","shadow"};
     static constexpr std::array<double,4> look_most{1.,1.,2.,2.};      // a knob turns on without end; the picture does not
@@ -431,9 +433,9 @@ private:
     std::array<std::vector<double>,room_projector_inputs> in_;
     nodus::gpu::gl_context::Offscreen context_;
     RoomGl gl_;
-    GLuint world_{},screen_{},none_{},seen_{},seen_depth_{},cube_{},depth_{},floor_{},ground_{},cube_frame_{},frame_{},target_{};
+    GLuint world_{},screen_{},none_{},cube_{},depth_{},floor_{},ground_{},cube_frame_{},frame_{},target_{};
     std::vector<float> cells_;
-    Place place_,level_;
+    Place place_;
     std::uint64_t passes_{};
     bool ready_{},failed_{};
 };

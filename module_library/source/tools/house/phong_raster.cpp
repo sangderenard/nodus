@@ -67,7 +67,7 @@ namespace {
 using GLenum = unsigned; using GLuint = unsigned; using GLint = int; using GLsizei = int; using GLboolean = unsigned char;
 using GLfloat = float; using GLbitfield = unsigned; using GLsizeiptr = std::ptrdiff_t; using GLintptr = std::ptrdiff_t; using GLchar = char;
 enum : unsigned {
-    GL_ARRAY_BUFFER = 0x8892, GL_STATIC_DRAW = 0x88E4, GL_STREAM_DRAW = 0x88E0, GL_FLOAT = 0x1406, GL_TRIANGLES = 4, GL_POINTS = 0,
+    GL_ARRAY_BUFFER = 0x8892, GL_STATIC_DRAW = 0x88E4, GL_RG16 = 0x822C, GL_STREAM_DRAW = 0x88E0, GL_FLOAT = 0x1406, GL_TRIANGLES = 4, GL_POINTS = 0,
     GL_VERTEX_SHADER = 0x8B31, GL_FRAGMENT_SHADER = 0x8B30, GL_COMPILE_STATUS = 0x8B81, GL_LINK_STATUS = 0x8B82,
     GL_FRAMEBUFFER = 0x8D40, GL_COLOR_ATTACHMENT0 = 0x8CE0, GL_DEPTH_ATTACHMENT = 0x8D00,
     GL_FRAMEBUFFER_COMPLETE = 0x8CD5, GL_TEXTURE_2D = 0x0DE1, GL_RGBA = 0x1908, GL_RGBA16F = 0x881A, GL_RGBA32F = 0x8814,
@@ -226,6 +226,8 @@ uniform mat4 uPose;
 uniform vec3 uCenter;
 uniform vec3 uRight;
 uniform vec3 uUp;
+uniform samplerBuffer uLines;
+uniform int uLineFirst;     // of the part's corners, or -1: it has no lines of its own
 out vec2 vPicture;
 out float vFacing;
 void main() {
@@ -233,6 +235,7 @@ void main() {
     vec3 from = built.xyz-uCenter;
     vPicture = vec2(dot(from,uRight)+.5,.5-dot(from,uUp));
     vFacing = dot(normalize(mat3(uPlaced)*normal),normalize(cross(uRight,uUp)));
+    if (uLineFirst >= 0) { vPicture = texelFetch(uLines,gl_VertexID-uLineFirst).xy; vFacing = 1.0; }
     gl_Position = uViewProj*(uPose*built);
 })";
 constexpr const char* mesh_fragment = R"(#version 430 core
@@ -410,7 +413,7 @@ constexpr int fixed_shadow_size = 2048, mesh_shadow_size = 128, studio_light_slo
 constexpr int live_surfaces_unit = 30, live_lamp_light_unit = 31, live_lamp_aim_unit = 32, live_lamp_table_unit = 33,
               live_sun_compare_unit = 34, live_sky_compare_unit = 35, live_paint_unit = 36, live_cells_unit = 37,
               live_depth_unit = 38, live_picture_unit = 39, live_overlay_unit = 40, live_wall_unit = 41,
-              live_lamp_shadow_unit = 42;
+              live_lamp_shadow_unit = 42, live_lines_unit = 43;
 // The lamp block's shadows (the SHADOWS switch on FULL): the strongest lamps have shadow pictures, strongest first,
 // until the lamps left without carry under this share of the house's lamp power, and never more than the limit.
 // A few of the pictures are drawn a frame once the casters have stood still.
@@ -445,7 +448,7 @@ struct StudioPlacement {
     std::string emitter_profile, emitter_group;
     // What lies over this part (panel_surface): the panel_screen whose picture it is, the region of that picture (left, top,
     // width, height, of 1), and the face it lies on as it was built: its middle, and its right and up a whole picture long.
-    int panel{-1};
+    int panel{-1}, lines{-1};      // lines: or, of StudioScene::lines, where in the picture each of its corners is (panel_paint)
     std::array<float,4> panel_region{0.f,0.f,1.f,1.f};
     V3 panel_center{}, panel_right{}, panel_up{};
 };
@@ -460,6 +463,7 @@ struct CurtainTrack { unsigned first{}, capacity{}; int open_frame{}, close_fram
 // What the property text declares that the draw takes (the old Scene's lines of the same keys).
 struct StudioScene {
     std::map<std::string,std::size_t> materials;
+    std::vector<std::vector<std::uint16_t>> lines;     // panel_paint: a placement's corners in its picture
     std::size_t vertices{};
     std::vector<StudioPlacement> placements;
     V3 sun_direction{0.,-1.,0.};
@@ -470,6 +474,7 @@ struct StudioScene {
     std::set<int> avatar_poses;             // all dynamic occupant bodies, including the Resident
     int local_avatar_pose{-1};             // the first-person viewer's own body
     V3 minimum{}, maximum{};             // the walking bounds: the sun's shadow map covers them
+    double far_plane{175.};              // metres: nothing farther is drawn (far_plane)
     bool has_bounds{};
     int phong_led{-1};
     V3 light_center{};
@@ -569,6 +574,8 @@ StudioScene parse_scene(const std::string& text, const std::string& folder,bool 
             auto& led = scene.hal_indicators[scene.placements.back().source];
             row >> std::quoted(led.first) >> led.second;
             if (!row || led.second < 0) throw std::runtime_error("Invalid HAL indicator");
+        } else if (key == "far_plane") {
+            if (!(row >> scene.far_plane) || !(scene.far_plane > 1.)) throw std::runtime_error("Invalid far plane");
         } else if (key == "minimum") { scene.minimum = read_v3(row); scene.has_bounds = true; }
         else if (key == "maximum") { scene.maximum = read_v3(row); scene.has_bounds = true; }
         else if (key == "phong_led") row >> scene.phong_led;
@@ -637,6 +644,21 @@ StudioScene parse_scene(const std::string& text, const std::string& folder,bool 
             if (!row || p.panel < 0 || !(half[0]>0.) || !(half[1]>0.)) throw std::runtime_error("Invalid panel surface");
             for (double& x : p.panel_right) x /= 2.*half[0];
             for (double& x : p.panel_up) x /= 2.*half[1];
+        } else if (key == "panel_paint" && !scene.placements.empty()) {
+            // The part before shows the panel_screen of this number over itself, each corner of it a place in the picture of its
+            // own: the package's file has two numbers a corner, across and down, 65535 the whole way.
+            auto& p = scene.placements.back();
+            std::string product;
+            row >> p.panel >> std::quoted(product);
+            const auto file = std::filesystem::path(product);
+            if (!row || p.panel < 0 || file != file.filename() || !p.count) throw std::runtime_error("Invalid panel paint");
+            auto& corners = scene.lines.emplace_back(std::size_t(p.count)*2);
+            std::ifstream input(std::filesystem::path(folder)/file,std::ios::binary | std::ios::ate);
+            if (!input || std::size_t(input.tellg()) != corners.size()*sizeof(std::uint16_t)) throw std::runtime_error("Incomplete panel paint "+product);
+            input.seekg(0);
+            input.read(reinterpret_cast<char*>(corners.data()),std::streamsize(corners.size()*sizeof(std::uint16_t)));
+            if (!input) throw std::runtime_error("Cannot read panel paint "+product);
+            p.lines = int(scene.lines.size())-1;
         } else if (key == "curtain" && !scene.placements.empty()) {
             const auto& placement = scene.placements.back();
             auto& track = scene.curtains.emplace_back();
@@ -888,6 +910,7 @@ struct Prog {
 struct CameraOptics { double focal_mm{}, focus_m{}, f_number{}, gate_width{}, gate_height{}, image_distance{}, pupil_radius{}, film_irradiance{}; };
 class CameraLensPass {
 public:
+    double far_plane{175.};              // the scene's
     CameraLensPass(Gl& gl, const std::filesystem::path& folder, const std::string& vert, const std::string& frag)
         : gl_(gl), program_(gl,vert,frag) {
         (void)folder;
@@ -938,7 +961,7 @@ public:
         gl_.Uniform2f(program_.location("uSize"),float(width_),float(height_));
         gl_.Uniform2f(program_.location("uOutputOrigin"),0.f,0.f);
         gl_.Uniform4f(program_.location("uInputTile"),0.f,0.f,float(width_),float(height_));
-        gl_.Uniform2f(program_.location("uClip"),.055f,175.f);
+        gl_.Uniform2f(program_.location("uClip"),.055f,float(far_plane));
         const auto tangent = std::tan(fov*std::numbers::pi/360.);
         const auto pupil_pixels = optics.pupil_radius*height_/(2.*tangent);
         gl_.Uniform4f(program_.location("uOptics"),1.f,float(optics.focus_m),blur ? float(pupil_pixels) : 0.f,64.f);
@@ -981,7 +1004,8 @@ struct Casting {
 struct LiveShaders {
     Gl& gl;
     Prog base, cel, ink, lamps, screen_linear, screen_layers, screen_surface;
-    GLuint surfaces_buffer{}, surfaces{}, lamp_buffer{}, lamp_table{}, compare{}, box_target{}, cel_target{}, cel_samples_target{};
+    std::vector<GLuint> lines;             // panel_paint's corners, made as they are first drawn
+    GLuint no_lines{}, surfaces_buffer{}, surfaces{}, lamp_buffer{}, lamp_table{}, compare{}, box_target{}, cel_target{}, cel_samples_target{};
     std::array<GLuint,2> box{};
     std::array<GLuint,3> cel_textures{}, cel_samples{};
     int cel_width{}, cel_height{}, cel_requested{-1}, cel_used{};
@@ -1046,6 +1070,7 @@ vec3 before_curve(vec3 d) {
         gl.GenBuffers(1,&lamp_buffer);
         gl.GenTextures(1,&surfaces);
         gl.GenTextures(1,&lamp_table);
+        gl.GenTextures(1,&no_lines);
         gl.GenTextures(2,box.data());
         gl.GenTextures(3,cel_textures.data());
         gl.GenRenderbuffers(3,cel_samples.data());
@@ -1401,6 +1426,7 @@ public:
             };
             lens_ = std::make_unique<CameraLensPass>(gl_,folder_,read_text("studio-camera-dof.vert.glsl"),
                                                      read_text("studio-camera-dof.frag.glsl"));
+            lens_->far_plane = scene_.far_plane;
             gl_.UseProgram(phong_);
         }
         // The live shaders, when the package carries them and the context has what they call. One that does not build
@@ -2217,7 +2243,7 @@ void main() {
                 const auto& request=views[face];
                 const PhongView camera{request.eye,unit(request.direction),request.fov,double(width)/height,0.,request.up,true};
                 const auto view=eye_view(camera.eye,camera.direction,camera.up);
-                const auto mvp=multiply(camera_projection(camera.aspect,camera.fov),view);
+                const auto mvp=multiply(camera_projection(camera.aspect,camera.fov,.055,scene_.far_plane),view);
                 const bool optical=lens_ && request.plan.has_optics;
                 if (tile_size && (optical || request.signs)) throw std::runtime_error("This capture needs a full sensor");
                 const auto color_target=optical ? lens_->target(width,height) : target.fbo;
@@ -2739,7 +2765,7 @@ private:
             mixes.reserve(points.size());
             for (const auto& source : points)
                 mixes.push_back(in_.lighting ? in_.lighting->value(source.profile,source.group) : LightReading::Value{});
-            influence = live_light_mask(points,mixes,view,.055,175.,feed);
+            influence = live_light_mask(points,mixes,view,.055,scene_.far_plane,feed);
         }
         auto importance = candidates.size() > limit && in_.importance ? *in_.importance : std::vector<std::size_t>{};
         const bool sun_power_changed = !preview_lights_.empty() && !candidates.empty() &&
@@ -3350,7 +3376,7 @@ void main(){
         if (wall_) integer(phong_,"uShadowLightCount",project_wall ? 2 : 1);
         const auto view = eye_view(camera.eye,camera.direction,camera.up);
         gl_.UniformMatrix4fv(loc(phong_,"uMV"),1,GL_FALSE,view.data());
-        const auto mvp = multiply(camera_projection(camera.aspect,camera.fov),view);
+        const auto mvp = multiply(camera_projection(camera.aspect,camera.fov,.055,scene_.far_plane),view);
         gl_.UniformMatrix4fv(loc(phong_,"uMVP"),1,GL_FALSE,mvp.data());
         const std::span<const StudioLight> all(live_lights);
         upload_lights(view,project_wall,all.first(fixed),all.subspan(fixed));
@@ -3635,6 +3661,22 @@ void main(){
         gl_.Uniform4f(program.location("uPictureRect"),0.f,rows_up ? 1.f : 0.f,1.f,rows_up ? -1.f : 1.f);
         gl_.DrawArrays(GL_TRIANGLE_STRIP,0,4);
     }
+    // Where a part's corners are in its picture (panel_paint), as the shader reads them.
+    GLuint line_texture(std::size_t which) {
+        auto& made = live_->lines;
+        while (made.size() <= which) {
+            const auto& corners = scene_.lines[made.size()];
+            GLuint buffer{}, texture{};
+            gl_.GenBuffers(1,&buffer);
+            gl_.GenTextures(1,&texture);
+            gl_.BindBuffer(GL_TEXTURE_BUFFER,buffer);
+            gl_.BufferData(GL_TEXTURE_BUFFER,GLsizeiptr(corners.size()*sizeof(std::uint16_t)),corners.data(),GL_STATIC_DRAW);
+            gl_.BindTexture(GL_TEXTURE_BUFFER,texture);
+            gl_.TexBuffer(GL_TEXTURE_BUFFER,GL_RG16,buffer);
+            made.push_back(texture);
+        }
+        return made[which];
+    }
     // The monitors that show a row's own picture (panel_screen), over their glass: the light each picture gives.
     void draw_panels(const M4& mvp, const V3& eye, float exposure, bool linear) {
         if (!live_ || std::ranges::none_of(panels_,[](const auto& s) { return s.uploaded; })) return;
@@ -3667,6 +3709,7 @@ void main(){
                 over.scalar("uPictureGain",exposure);
                 over.integer("uLinearOutput",linear);
                 over.integer("uDecode",0);
+                over.integer("uLines",live_lines_unit);
                 gl_.UniformMatrix4fv(over.location("uViewProj"),1,GL_FALSE,mvp.data());
             }
             const auto* claim = claim_of(std::size_t(p.panel));
@@ -3682,6 +3725,10 @@ void main(){
             gl_.Uniform3f(over.location("uCenter"),float(p.panel_center[0]),float(p.panel_center[1]),float(p.panel_center[2]));
             gl_.Uniform3f(over.location("uRight"),float(p.panel_right[0]),float(p.panel_right[1]),float(p.panel_right[2]));
             gl_.Uniform3f(over.location("uUp"),float(p.panel_up[0]),float(p.panel_up[1]),float(p.panel_up[2]));
+            over.integer("uLineFirst",p.lines < 0 ? -1 : int(p.first));
+            gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_lines_unit));
+            gl_.BindTexture(GL_TEXTURE_BUFFER,p.lines < 0 ? live_->no_lines : line_texture(std::size_t(p.lines)));
+            gl_.ActiveTexture(GL_TEXTURE0+unsigned(live_picture_unit));
             gl_.BindTexture(GL_TEXTURE_2D,panels_[std::size_t(p.panel)].id);
             gl_.DrawArrays(GL_TRIANGLES,GLint(p.first),GLsizei(p.count));
         }
@@ -3763,7 +3810,7 @@ void main(){
                                   plan.optics[6],plan.optics[7]};
         const int samples = passes.msaa ? panel_.samples : 0;
         const auto view = eye_view(camera.eye,camera.direction,camera.up);
-        const auto mvp = multiply(camera_projection(camera.aspect,camera.fov),view);
+        const auto mvp = multiply(camera_projection(camera.aspect,camera.fov,.055,scene_.far_plane),view);
         const GLuint color_target = optical ? lens_->target(width,height) : target.fbo;
         gl_.BindFramebuffer(GL_FRAMEBUFFER,cel ? live_cel_target(width,height,samples)
                                                : msaa_.target(color_target,width,height,samples,optical ? GL_RGBA32F : target.format));
@@ -3923,7 +3970,7 @@ void main(){
             live.ink.integer("uCells",live_cells_unit);
             live.ink.integer("uDepth",live_depth_unit);
             gl_.Uniform2f(live.ink.location("uPixel"),1.f/float(width),1.f/float(height));
-            gl_.Uniform2f(live.ink.location("uPlanes"),.055f,175.f);     // camera_projection's near and far
+            gl_.Uniform2f(live.ink.location("uPlanes"),.055f,float(scene_.far_plane));     // camera_projection's near and far
             live.ink.scalar("uLine",std::clamp(detail,.5f,4.f));
             live.ink.scalar("uWobble",.8f*detail);
             live.ink.scalar("uBoil",0.f);

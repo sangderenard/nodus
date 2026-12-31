@@ -34,23 +34,24 @@ struct FacePhotoShot {
 struct FacePhotoSettings {
     std::vector<FacePhotoShot> shots;
     std::string album, revision;
+    double every{};              // seconds after which it takes them all again, 0: once
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HFPT"), 4) || !w(std::uint64_t(shots.size())).ok) return false;
+        if (!house::open_settings(w, house::magic("HFPT"), 5) || !w(std::uint64_t(shots.size())).ok) return false;
         for (const auto& shot : shots) w(shot.print)(shot.request)(shot.patch);
-        return w(album)(revision).ok;
+        return w(album)(revision)(every).ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t tag{}, version{};
         std::uint64_t count{1};
-        if (!r(tag)(version).ok || tag != house::magic("HFPT") || version < 1 || version > 4 ||
+        if (!r(tag)(version).ok || tag != house::magic("HFPT") || version < 1 || version > 5 ||
             (version >= 2 && !r(count).ok) || count == 0 || count > house::Reader::kMaxCount) return false;
         shots.resize(std::size_t(count));
         for (auto& shot : shots)
             if (!r(shot.print)(shot.request).ok || (version >= 3 && !r(shot.patch).ok) ||
                 !decode_photo_order(shot.request)) return false;
-        return version < 4 || r(album)(revision).ok;
+        return (version < 4 || r(album)(revision).ok) && (version < 5 || r(every).ok) && every >= 0;
     }
 };
 }

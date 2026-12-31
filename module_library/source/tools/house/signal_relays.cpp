@@ -11,7 +11,9 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <numbers>
 #include <optional>
+#include <string_view>
 #include <vector>
 
 namespace studio::machines {
@@ -59,7 +61,7 @@ public:
         for (std::uint8_t swap{}; c_.kind>=SignalRelay::ai_route && port.consume(port.host,2,&swap,1,&used);)
             if (used==1) swapped_=swap!=0;
         if (c_.kind==SignalRelay::player_seat) {
-            seat(port);
+            seat(port,context);
             return;
         }
         if (!port.can_publish(port.host,1,1)) return;
@@ -85,7 +87,7 @@ public:
     }
 private:
     // One of each kind waits: turns add up, and a step that has to wait grows by the next, so a slow reader never falls behind.
-    void seat(const ToolRowPortAccess& port) {
+    void seat(const ToolRowPortAccess& port,const ToolStackContext& context) {
         std::size_t used{};
         for (WalkReceipt told{}; port.consume(port.host,3,&told,sizeof(told),&used);) {}
         // What the body has to walk with, 0 to 1; how taut the lead it hangs on is, and which way it is taut; where the body faces.
@@ -100,6 +102,7 @@ private:
                 look_.parameters[0]+=p[0];
                 look_.parameters[1]+=p[1];
                 look_.operation=WalkOperation::look;
+                rests_=0;
             } else if (told.command.operation==WalkOperation::use) use_=true;
             else if (told.command.operation==WalkOperation::walk) {
                 const auto waited=walk_.operation==WalkOperation::walk?walk_.parameters[0]:0.;
@@ -110,7 +113,8 @@ private:
         if (!swapped_) {
             look_=walk_={};
             use_=false;
-        }
+            rests_=0;
+        } else face(context);
         const auto send=[&](const WalkCommand& command) {
             const WalkOrder order{ticket_+1,command};
             if (!port.can_publish(port.host,1,1) || !port.publish(port.host,1,&order,sizeof(order))) return false;
@@ -120,6 +124,28 @@ private:
         if (look_.operation==WalkOperation::look && send(look_)) look_={};
         if (use_ && look_.operation!=WalkOperation::look && send({WalkOperation::use})) use_=false;
         if (walk_.operation==WalkOperation::walk && send(held(walk_))) walk_={};
+    }
+    // Turns the body the way its lead faces, once the lead has not turned for a while. The word on where the body faces comes some
+    // passes after it was turned, so it is not turned again before that word has changed.
+    void face(const ToolStackContext& context) {
+        if (!context.object || !context.object->field) return;
+        const auto numbers=[&](const char* name,std::uint64_t least)->const double* {
+            std::uint64_t count{};
+            const char* storage{};
+            const auto* at=static_cast<const double*>(context.object->field(context.object->host,name,&count,&storage));
+            return at && count>=least && storage && std::string_view(storage)=="float64" ? at : nullptr;
+        };
+        const auto *lead=numbers("lead",5),*own=numbers("observation",7);
+        if (!lead || !own || !(own[6]>0.) || !std::isfinite(lead[3]+lead[4]+own[3]+own[4])) return;
+        rests_=std::min(rests_+1,1000);
+        if (own[3]!=turned_[0] || own[4]!=turned_[1]) waits_=0;
+        if (rests_<20 || (waits_>0 && --waits_>0)) return;
+        const double yaw=std::remainder(lead[3]-own[3],2.*std::numbers::pi),pitch=lead[4]-own[4];
+        if (std::abs(yaw)<.002 && std::abs(pitch)<.002) return;
+        look_={WalkOperation::look,{yaw/own[6],-pitch/own[6]}};
+        turned_={own[3],own[4]};
+        rests_=0;
+        waits_=120;
     }
     // A step as the reins let it be taken.
     WalkCommand held(WalkCommand step) const {
@@ -137,6 +163,8 @@ private:
     std::array<double,6> reins_{1.,0.,0.,0.,1.,0.};
     std::vector<unsigned char> pending_;
     bool swapped_{}, use_{};
+    int rests_{}, waits_{};                 // passes since the lead last turned; passes to wait for word of a turn
+    std::array<double,2> turned_{};         // where the body faced when it was last turned
     WalkCommand look_{}, walk_{};
     std::int64_t ticket_{};
 };

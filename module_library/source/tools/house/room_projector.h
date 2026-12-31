@@ -10,13 +10,15 @@
 //   1 world      where the room stands in the world x z, the belt's speed x z, and the world's height at the pit's bottom
 //   2 floor      rows*columns*4: height, stretch, 0, solid; rows along +x, columns along +z
 //   3 levels     four numbers a picture: how much of it is there, its core's glow in the middle and at the rim, its glass's own white
-//   4 geometry   one slice of the world's triangles: a row of its number, how many slices there are and what it all is a copy
-//                of, then for each triangle its three corners, its colour and 1 where it shines
+//   4 geometry   one slice of the world's triangles: a row of its number, how many slices there are and how many triangles
+//                in all, then for each triangle its three corners, its colour and 1 where it shines. Slices of other
+//                numbers in all are another world, which takes the place of the last
+//   5 sheet      a picture that plays on the walls, over the world: a U8 tensor [height, width, 4], or F64 numbers, its width and
+//                height, two more, then four from 0 to 1 a point. Its top row comes first, and it goes once round the four walls,
+//                from the corner at +x -z on to the right as seen from inside. Its fourth number is how much of it is there
 // The table's fields backface, fresnel, seam and shadow, where it has them, are the picture's settings: how far the wall's back
 // shows through a wall camera's view, how the side walls mirror, the light along the room's edges, and the occupant's shadow.
-//   5 seat       the eye of somebody in the level the room stands in, x y z, and where it looks
-//   6 level      that level in slices, as geometry: what they see hangs on the wall that opens
-// Pin out: 7, one picture with every screen and wall camera in its own region, a U8 tensor [height, width, 4], top row first:
+// Pin out: 6, one picture with every screen and wall camera in its own region, a U8 tensor [height, width, 4], top row first:
 // one draw makes them all and one copy brings them out. A pass with no news draws nothing.
 #include "row_settings.h"
 
@@ -67,6 +69,6 @@ struct RoomProjectorSettings {
         return true;
     }
 };
-inline constexpr int room_projector_inputs=7;
+inline constexpr int room_projector_inputs=6;
 ITool* make_room_projector();
 } // namespace studio::machines

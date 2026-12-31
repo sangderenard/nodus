@@ -34,6 +34,9 @@ struct SignalRelay {
 // Pins: 0 in, 1 out; ai_route and player_seat also 2 swapped (one byte, latest);
 // player_seat also 3, the seat's receipts, and 4 its reins (six float64: what it has to walk with 0-1, how taut the lead it hangs
 // on is 0-1 and which way x z, and where it faces x z).
+// player_seat reads two fields of its table where it has them: `lead`, the eye of who holds the controls (five numbers, the last two
+// its yaw and pitch), and `observation`, the seat's own (the eye, yaw, pitch, eye level, look). Whenever the first rests, the seat's
+// body is turned to face the same way.
 ITool* make_signal_relay();
 // The terrain geometry fibers. A sender (receiver == false) fans the newest region out on pins 1-3; a receiver takes
 // the newest on pin 0, sends it to the machine it serves on pin 1 (when `forward`) and reports it on pin 2.

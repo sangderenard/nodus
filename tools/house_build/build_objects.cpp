@@ -17,13 +17,16 @@
 // fields) is the data of its table or the settings of its row, laid here once.
 #include "house_build.h"
 #include "player_permissions.h"
+#include "policy_port.h"
 #include "port_empty.h"
 
 #include "house/board_controls.h"
 #include "house/bench_cable_stock.h"
 #include "nodus_shell_contract.h"
 #include "house/phong_board.h"
+#include "house/face_photo.h"
 #include "house/photo_desk.h"
+#include "house/work_view.h"
 #include "house/photo_sync.h"
 #include "house/pond_ground.h"
 #include "house/studio_lights.h"
@@ -1129,6 +1132,7 @@ void lay_inventory(HouseBuild& h) {
         }
     }
     for (const auto& reader : h.inventory_readers) {
+        if (reader.port == "unclaimed fire") continue;      // it goes by whatever works by the trigger first (lay_control_desk)
         h.split(board, "inventory", {reader.port}, 8, true, true);
         h.cable("@" + board + ".inventory:" + reader.port + " > " + reader.to, reader.contract);
     }
@@ -1573,6 +1577,75 @@ void lay_panel_screens(HouseBuild& h) {
     }
 }
 
+// What is drawn as this graph's own cables shows what they carry (map_graph_light "<settings>" <the panel_screen it paints>): the
+// row (house/graph_light.cpp) asks the map's own canvas for its readings, on a hook port of its own.
+void lay_graph_light(HouseBuild& h) {
+    for (auto& line : h.lines_of("map_graph_light")) {
+        std::string product;
+        int panel{};
+        if (!(line >> std::quoted(product) >> panel) || panel < 0 || panel >= studio::machines::raster_panel_count || h.raster_board().empty())
+            throw std::runtime_error("Invalid graph light");
+        std::ifstream file(h.packaged(product),std::ios::binary);
+        const std::string settings{std::istreambuf_iterator<char>(file),{}};
+        if (settings.empty()) throw std::runtime_error("Cannot read " + product);
+        const std::uint64_t size = settings.size();
+        MemoryOutputArchive state;
+        state.write(&size,sizeof(size));
+        state.write(settings.data(),settings.size());
+        const std::string name = "Graph light";
+        const int table = h.table(h.top,name);
+        h.row(h.top,table,"graph_light",state.bytes);
+        const int port = nodus_headless_declare_canvas_port(h.top,"graph_light",GP_CANVAS_PORT_HOOK,0), root = nodus_headless_canvas_root_module(h.top);
+        if (port < 0 || root < 0) throw std::runtime_error("The map has no hook for its graph's light");
+        lay_cable(h.top,{table,row_contact(0,1),root,port},tensors(8));
+        lay_cable(h.top,{root,port,table,row_contact(0,0)},tensors(8));
+        h.cable("@" + name + ".graph_light:2 > @" + h.raster_board() + ".phong_raster:" + std::to_string(studio::machines::raster_panel_pin + panel),
+                "bytes 8 slots 1 keep 1 type abstract-tensor empty skip");
+        h.own_clocks.push_back(name);
+    }
+}
+
+// A level's own camera, where nothing else orders the renderer's photographs. map_level_camera "<camera>" <seconds from round to round>,
+// then map_level_shot "<name>" <eye> <direction> <degrees high> <width> <height> <exposure>, each a photograph in the level's album.
+void lay_level_camera(HouseBuild& h) {
+    using namespace studio::machines;
+    if (!h.has("map_level_camera")) return;
+    FacePhotoSettings camera;
+    std::string name;
+    if (!(h.lines_of("map_level_camera").front() >> std::quoted(name) >> camera.every)) throw std::runtime_error("Invalid level camera");
+    for (auto& line : h.lines_of("map_level_shot")) {
+        auto& shot = camera.shots.emplace_back();
+        std::string title;
+        PhotoOrder order;
+        order.ticket = camera.shots.size();
+        line >> std::quoted(title);
+        for (auto* v : {&order.eye, &order.direction}) for (double& x : *v) line >> x;
+        line >> order.vertical_fov >> order.width >> order.height >> order.ev;
+        if (!line || title.empty()) throw std::runtime_error("Invalid photograph of " + name);
+        std::copy_n(title.begin(), std::min(title.size(), shot.print.name.size() - 1), shot.print.name.begin());
+        shot.print.title = shot.print.name;
+        shot.print.side = {'v', 'i', 'e', 'w'};
+        shot.print.middle = order.eye;
+        shot.print.distance = shot.print.scale = 1.;
+        shot.request = encode_photo_order(order);
+        if (!decode_photo_order(shot.request)) throw std::runtime_error("Invalid photograph " + title);
+    }
+    const auto raster = h.raster_board();
+    if (camera.shots.empty() || raster.empty()) throw std::runtime_error(name + " has nothing to photograph");
+    const auto folder = (h.home / "photos").u8string();
+    const int table = h.table(h.top, name), album = h.table(h.top, name + " album");
+    h.power_board(h.top, table, always_on(), {});
+    h.row(h.top, table, "face_photo", saved(camera));
+    h.power_board(h.top, album, always_on(), {});
+    h.row(h.top, album, "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}}));
+    if (!nodus_headless_set_module_exec_mode(h.top, album, 3)) throw std::runtime_error("Cannot run " + name + "'s album on its own");
+    h.cable("@" + name + ".face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(studio::machines::raster_photo_order_pin),
+            "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+    h.cable("@" + raster + ".phong_raster:" + std::to_string(studio::machines::raster_photo_pin) + " > @" + name + ".face_photo:photo",
+            "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 2 empty skip");
+    h.cable("@" + name + ".face_photo:print > @" + name + " album.photo_album:prints", "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty any");
+}
+
 // The wall press (wall_press_* lines): the row that moves a wall with the Room editor tool. It takes the hand's uses and
 // trigger pulls after the inventory and hands on what is not for a wall (lay_control_desk); the Room edit card answers it
 // (lay_edit_asker). Its parts are the walker's, and the soil outside a wall is the ground's when the house has one.
@@ -1697,6 +1770,7 @@ void lay_control_desk(HouseBuild& h) {
     const bool handheld = !inventory.empty() && h.has("map_inventory_camera") &&
                           h.has("map_studio_spectral_photo") && !photo_desk_board(h).empty();
     const auto cable_stocks = h.lines_of("map_bnc_stock");
+    const bool triggered = std::ranges::any_of(h.inventory_readers, [](const auto& reader) { return reader.port == "unclaimed fire"; });
     if ((wall_press && ground) || (handheld && (wall_press || ground)) ||
         (!cable_stocks.empty() && (wall_press || ground || handheld || cable_stocks.size() > 1)))
         h.split(inventory,"inventory",{"hands"},sizeof(studio::machines::ActorHand),false,false);
@@ -1710,7 +1784,7 @@ void lay_control_desk(HouseBuild& h) {
                 "bytes "+std::to_string(sizeof(studio::machines::InventoryEdit))+" slots 8 empty skip");
     }
     if (handheld) {
-        if (wall_press || ground)
+        if (wall_press || ground || triggered)
             h.split(inventory,"inventory",{"unclaimed fire"},sizeof(studio::machines::AdmittedFire),false,false);
         const auto desk = "@" + photo_desk_board(h) + ".photo_desk:";
         h.cable(hand+"hands > "+desk+"player hands",hands_contract);
@@ -1723,6 +1797,12 @@ void lay_control_desk(HouseBuild& h) {
         h.cable(hand+"unclaimed fire > "+press+"trigger",fire_contract);
         if(actor_uses)h.cable(hand+"actor unclaimed use > "+press+"actor use ray",actor_contract);
         hand=press;
+    }
+    // What a machine of the level works by the trigger (build_chips) hears it once the wall has not taken it.
+    for (const auto& reader : h.inventory_readers) {
+        if (reader.port != "unclaimed fire") continue;
+        if (ground) throw std::runtime_error("Two take the trigger after the wall press: the ground and "+reader.to);
+        h.cable(hand+"unclaimed fire > "+reader.to,reader.contract);
     }
     if (ground) {
         h.cable(hand+"unclaimed use > @Pond ground.pond_ground:use ray",ray_contract+" empty skip");
@@ -1823,7 +1903,7 @@ void lay_control_desk(HouseBuild& h) {
     };
     const auto circuits=rocker_circuits(h);
     const auto chips=chip_controls(h);
-    // A latch that lets go of what someone carries: it goes back to where it is kept.
+    // A latch that lets go of what someone carries: it goes back to where it is kept. Of actor -1 it takes it from whoever presses.
     std::map<std::string,studio::machines::InventoryOrder> releases;
     for (auto& line : h.lines_of("map_item_release")) {
         std::string control;
@@ -1902,6 +1982,7 @@ void lay_control_desk(HouseBuild& h) {
             if(drag)continue;
             face.field="release";
             route(face,"@"+inventory+".inventory:inventory_order",release->second);
+            if (!release->second.actor.valid()) face.actor_offset=offsetof(studio::machines::InventoryOrder,actor);
         }
         else if (const auto chip=chips.find(identity); chip!=chips.end()) {
             BoardControl press{};
@@ -2228,6 +2309,8 @@ void build_blank_inventory(HouseBuild& h) {
 void build_creature_view(HouseBuild& h) {
     if (h.has("map_creature_view")) lay_creature_view(h);
     if (h.has("map_dyno_cell") || h.has("map_bench")) lay_panel_screens(h);
+    lay_graph_light(h);
+    lay_level_camera(h);
     if (!h.has("map_player_journeys")) lay_control_desk(h);
 }
 
@@ -2311,6 +2394,7 @@ void build_objects(HouseBuild& h) {
     lay_inventory(h);
     lay_photo_desk(h);
     lay_panel_screens(h);
+    lay_graph_light(h);
     lay_wall_press(h);
     lay_control_desk(h);
     lay_edit_asker(h);

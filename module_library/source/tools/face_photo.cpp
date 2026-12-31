@@ -3,6 +3,7 @@
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "tool_api.h"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -33,7 +34,12 @@ public:
     }
     void execute_stack(ToolStackContext& ctx) override {
         ctx.succeeded = true;
-        if (!ctx.row_ports || next_ == settings_.shots.size()) return;
+        if (!ctx.row_ports) return;
+        if (next_ == settings_.shots.size()) {
+            if (!(settings_.every > 0) || std::chrono::duration<double>(std::chrono::steady_clock::now() - began_).count() < settings_.every) return;
+            next_ = 0;
+        }
+        if (!next_ && !sent_) began_ = std::chrono::steady_clock::now();
         if (!checked_) {
             checked_=true;
             if (has_bake()) { next_=settings_.shots.size(); return; }
@@ -106,6 +112,7 @@ private:
     FacePhotoSettings settings_;
     PhotoPrint print_{};
     std::size_t next_{};
+    std::chrono::steady_clock::time_point began_{};      // when it began the present round
     bool sent_{}, checked_{};
 };
 }
