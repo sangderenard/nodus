@@ -901,6 +901,12 @@ add_executable(work_cable_test tests/work_cable_test.cpp)
 target_include_directories(work_cable_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(work_cable_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(work_cable_test PUBLIC cxx_std_20)
+# The creature trainer's wire rows, the law worker and the compiled Adam chip in a closed loop; it is run by hand, with the chips' folders.
+add_executable(creature_trainer_test tests/creature_trainer_test.cpp)
+target_include_directories(creature_trainer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_definitions(creature_trainer_test PRIVATE NOMINMAX)
+target_link_libraries(creature_trainer_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(creature_trainer_test PRIVATE cxx_std_20)
 # Cables introduced over a hub: an instance opens one with no address and no key of its own.
 add_executable(link_udp_test tests/link_udp_test.cpp)
 target_include_directories(link_udp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
