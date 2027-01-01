@@ -6,7 +6,7 @@
 //   map_chip_machine "<unit>" "<board>" "<program>"                the unit as placed, its table's name, its program's file
 //   map_rack_strip   "<strip>" "<board>" ...                       a rack's power strip on the floor outlet, and the boards plugged into it
 //   map_chip_cable   "<board>" "<port>" "<board>" "<port>" <kind>  kind newest: a reader behind gets only the newest;
-//                    every: each one; packet:<bytes> the newest plain message; queue:<bytes> each one; poses: the walker's pose edits. A board may also be "walker", "raster" or "inventory"
+//                    every: each one; packet:<bytes> the newest plain message; queue:<bytes> each one; poses: the walker's pose edits. A board may also be "walker", "raster", "inventory" or "trigger"
 //   map_chip_control "<control>" "<board>" "<field>" <op> <value> <lo> <hi>   what a press does to the board's field
 //   timing_crystal   the crystal on each board
 //
@@ -322,6 +322,8 @@ void build_chip_machines(HouseBuild& h) {
     for (auto& line : h.lines_of("map_walk_board")) line >> std::quoted(walker);
     std::string inventory;
     for (auto& line : h.lines_of("map_inventory_board")) line >> std::quoted(inventory);
+    std::string trigger;    // the pistols' board: what leaves a muzzle
+    for (auto& line : h.lines_of("map_projectile_trigger_board")) line >> std::quoted(trigger);
     std::string mains;      // the map's own way in: the floor outlet its cabinet is plugged into
     for (auto& line : h.lines_of("map_blank_power")) line >> std::quoted(mains);
     for (auto& line : h.lines_of("map_rack_strip")) {
@@ -359,6 +361,7 @@ void build_chip_machines(HouseBuild& h) {
         if (board == "walker") return {walker, "walk_collide", port};
         if (board == "mains") return {mains, "power_switch", port};
         if (board == "inventory" && out) return {inventory, "inventory", port};
+        if (board == "trigger" && out) return {trigger, "projectile_trigger", port};
         if (board == "window" && !out) return {"Native head service", "tcp_byte_stream", "send"};
         if (board == "graph" && out) return {"Running services", "running_services", port};
         if (board == "raster")

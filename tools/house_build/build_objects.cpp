@@ -2001,8 +2001,9 @@ void lay_control_desk(HouseBuild& h) {
         h.cable("@"+walker+".walk_collide:live fire > @"+circuit+"/"+chip+".house_map:live fire",
                 "bytes "+std::to_string(sizeof(studio::machines::LiveFireIntent))+" slots 8 empty skip");
     }
-    if(!inventory.empty()&&h.has("map_projectile_trigger")) {
-        auto triggers=h.lines_of("map_projectile_trigger");
+    // A level whose own machine takes the shot has the trigger board alone, without the house's flight boards.
+    if(!inventory.empty()&&(h.has("map_projectile_trigger")||h.has("map_projectile_trigger_board"))) {
+        auto triggers=h.lines_of(h.has("map_projectile_trigger")?"map_projectile_trigger":"map_projectile_trigger_board");
         std::string destination;
         if(triggers.size()!=1||!(triggers.front()>>std::quoted(destination))||destination.empty())
             throw std::runtime_error("Invalid projectile trigger board");
