@@ -17,7 +17,7 @@
 
 namespace house_build {
 
-struct PolicyLink { const char* table; const char* hook; std::uint16_t port; };
+struct PolicyLink { const char* table; const char* hook; std::uint16_t port, service = 0; };   // service: a window's link, whose service's first port this is
 inline constexpr PolicyLink page_policy{"Graph policy port", "graph_policy", 18830}, head_policy{"Native head graph link", "graph_policy_head", 18816},
                             solver_policy{"Graph solver link", "graph_policy_solver", 18831};
 // Any graph can have these ports. Two on one machine need ports of their own: the page's is `first`, the solver's the
@@ -37,6 +37,7 @@ inline nodus::net::TcpByteStreamConfig policy_stream_config(const PolicyLink& li
     config.pending_frames = 4;
     config.send_bytes = -1;
     config.receive_bytes = -1;
+    if (dial) config.service_port = link.service;
     return config;
 }
 

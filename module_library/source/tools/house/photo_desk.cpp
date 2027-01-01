@@ -268,6 +268,7 @@ private:
         order.width = int(std::lround(kLongest * std::min(1., pose.aspect)));
         order.height = int(std::lround(kLongest * std::min(1., 1. / pose.aspect)));
         order.player_view = true;
+        order.job = RenderJob::player_camera;
         order.player_quality = quality;
         order.subject = kAsBuilt;
         for (const auto& [unit, matrix] : stands_) if (matrix != kAsBuilt) order.stands.emplace_back(unit, matrix);

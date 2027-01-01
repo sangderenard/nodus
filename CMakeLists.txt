@@ -1269,6 +1269,39 @@ target_link_libraries(graph_view_row_test PRIVATE nodus_tensor_core)
 target_compile_features(graph_view_row_test PUBLIC cxx_std_20)
 target_compile_definitions(graph_view_row_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 
+# The light that runs along what is drawn as this graph's own cables, with the test as the hook port it asks.
+add_executable(graph_light_row_test tests/graph_light_row_test.cpp)
+target_include_directories(graph_light_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(graph_light_row_test PRIVATE nodus_tensor_core)
+target_compile_features(graph_light_row_test PUBLIC cxx_std_20)
+target_compile_definitions(graph_light_row_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME graph_light_row_test COMMAND graph_light_row_test)
+
+# The list of running services, with the test as the hook port it asks.
+add_executable(running_services_row_test tests/running_services_row_test.cpp)
+target_include_directories(running_services_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(running_services_row_test PRIVATE nodus_tensor_core)
+target_compile_features(running_services_row_test PUBLIC cxx_std_20)
+target_compile_definitions(running_services_row_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME running_services_row_test COMMAND running_services_row_test)
+
+# The rack's camera: when it asks for a photograph.
+add_executable(face_photo_row_test tests/face_photo_row_test.cpp)
+target_include_directories(face_photo_row_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(face_photo_row_test PRIVATE nodus_tensor_core)
+target_compile_features(face_photo_row_test PUBLIC cxx_std_20)
+target_compile_definitions(face_photo_row_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME face_photo_row_test COMMAND face_photo_row_test)
+
+add_executable(graph_view_buds_test tests/graph_view_buds_test.cpp)
+target_include_directories(graph_view_buds_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_compile_features(graph_view_buds_test PUBLIC cxx_std_20)
+target_compile_definitions(graph_view_buds_test PRIVATE NOMINMAX)
+
 # The graph solver's search, on made-up graphs whose best state is known.
 add_executable(graph_solver_test tests/graph_solver_test.cpp)
 target_include_directories(graph_solver_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

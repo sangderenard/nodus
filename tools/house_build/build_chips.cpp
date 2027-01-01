@@ -296,7 +296,7 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
             if (!s.valid()) throw std::runtime_error(board + ": the projector's regions do not fit its picture");
             const int row = h.row(canvas, table, "room_projector", saved(s));
             int pin = 0;
-            for (const char* port : {"in occupant_eye", "in world", "in floor", "in levels", "in geometry", "in seat", "in level", "out picture"}) out.ports[port] = {row, pin++};
+            for (const char* port : {"in occupant_eye", "in world", "in floor", "in levels", "in geometry", "in sheet", "out picture"}) out.ports[port] = {row, pin++};
         } else throw std::runtime_error(board + ": a chip program has no step " + key);
     }
     if (passive && !photos.states.empty()) h.row(canvas, table, "board_controls", saved(photos));
@@ -359,6 +359,8 @@ void build_chip_machines(HouseBuild& h) {
         if (board == "walker") return {walker, "walk_collide", port};
         if (board == "mains") return {mains, "power_switch", port};
         if (board == "inventory" && out) return {inventory, "inventory", port};
+        if (board == "window" && !out) return {"Native head service", "tcp_byte_stream", "send"};
+        if (board == "graph" && out) return {"Running services", "running_services", port};
         if (board == "raster")
             return {raster, "phong_raster", port == "claim" ? std::to_string(raster_claim_pin) : port == "mesh" ? "28" :
                     port.starts_with("panel ") ? std::to_string(raster_panel_pin + std::stoi(port.substr(6))) : port};

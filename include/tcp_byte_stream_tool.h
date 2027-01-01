@@ -27,12 +27,16 @@ struct TcpByteStreamConfig {
     // A device peer uses the same local stream as a dialer. Reconnectable
     // streams retain admitted records but discard incomplete socket frames.
     bool dial=false, reconnectable=false, zero_on_disconnect=false;
+    // Nonzero on a reconnecting dialer: the first port of the service it dials. It then has a fourth pin, "service", and an int32
+    // there, another service's first port, has it leave this one and dial the same stream of that one.
+    std::uint16_t service_port=0;
     bool serialize(OutputArchive& out) const {
-        const std::uint32_t head[3]={0x31424354,3,static_cast<std::uint32_t>(id.size())};
+        const std::uint32_t head[3]={0x31424354,service_port?4u:3u,static_cast<std::uint32_t>(id.size())};
         const std::uint64_t values[4]={port,maximum_frame_bytes,pending_frames,broadcast_readers};
         const std::int32_t pins[2]={send_bytes,receive_bytes};
         const std::uint8_t transport[3]={std::uint8_t(dial),std::uint8_t(reconnectable),std::uint8_t(zero_on_disconnect)};
-        return out.write(head,sizeof(head)) && out.write(id.data(),id.size()) && out.write(values,sizeof(values)) && out.write(pins,sizeof(pins)) && out.write(transport,sizeof(transport));
+        return out.write(head,sizeof(head)) && out.write(id.data(),id.size()) && out.write(values,sizeof(values)) && out.write(pins,sizeof(pins)) && out.write(transport,sizeof(transport)) &&
+            (!service_port || out.write(&service_port,sizeof(service_port)));
     }
 };
 
@@ -54,8 +58,8 @@ public:
         if(index==1&&!config_.broadcast_readers)return {ToolPortKind::Return,1};
         return {};
     }
-    // send, receive and, on a reconnecting dialer, whether it is connected (int32, sent when it changes)
-    int32_t row_port_count() const override { return config_.send_bytes || config_.receive_bytes ? config_.dial && config_.reconnectable ? 3 : 2 : 0; }
+    // send, receive and, on a reconnecting dialer, whether it is connected (int32, sent when it changes) and the service it is to dial
+    int32_t row_port_count() const override { return config_.send_bytes || config_.receive_bytes ? config_.dial && config_.reconnectable ? config_.service_port ? 4 : 3 : 2 : 0; }
     ToolRowPort row_port(int32_t pin) const override;
     void initialize(const ToolInitContext&) override;
     void shutdown() override;

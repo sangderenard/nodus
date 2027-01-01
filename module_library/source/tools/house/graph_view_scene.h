@@ -94,6 +94,7 @@ public:
     // The curves, which change only when the graph does; what each vertex carries; and how lit it is.
     // The buds' strips (graph_view_buds.h); `stages` is how far each has grown, shrunk to a unit, and how lit it is.
     std::vector<std::array<float, 3>> stages;
+    std::vector<float> rises;                      // how much further each unit's stem has grown since it stood
     std::vector<std::array<float, 4>> flows;       // where what crosses a handed-over bud's roots stands on it, out and back, and whether any goes
     void buds(const std::vector<Bud>& all) {
         std::vector<float> v;
@@ -111,7 +112,7 @@ public:
                     if (i < m) { const auto k = base + std::uint32_t(i) * 2; index.insert(index.end(), {k, k + 1, k + 2, k + 2, k + 1, k + 3}); }
                 }
             }
-            runs_.push_back({from, index.size() - from, b.mid, b.seat});
+            runs_.push_back({from, index.size() - from, b.mid, b.seat, b.base, b.pack});
         }
         fill(5, v, static_draw);
         BindBuffer(index_buffer, buffers_[6]);
@@ -260,6 +261,8 @@ public:
                 const auto& r = runs_[i];
                 Uniform3f(GetUniformLocation(buds_, "stage"), stages[i][0], stages[i][1], stages[i][2]);
                 { const std::array<float, 4> f = i < flows.size() ? flows[i] : std::array<float, 4>{}; Uniform4f(GetUniformLocation(buds_, "flow"), f[0], f[1], f[2], f[3]); }
+                Uniform4f(GetUniformLocation(buds_, "base"), r.base[0], r.base[1], r.base[2], r.base[3]);
+                Uniform2f(GetUniformLocation(buds_, "rise"), i < rises.size() ? rises[i] : 0.f, r.pack);
                 Uniform3f(GetUniformLocation(buds_, "mid"), r.mid[0], r.mid[1], r.mid[2]);
                 Uniform3f(GetUniformLocation(buds_, "seat"), r.seat[0], r.seat[1], r.seat[2]);
                 DrawElements(GL_TRIANGLES, GLsizei(r.count), GL_UNSIGNED_INT, reinterpret_cast<const void*>(std::uintptr_t(r.from * 4)));
@@ -301,7 +304,7 @@ private:
 #undef X
     nodus::gpu::gl_context::Offscreen context_;   // its objects go with it
     GLuint curves_{}, flat_{}, buds_{}, glass_{}, letters_{}, buffers_[7]{}, frames_[2]{}, stores_[2]{};
-    struct Run { std::size_t from, count; V mid, seat; };
+    struct Run { std::size_t from, count; V mid, seat; std::array<float, 4> base; float pack; };
     std::vector<Run> runs_;
     GLsizei count_{};
     int wide_{}, high_{};

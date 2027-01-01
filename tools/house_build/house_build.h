@@ -124,6 +124,7 @@ struct HouseBuild {
     void split(const std::string& place, const std::string& row, const std::vector<std::string>& names, std::uint32_t bytes,
                bool tensors, bool newest);
     // The table alone: in at port 0, out at 1 and on.
+    static constexpr std::uint32_t split_outputs = 8;
     void split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest);
     struct Split { std::string row, table; std::set<std::string> names; std::uint32_t used{}; };
     std::multimap<std::string, Split> splits;                 // by the source table's identity
@@ -240,6 +241,7 @@ void build_device_peer(HouseBuild&,const std::filesystem::path&); // independent
 void build_benches(HouseBuild&);        // map_bench, map_phosphor: a bench of instruments, each its own table, and its tube's screen
 void build_plants(HouseBuild&);         // map_plants: object tables of growing plants, cabled to the walker
 void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
+void build_running_services(HouseBuild&);  // map_running_services: before the machine that reads it
 void build_chip_machines(HouseBuild&);  // map_chip_machine: machines whose tables their package's chip programs spell out
 // A control that belongs to a chip machine: the table it is on and what a press does there (map_chip_control).
 struct ChipControl { std::string board; std::vector<std::uint8_t> press; };

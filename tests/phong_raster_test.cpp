@@ -115,12 +115,12 @@ int main(int argc, char** argv) {
                   back->direction==order.direction && back->up==order.up && back->vertical_fov==40. && back->ev==-.25 && back->studio==order.studio &&
                   back->subject==order.subject && back->parts==order.parts && back->stands==order.stands,"round trip"))return 1;
         auto background=order;
-        background.idle=true;
+        background.job=RenderJob::rack_photograph;
         const auto patient=decode_photo_order(encode_photo_order(background));
         background.window=PhotoWindow{8,8,16,6};
         const auto cropped=decode_photo_order(encode_photo_order(background));
-        if(!check(!back->idle && patient && patient->idle && !patient->window && patient->stands==order.stands &&
-                  cropped && cropped->idle && cropped->window==background.window,"background orders"))return 1;
+        if(!check(back->job==RenderJob::studio_photograph && patient && patient->job==RenderJob::rack_photograph && !patient->window && patient->stands==order.stands &&
+                  cropped && cropped->job==RenderJob::rack_photograph && cropped->window==background.window,"background orders"))return 1;
         const auto refused=[&](std::size_t at,double value) {
             auto bad=words;bad[at]=value;
             return !decode_photo_order(bad);
@@ -406,7 +406,9 @@ int main(int argc, char** argv) {
             for (int i = 14; i < argc; ++i) order.studio[std::size_t(i-14)] = std::atof(argv[i]);
             for (int run = 0; run < 2; ++run) {
                 const auto begun = std::chrono::steady_clock::now();
-                const auto pixels = capture_photo(raster,order);
+                Photographing work;
+                work.order = order;
+                const auto pixels = capture_photo(raster,work,std::chrono::steady_clock::time_point::max());
                 std::printf("ok   photo %dx%d of the house in %.0f ms\n",order.width,order.height,
                             std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count());
                 std::ofstream out(argv[2],std::ios::binary);
@@ -871,10 +873,13 @@ int main(int argc, char** argv) {
         if(!check(red[0]>100 && white[0]>100 && red[1]/red[0]<white[1]/white[0],"the panel's picture is not on its glass"))return 1;
         order.ticket=7;order.width=2048;order.height=1024;
         const auto begun=std::chrono::steady_clock::now();
-        send(encode_photo_order(order));tick();
+        send(encode_photo_order(order));
+        int parts=0;                                                            // the mixer gives it its 25 ms at a time
+        do { tick();++parts; } while(pins.outputs[raster_photo_pin].empty() && parts<400);
+        if(!check(parts>1,"a large picture was taken in one go"))return 1;
         const double ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begun).count();
         if(!check(answered(7,&large),"no large picture"))return 1;
-        std::printf("ok   phong_raster photo: subject in and out, 2048x1024 of the small scene in %.0f ms\n",ms);
+        std::printf("ok   phong_raster photo: subject in and out, 2048x1024 of the small scene in %.0f ms, %d parts\n",ms,parts);
 
         // The live draw: with the subject it differs, and after it is removed it is the draw from before.
         Raster live;

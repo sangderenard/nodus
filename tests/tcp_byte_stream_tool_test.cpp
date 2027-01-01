@@ -169,6 +169,34 @@ int main(){
     dialer.initialize({});dialer_ports.send(0,inbound);
     for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i){dialer_ports.run(dialer);listener_ports.run(listener);}
     assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    // Told another service's first port, a dialer leaves the one it is joined to and dials the same stream of that one.
+    nodus::net::TcpByteStreamTool elsewhere(record_config);
+    elsewhere.initialize({});
+    dialer.shutdown();
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i)listener_ports.run(listener);
+    (void)listener_ports.take<std::array<std::uint8_t,4>>(1);
+    peer_config.port=listener.listen_port();peer_config.service_port=std::uint16_t(peer_config.port-3);
+    dialer.configure(peer_config);dialer.initialize({});
+    assert(dialer.row_port_count()==4);
+    {
+        MemoryOutputArchive state;
+        assert(dialer.serialize(state));
+        MemoryInputArchive read(state.bytes);
+        nodus::net::TcpByteStreamTool restored;
+        assert(restored.deserialize(read) && restored.config().service_port==peer_config.service_port && restored.config().port==peer_config.port);
+    }
+    house_test::Ports moving_ports,elsewhere_ports;
+    elsewhere_ports.available[1]=moving_ports.available[2]=true;moving_ports.send(0,inbound);
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i){moving_ports.run(dialer);listener_ports.run(listener);}
+    assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    moving_ports.send(3,std::int32_t(elsewhere.listen_port()-3));
+    moving_ports.run(dialer);
+    moving_ports.send(0,inbound);
+    for(int i=0;i<1000&&elsewhere_ports.outputs[1].empty();++i){moving_ports.run(dialer);elsewhere_ports.run(elsewhere);listener_ports.run(listener);}
+    assert((elsewhere_ports.take<std::array<std::uint8_t,4>>(1)==inbound));
+    for(int i=0;i<1000&&listener_ports.outputs[1].empty();++i)listener_ports.run(listener);
+    assert((listener_ports.take<std::array<std::uint8_t,4>>(1)==std::array<std::uint8_t,4>{}));      // the keys it held there are let go
+    elsewhere.shutdown();
     dialer.shutdown();listener.shutdown();
     nodus::net::TcpByteStreamConfig broadcast_config;
     broadcast_config.id="nodus.tcp.broadcast.proof";
