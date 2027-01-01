@@ -699,6 +699,20 @@ set(NODUS_HEADLESS_SOURCES
   src/headless/nodus_mesh_crypto.cpp
 )
 add_library(nodus_headless SHARED ${NODUS_HEADLESS_SOURCES})
+set(NODUS_TURING_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../turing" CACHE PATH
+    "Turing checkout supplying the vendored PCRE2 implementation for re")
+set(NODUS_REGEX_DIR "${NODUS_TURING_ROOT}/src/compiler/native_regex")
+if(EXISTS "${NODUS_REGEX_DIR}/CMakeLists.txt")
+  add_subdirectory("${NODUS_REGEX_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/native_regex" EXCLUDE_FROM_ALL)
+  function(nodus_link_regex target)
+    target_sources(${target} PRIVATE src/headless/regex_request.cpp)
+    target_include_directories(${target} PRIVATE "${NODUS_REGEX_DIR}")
+    target_link_libraries(${target} PRIVATE pcre2-8-static)
+  endfunction()
+  nodus_link_regex(nodus_headless)
+else()
+  message(STATUS "re row disabled. Set NODUS_TURING_ROOT to a Turing checkout with native_regex.")
+endif()
 target_compile_definitions(nodus_headless PRIVATE NODUS_HEADLESS_BUILD=1)
 if(NODUS_MESH_CRYPTO)
   target_compile_definitions(nodus_headless PRIVATE NODUS_MESH_CRYPTO=1)
@@ -746,6 +760,9 @@ list(FILTER NODUS_ROW_TOOL_SOURCES EXCLUDE REGEX "/compiled_table_[^/]*\.cpp$")
 set(NODUS_ROW_TOOL_TARGETS)
 foreach(row_source IN LISTS NODUS_ROW_TOOL_SOURCES)
   get_filename_component(row_id "${row_source}" NAME_WE)
+  if(row_id STREQUAL "re" AND NOT TARGET pcre2-8-static)
+    continue()
+  endif()
   add_library(${row_id} SHARED "${row_source}")
   target_include_directories(${row_id} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include" "${NODUS_ROW_TOOL_DIR}")
@@ -1173,6 +1190,14 @@ target_include_directories(phong_raster_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
 target_link_libraries(phong_raster_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
 target_compile_features(phong_raster_test PUBLIC cxx_std_20)
 target_compile_definitions(phong_raster_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+
+add_executable(phong_still tools/phong_still.cpp)
+nodus_fast_gl(phong_still)
+target_include_directories(phong_still PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(phong_still PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(phong_still PUBLIC cxx_std_20)
+target_compile_definitions(phong_still PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 
 add_executable(house_rows_test tests/house_rows_test.cpp)
 target_include_directories(house_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1604,6 +1629,9 @@ if(TRUE)
   # into this image, so the host loads and saves every canvas-file record and attaches cron, compile hosts and links
   # exactly as the headless library does, on the one copy of the engine below.
   add_executable(frontend_shell tools/frontend_shell.cpp ${NODUS_HEADLESS_SOURCES})
+  if(COMMAND nodus_link_regex)
+    nodus_link_regex(frontend_shell)
+  endif()
   nodus_fast_gl(frontend_shell)
   target_include_directories(frontend_shell PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_compile_definitions(frontend_shell PRIVATE NODUS_HEADLESS_STATIC=1 NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -1766,6 +1794,12 @@ else()
 endif()
 
 enable_testing()
+if(TARGET re)
+  add_executable(regex_row_test tests/regex_row_test.cpp module_library/source/tools/re.cpp)
+  target_link_libraries(regex_row_test PRIVATE nodus_headless canvas_tables_static)
+  target_compile_definitions(regex_row_test PRIVATE NOMINMAX)
+  add_test(NAME regex_row_test COMMAND regex_row_test)
+endif()
 
 # Python interpreter for tests/tools.
 if(NODUS_PYTHON_EXECUTABLE)
@@ -2737,6 +2771,14 @@ target_link_libraries(field_tensors_test PRIVATE nodus_tensor_core)
 target_compile_features(field_tensors_test PRIVATE cxx_std_20)
 target_compile_definitions(field_tensors_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME field_tensors_test COMMAND field_tensors_test)
+add_executable(avatar_projector_physics_test tests/avatar_projector_physics_test.cpp
+  module_library/source/tools/house/avatar_projector.cpp)
+target_include_directories(avatar_projector_physics_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(avatar_projector_physics_test PRIVATE nodus_tensor_core)
+target_compile_features(avatar_projector_physics_test PRIVATE cxx_std_20)
+target_compile_definitions(avatar_projector_physics_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME avatar_projector_physics_test COMMAND avatar_projector_physics_test)
 
 add_executable(nodus_text_adventure_lay tools/text_adventure_lay.cpp src/frame_tensor_packet_tool.cpp
   module_library/source/tools/house/walk_world.cpp)
