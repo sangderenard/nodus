@@ -77,7 +77,8 @@ function shellOf(g,p,lay,ball){ const latitude=ball.sliceBand||BAND, strips=[], 
   if(near&&g.unit){ const lift=plus(ball.c,du,R*1.02), pts=[]; for(let k=0;k<=BUDSTEPS;k++) pts.push(bend(u,lift,lift,near,k/BUDSTEPS)); line(pts,.95,1.18,STEEL,2.2); }
   const mid=near?plus(ball.c,unitOf(plus(near,ball.c,-1)),R*1.03):plus(ball.c,du,R);
   return {g,strips,dots:[],mid,seat:mid,ink:STEEL,called:g.tables.length,name:g.forming?fusingName(g.forming):g.tables.length+' tables run as one row, asleep inside'}; }
-const fusingFor=s=>s<60?s+' s':Math.floor(s/60)+' min '+s%60+' s', fusingName=f=>f.now+', '+fusingFor(f.for);
+)JS"
+R"JS(const fusingFor=s=>s<60?s+' s':Math.floor(s/60)+' min '+s%60+' s', fusingName=f=>f.now+', '+fusingFor(f.for);
 // A unit's bud flowers out of the shell. What its tables were joined to it keeps: every cable that comes to one of them from
 // outside goes on from where it ends, thinner and thinner, like a tendril. Together they are its soil: they lie on the shell round
 // it and crest at the radius of the unit test's sphere (SOIL). From a ring round the bud they rise to its ball, which stands clear

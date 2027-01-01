@@ -60,7 +60,7 @@ int main() {
     token=geometry_tensor(header,delta_poses,meshes,delta_inputs);
     assert(token && source.append(token,header));
     nodus_tensor_destroy(token);
-    source.configure({});
+    source.configure(GeometryArchiveSettings{});
     const auto first_target=archive_refinement_source(archive,{{{21,0},2,0},8,4});
     const auto target=archive_refinement_source(archive,{{{21,1},2,0},8,4});
     assert(first_target && target);

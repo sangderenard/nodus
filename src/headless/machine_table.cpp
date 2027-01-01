@@ -47,8 +47,9 @@ bool adopt_row_tool(const std::string& receipt, std::string* error) {
 #ifdef NODUS_REPO_ROOT
     const std::string nodus_root = NODUS_REPO_ROOT;
 #else
-    return refuse(error, receipt + ": this program was built without NODUS_REPO_ROOT, so it adopts no row tool");
+    const std::string nodus_root;
 #endif
+    if (nodus_root.empty()) return refuse(error, receipt + ": this program was built without NODUS_REPO_ROOT, so it adopts no row tool");
     std::string library = (std::filesystem::path(receipt).parent_path() / "module_library").string();
     {
         std::lock_guard<std::mutex> lock(adopted_mutex);
