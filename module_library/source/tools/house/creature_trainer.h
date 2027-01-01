@@ -59,7 +59,125 @@ struct CreatureTrainerSettings {
     }
 };
 
-template<bool Input> class CreatureTrainerWire final : public ITool {
+// What every board that orders tries does alike, whether its network learns by a gradient (here) or by descent (creature_breeder.h).
+struct CreatureTries {
+    static std::span<double> field(const ToolStackContext& ctx, const char* name, std::size_t length) {
+        std::uint64_t count{}; const char* storage{};
+        auto* data = ctx.object->field(ctx.object->host, name, &count, &storage);
+        if (!data || count != length || !storage || std::strcmp(storage, "float64")) throw std::runtime_error(name);
+        return {static_cast<double*>(data), length};
+    }
+    static double& one(const ToolStackContext& ctx, const char* name) { return field(ctx, name, 1)[0]; }
+    static std::uint64_t tensor_of(std::span<const double> values, std::initializer_list<std::uint64_t> shape) {
+        const auto made = nodus_tensor_create(NODUS_DTYPE_F64, std::int32_t(shape.size()), shape.begin());
+        if (made && nodus_tensor_write(made, 0, values.data(), std::int64_t(values.size_bytes())) != std::int64_t(values.size_bytes())) { nodus_tensor_destroy(made); return 0; }
+        return made;
+    }
+    static bool send(const ToolRowPortAccess& ports, int pin, std::uint64_t tensor) {
+        if (tensor && ports.publish(ports.host, pin, &tensor, sizeof(tensor))) return true;
+        if (tensor) nodus_tensor_destroy(tensor);
+        return false;
+    }
+    static nodus::link::TensorBytes bytes_of(std::span<const double> values) {
+        nodus::link::TensorBytes b;
+        b.dtype = NODUS_DTYPE_F64;
+        b.shape = {std::uint64_t(values.size())};
+        b.bytes.resize(values.size_bytes());
+        std::memcpy(b.bytes.data(), values.data(), values.size_bytes());
+        return b;
+    }
+    static bool read(const nodus::link::WorkOutputs& answer, std::uint64_t at, std::span<double> to) {
+        for (const auto& [address, state] : answer.state)
+            if (address == at && state.size() == to.size_bytes()) { std::memcpy(to.data(), state.data(), state.size()); return true; }
+        return false;
+    }
+    static std::size_t bed_numbers(const CreatureTrainerSettings& s) { return std::size_t(s.animals * s.beds * s.state); }
+    // The next answer on the cable, if there is one.
+    static bool answered(const ToolRowPortAccess& ports, int pin, nodus::link::WorkOutputs& answer) {
+        std::uint64_t tensor{}; std::size_t got{};
+        if (!ports.consume(ports.host, pin, &tensor, sizeof(tensor), &got) || got != sizeof(tensor) || !tensor) return false;
+        NodusTensorDesc desc{};
+        std::vector<std::uint8_t> bytes;
+        if (nodus_tensor_describe(tensor, &desc) == NODUS_OK && desc.dtype == NODUS_DTYPE_U8) {
+            bytes.resize(std::size_t(desc.total_bytes));
+            if (nodus_tensor_read(tensor, 0, bytes.data(), std::int64_t(bytes.size())) != std::int64_t(bytes.size())) bytes.clear();
+        }
+        nodus_tensor_destroy(tensor);
+        return !bytes.empty() && nodus::link::decode_outputs(bytes, answer);
+    }
+    // What a try said, its film, and where a fall ended, into the board. Which animal, goal and try it was travel in the order's own number.
+    static bool note(const ToolStackContext& ctx, const CreatureTrainerSettings& s, const nodus::link::WorkOutputs& answer) {
+        namespace t = creature_try;
+        one(ctx, "trainer_answers") += 1.;                      // an order is no longer out, whatever came of it
+        auto& refused = one(ctx, "trainer_refused");
+        const auto told = field(ctx, "trainer_told", t::told);
+        std::vector<double> said(t::told);
+        if (answer.status || !read(answer, t::at_told, said)) { refused += 1.; return false; }
+        refused = 0.;
+        std::ranges::copy(said, told.begin());
+        const std::uint64_t who = answer.id & 0xffff, goal = answer.id >> 16 & 0xff;
+        if (who >= s.animals || goal >= s.goals) return false;
+        const auto was = field(ctx, "trainer_was", 3);
+        was[0] = double(who); was[1] = double(goal); was[2] = double(answer.id >> 24);
+        read(answer, t::at_film, field(ctx, "trainer_film", std::size_t(s.frames * s.wide)));
+        if (std::int32_t(goal) == s.fall && told[t::ran] > .5 && told[t::high] < .6) {
+            const auto count = field(ctx, "trainer_bed_count", std::size_t(s.animals));
+            const auto slot = std::size_t(count[who]) % std::size_t(s.beds);
+            if (read(answer, t::at_last, field(ctx, "trainer_beds", bed_numbers(s)).subspan((std::size_t(who * s.beds) + slot) * std::size_t(s.state), std::size_t(s.state)))) count[who] += 1.;
+        }
+        return true;
+    }
+    // Whoever draws or reads along hears of a try once. One with its cable full misses it; nobody here waits for them.
+    static void tell(const ToolStackContext& ctx, const CreatureTrainerSettings& s, const ToolRowPortAccess& ports, int film, int words) {
+        if (!ports.can_publish(ports.host, film, 1) || !ports.can_publish(ports.host, words, 1)) return;
+        const auto was = field(ctx, "trainer_was", 3), told = field(ctx, "trainer_told", creature_try::told);
+        std::vector<double> line(was.begin(), was.end());
+        line.push_back(one(ctx, "trainer_steps"));
+        line.insert(line.end(), told.begin(), told.end());
+        if (send(ports, film, tensor_of(field(ctx, "trainer_film", std::size_t(s.frames * s.wide)), {s.frames, s.wide})))
+            send(ports, words, tensor_of(line, {std::uint64_t(line.size())}));
+    }
+    // Which animal and goal come at a turn, and where it starts from: `bed` is left empty unless it is to get up from a fall of its own.
+    struct Lesson { std::uint64_t who{}; std::int32_t goal{}; double seed{}; std::vector<double> bed; bool lain{}; };
+    static Lesson lesson(const ToolStackContext& ctx, const CreatureTrainerSettings& s, std::uint64_t turn) {
+        Lesson l;
+        const auto seed = std::uint64_t(one(ctx, "seed"));
+        const double only = one(ctx, "only");
+        std::vector<std::uint64_t> deck(std::size_t(s.animals));
+        std::iota(deck.begin(), deck.end(), 0u);
+        std::mt19937_64 dice(seed * 1000003u + turn / s.animals);      // every animal once before any comes again
+        for (std::size_t i = deck.size(); i > 1; --i) std::swap(deck[i - 1], deck[std::size_t(dice() % i)]);
+        l.who = deck[std::size_t(turn % s.animals)];
+        l.goal = only >= 1. && only <= double(s.goals) ? s.goal(std::uint64_t(only) - 1) : s.goal(turn);
+        l.seed = double((seed * 65537u + turn) & ((std::uint64_t(1) << 52) - 1));
+        const auto state = std::size_t(s.state);
+        l.bed.resize(state);
+        const double lain = field(ctx, "trainer_bed_count", std::size_t(s.animals))[l.who];
+        l.lain = l.goal == s.rise && lain >= 1.;
+        if (l.lain) {
+            const auto kept = std::min<std::uint64_t>(std::uint64_t(lain), s.beds);
+            const auto from = field(ctx, "trainer_beds", bed_numbers(s)).subspan(std::size_t(l.who * s.beds + dice() % kept) * state, state);
+            std::ranges::copy(from, l.bed.begin());
+        }
+        return l;
+    }
+    static bool order(const ToolRowPortAccess& ports, int pin, const CreatureTrainerSettings& s, std::uint64_t turn, std::span<const double> w, const Lesson& l, double cap) {
+        namespace t = creature_try;
+        const double ask[t::ask] = {double(l.who), double(l.goal), l.seed, double(l.lain), s.most_ticks, cap};
+        nodus::link::WorkItem item;
+        item.id = turn << 24 | std::uint64_t(l.goal) << 16 | l.who;
+        item.definition = s.program;
+        item.inputs = {bytes_of(w), bytes_of(ask), bytes_of(l.bed)};
+        item.outputs = {t::at_gradient, t::at_told, t::at_last, t::at_film};
+        const auto bytes = nodus::link::encode_work(item);
+        const std::uint64_t shape[1] = {bytes.size()};
+        const auto made = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
+        if (made && nodus_tensor_write(made, 0, bytes.data(), std::int64_t(bytes.size())) != std::int64_t(bytes.size())) { nodus_tensor_destroy(made); return false; }
+        return send(ports, pin, made);
+    }
+};
+
+template<bool Input> class CreatureTrainerWire final : public ITool, CreatureTries {
 public:
     const char* id_cstr() const noexcept override { return Input ? "creature_trainer_in" : "creature_trainer_out"; }
     const char* name_cstr() const noexcept override { return Input ? "Finished tries" : "Tries on order, weights and films"; }
@@ -82,58 +200,16 @@ public:
     }
 
 private:
-    static std::span<double> field(const ToolStackContext& ctx, const char* name, std::size_t length) {
-        std::uint64_t count{}; const char* storage{};
-        auto* data = ctx.object->field(ctx.object->host, name, &count, &storage);
-        if (!data || count != length || !storage || std::strcmp(storage, "float64")) throw std::runtime_error(name);
-        return {static_cast<double*>(data), length};
-    }
-    static double& one(const ToolStackContext& ctx, const char* name) { return field(ctx, name, 1)[0]; }
-    std::size_t bed_numbers() const { return std::size_t(settings_.animals * settings_.beds * settings_.state); }
-
     void take(const ToolStackContext& ctx) {
         namespace t = creature_try;
-        const auto& ports = *ctx.row_ports;
         auto& step = one(ctx, "trainer_step");
         auto& news = one(ctx, "trainer_news");
         step = 0.;
         if (news != 0.) return;                                 // the last one has not gone out yet
-        std::uint64_t tensor{}; std::size_t got{};
-        if (!ports.consume(ports.host, 0, &tensor, sizeof(tensor), &got) || got != sizeof(tensor) || !tensor) return;
-        NodusTensorDesc desc{};
-        std::vector<std::uint8_t> bytes;
-        if (nodus_tensor_describe(tensor, &desc) == NODUS_OK && desc.dtype == NODUS_DTYPE_U8) {
-            bytes.resize(std::size_t(desc.total_bytes));
-            if (nodus_tensor_read(tensor, 0, bytes.data(), std::int64_t(bytes.size())) != std::int64_t(bytes.size())) bytes.clear();
-        }
-        nodus_tensor_destroy(tensor);
         nodus::link::WorkOutputs answer;
-        if (bytes.empty() || !nodus::link::decode_outputs(bytes, answer)) return;
-        one(ctx, "trainer_answers") += 1.;                      // an order is no longer out, whatever came of it
-        const auto read = [&](std::uint64_t at, std::span<double> to) {
-            for (const auto& [address, state] : answer.state)
-                if (address == at && state.size() == to.size_bytes()) { std::memcpy(to.data(), state.data(), state.size()); return true; }
-            return false;
-        };
-        auto& refused = one(ctx, "trainer_refused");
-        const auto told = field(ctx, "trainer_told", t::told);
-        std::vector<double> said(t::told);
-        if (answer.status || !read(t::at_told, said)) { refused += 1.; return; }
-        refused = 0.;
-        std::ranges::copy(said, told.begin());
-        // Which animal, which goal and which try it was travel in the order's own number.
-        const std::uint64_t who = answer.id & 0xffff, goal = answer.id >> 16 & 0xff;
-        if (who >= settings_.animals || goal >= settings_.goals) return;
-        const auto was = field(ctx, "trainer_was", 3);
-        was[0] = double(who); was[1] = double(goal); was[2] = double(answer.id >> 24);
-        read(t::at_film, field(ctx, "trainer_film", std::size_t(settings_.frames * settings_.wide)));
-        if (std::int32_t(goal) == settings_.fall && told[t::ran] > .5 && told[t::high] < .6) {
-            const auto count = field(ctx, "trainer_bed_count", std::size_t(settings_.animals));
-            const auto slot = std::size_t(count[who]) % std::size_t(settings_.beds);
-            if (read(t::at_last, field(ctx, "trainer_beds", bed_numbers()).subspan((std::size_t(who * settings_.beds) + slot) * std::size_t(settings_.state), std::size_t(settings_.state)))) count[who] += 1.;
-        }
-        const auto gradient = field(ctx, "g", std::size_t(settings_.weights));
-        if (told[t::learned] > .5 && read(t::at_gradient, gradient) && std::ranges::all_of(gradient, [](double x) { return std::isfinite(x); })) {
+        if (!answered(*ctx.row_ports, 0, answer) || !note(ctx, settings_, answer)) return;
+        const auto told = field(ctx, "trainer_told", t::told), gradient = field(ctx, "g", std::size_t(settings_.weights));
+        if (told[t::learned] > .5 && read(answer, t::at_gradient, gradient) && std::ranges::all_of(gradient, [](double x) { return std::isfinite(x); })) {
             const double next = one(ctx, "trainer_steps") + 1.;
             one(ctx, "one") = std::pow(.9, next);
             one(ctx, "two") = std::pow(.999, next);
@@ -142,27 +218,7 @@ private:
         news = 1.;
     }
 
-    static std::uint64_t tensor_of(std::span<const double> values, std::initializer_list<std::uint64_t> shape) {
-        const auto made = nodus_tensor_create(NODUS_DTYPE_F64, std::int32_t(shape.size()), shape.begin());
-        if (made && nodus_tensor_write(made, 0, values.data(), std::int64_t(values.size_bytes())) != std::int64_t(values.size_bytes())) { nodus_tensor_destroy(made); return 0; }
-        return made;
-    }
-    static bool send(const ToolRowPortAccess& ports, int pin, std::uint64_t tensor) {
-        if (tensor && ports.publish(ports.host, pin, &tensor, sizeof(tensor))) return true;
-        if (tensor) nodus_tensor_destroy(tensor);
-        return false;
-    }
-    static nodus::link::TensorBytes bytes_of(std::span<const double> values) {
-        nodus::link::TensorBytes b;
-        b.dtype = NODUS_DTYPE_F64;
-        b.shape = {std::uint64_t(values.size())};
-        b.bytes.resize(values.size_bytes());
-        std::memcpy(b.bytes.data(), values.data(), values.size_bytes());
-        return b;
-    }
-
     void give(const ToolStackContext& ctx) {
-        namespace t = creature_try;
         const auto& ports = *ctx.row_ports;
         const auto W = std::size_t(settings_.weights);
         const auto w = field(ctx, "w", W);
@@ -179,19 +235,7 @@ private:
             }
             step = 0.;
         }
-        if (news != 0.) {
-            // Whoever draws or reads along hears of a try once. One with its cable full misses it; nobody here waits for them.
-            const auto told = field(ctx, "trainer_told", t::told);
-            const auto was = field(ctx, "trainer_was", 3);
-            if (ports.can_publish(ports.host, 2, 1) && ports.can_publish(ports.host, 3, 1)) {
-                std::vector<double> line(was.begin(), was.end());
-                line.push_back(steps);
-                line.insert(line.end(), told.begin(), told.end());
-                if (send(ports, 2, tensor_of(field(ctx, "trainer_film", std::size_t(settings_.frames * settings_.wide)), {settings_.frames, settings_.wide})))
-                    send(ports, 3, tensor_of(line, {std::uint64_t(line.size())}));
-            }
-            news = 0.;
-        }
+        if (news != 0.) { tell(ctx, settings_, ports, 2, 3); news = 0.; }
         if (told_steps_ != steps && ports.can_publish(ports.host, 1, 1) && send(ports, 1, tensor_of(w, {settings_.weights}))) told_steps_ = steps;
         // How many are out: what this row has sent since it was made, less what has been answered since. What a stopped host had on order
         // is lost with it, and is ordered anew.
@@ -199,36 +243,10 @@ private:
         if (!begun_) { begun_ = true; answered_ = answers; sent_ = 0; }
         const double hands = std::floor(std::clamp(one(ctx, "hands"), 0., 256.));
         auto& dealt = one(ctx, "trainer_dealt");
-        const double only = one(ctx, "only");
         if (one(ctx, "training") < .5 || one(ctx, "trainer_refused") >= 8.) return;
         while (double(sent_) - (answers - answered_) < hands && ports.can_publish(ports.host, 0, 1)) {
             const auto turn = std::uint64_t(dealt);
-            const auto seed = std::uint64_t(one(ctx, "seed"));
-            std::vector<std::uint64_t> deck(std::size_t(settings_.animals));
-            std::iota(deck.begin(), deck.end(), 0u);
-            std::mt19937_64 dice(seed * 1000003u + turn / settings_.animals);      // every animal once before any comes again
-            for (std::size_t i = deck.size(); i > 1; --i) std::swap(deck[i - 1], deck[std::size_t(dice() % i)]);
-            const auto who = deck[std::size_t(turn % settings_.animals)];
-            const auto goal = only >= 1. && only <= double(settings_.goals) ? settings_.goal(std::uint64_t(only) - 1) : settings_.goal(turn);
-            const auto state = std::size_t(settings_.state);
-            std::vector<double> bed(state);
-            const double lain = field(ctx, "trainer_bed_count", std::size_t(settings_.animals))[who];
-            if (goal == settings_.rise && lain >= 1.) {
-                const auto kept = std::min<std::uint64_t>(std::uint64_t(lain), settings_.beds);
-                const auto from = field(ctx, "trainer_beds", bed_numbers()).subspan(std::size_t(who * settings_.beds + dice() % kept) * state, state);
-                std::ranges::copy(from, bed.begin());
-            }
-            const double ask[t::ask] = {double(who), double(goal), double((seed * 65537u + turn) & ((std::uint64_t(1) << 52) - 1)), double(goal == settings_.rise && lain >= 1.), settings_.most_ticks, settings_.cap};
-            nodus::link::WorkItem order;
-            order.id = turn << 24 | std::uint64_t(goal) << 16 | who;
-            order.definition = settings_.program;
-            order.inputs = {bytes_of(w), bytes_of(ask), bytes_of(bed)};
-            order.outputs = {t::at_gradient, t::at_told, t::at_last, t::at_film};
-            const auto bytes = nodus::link::encode_work(order);
-            const std::uint64_t shape[1] = {bytes.size()};
-            const auto made = nodus_tensor_create(NODUS_DTYPE_U8, 1, shape);
-            if (made && nodus_tensor_write(made, 0, bytes.data(), std::int64_t(bytes.size())) != std::int64_t(bytes.size())) { nodus_tensor_destroy(made); return; }
-            if (!send(ports, 0, made)) return;
+            if (!order(ports, 0, settings_, turn, w, lesson(ctx, settings_, turn), settings_.cap)) return;
             ++sent_;
             dealt += 1.;
         }

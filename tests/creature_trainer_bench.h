@@ -4,6 +4,7 @@
 #include "../module_library/source/tools/law_worker.cpp"
 #include "house/creature_trainer.h"
 #include "house/creature_trainer_start.h"
+#include "house/creature_breeder.h"
 
 #include <chrono>
 #include <cstdio>
@@ -51,5 +52,14 @@ struct Chip {
 // A trainer's board with every field at its start: `z` are the sizes creature_try_sizes gives.
 inline Object board_of(const std::uint64_t* z, double hands) { Object o; auto& q = o.fields; for (auto* k : {"w", "g", "m", "v", "w_after", "m_after", "v_after"}) q[k].assign(z[0], 0.); for (auto* k : {"rate", "most", "one", "two", "size", "trainer_step", "trainer_news", "trainer_answers", "trainer_refused", "trainer_steps", "trainer_dealt", "hands", "only", "training", "seed"}) q[k] = {0.};
         q["trainer_told"].assign(32, 0.); q["trainer_was"].assign(3, 0.); q["trainer_film"].assign(240 * z[2], 0.); q["trainer_bed_count"].assign(z[3], 0.); q["trainer_beds"].assign(z[3] * 24 * z[1], 0.); q["rate"] = {3e-4}; q["most"] = {1.}; q["hands"] = {hands}; q["training"] = {1.}; q["seed"] = {5.}; std::mt19937_64 dice(3); std::normal_distribution<double> bell(0., .02); for (double& x : q["w"]) x = bell(dice); return o; }
+// A breeder's board at its start.
+inline Object herd_of(const CreatureBreederSettings& s, double hands) {
+    const std::uint64_t z[4] = {s.tries.weights, s.tries.state, s.tries.wide, s.tries.animals};
+    Object o = board_of(z, hands); auto& f = o.fields; const auto places = std::size_t(s.heats * s.heat);
+    f["trainer_film"].assign(s.tries.frames * s.tries.wide, 0.); f["trainer_beds"].assign(s.tries.animals * s.tries.beds * s.tries.state, 0.);
+    f["herd_weights"].assign(s.herd * s.tries.weights, 0.); f["herd_score"].assign(s.herd, 0.); f["herd_founded"] = {0.}; f["change"] = {.3}; f["heat_number"].assign(s.heats, 0.);
+    for (auto* k : {"heat_at", "heat_who", "heat_lacked"}) f[k].assign(places, 0.);
+    f["heat_beds"].assign(s.heats * s.tries.state, 0.); f["heat_lesson"].assign(s.heats * 4, 0.); return o;
+}
 }  // namespace
 

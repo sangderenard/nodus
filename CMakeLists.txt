@@ -913,6 +913,17 @@ target_include_directories(card_carousel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_compile_definitions(card_carousel_test PRIVATE NOMINMAX)
 target_link_libraries(card_carousel_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(card_carousel_test PRIVATE cxx_std_20)
+# A herd of small graphs that learns by descent (house/creature_breeder.h), by itself and on real tries; and every network card there is on one carousel. Run by hand.
+add_executable(creature_breeder_test tests/creature_breeder_test.cpp)
+target_include_directories(creature_breeder_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_definitions(creature_breeder_test PRIVATE NOMINMAX)
+target_link_libraries(creature_breeder_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(creature_breeder_test PRIVATE cxx_std_20)
+add_executable(creature_cards_test tests/creature_cards_test.cpp)
+target_include_directories(creature_cards_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_definitions(creature_cards_test PRIVATE NOMINMAX)
+target_link_libraries(creature_cards_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(creature_cards_test PRIVATE cxx_std_20)
 # Its two display rows on real tries: treadmill boxes and what is laid over them; run by hand, with the chips' folder and trained weights.
 add_executable(creature_screen_test tests/creature_screen_test.cpp)
 target_include_directories(creature_screen_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)

@@ -91,10 +91,11 @@ public:
         ready_ = failed_ = false;
         return true;
     }
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return 5; }
     ToolRowPort row_port(int32_t pin) const override {
-        constexpr const char* names[] = {"film", "told", "boxes", "panes"};
-        if (pin < 0 || pin > 3) return {};
+        constexpr const char* names[] = {"film", "told", "boxes", "panes", "turned"};
+        if (pin < 0 || pin > 4) return {};
+        if (pin == 4) return {ToolPortKind::Argument, 0.f, .9f, names[4], sizeof(std::uint64_t)};
         return {pin < 2 ? ToolPortKind::Argument : ToolPortKind::Return, pin < 2 ? 0.f : 1.f, pin % 2 ? .66f : .33f, names[pin], sizeof(std::uint64_t)};
     }
     void execute_stack(ToolStackContext& ctx) override {
@@ -117,8 +118,14 @@ public:
     }
 
 private:
+    double seat_{-1.};
     // A film and what is told of it come in pairs, each on its own cable.
     void take(const ToolRowPortAccess& ports) {
+        // Another network card is turned to: what the last one's animals did is taken out of the boxes.
+        while (const auto t = creature_next(ports, 4)) if (const auto v = creature_numbers(t, 49); !v.empty() && v[0] != seat_) {
+            if (seat_ >= 0.) { latest_.clear(); films_.clear(); lines_.clear(); for (auto& box : boxes_) box = {}; }
+            seat_ = v[0];
+        }
         while (films_.size() < 4) { const auto t = creature_next(ports, 0); if (!t) break; films_.push_back(creature_numbers(t, s_.frames * s_.wide)); }
         while (lines_.size() < 4) { const auto t = creature_next(ports, 1); if (!t) break; lines_.push_back(creature_numbers(t, s_.told)); }
         for (; !films_.empty() && !lines_.empty(); films_.pop_front(), lines_.pop_front()) {
