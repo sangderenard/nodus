@@ -2,6 +2,8 @@
 #include "house/photo_desk.cpp"
 #include "house/studio_lights.cpp"
 #include "house/photo_sync.cpp"
+#include "house/camera_spool.cpp"
+#include "house/photo_settings.cpp"
 #include "house/photo_album.cpp"
 #include "house/game_io_rows.cpp"
 #include "house_row_test_ports.h"
@@ -152,7 +154,7 @@ void one_picture() {
     p.run(*row);
     const auto order = decode_photo_order(doubles(p, 3));
     assert(order && order->ticket == 1 && order->stands.size() == 10 && order->parts == studio().subjects[0].parts);
-    assert(order->width == 2150 && near(double(order->width) / order->height, .48 / .09, .01));
+    assert(order->width == 4301 && near(double(order->width) / order->height, .48 / .09, .01));
     const auto middle = studio_set::moved(order->subject, studio().subjects[0].middle);
     assert(near(middle[0], 5.55) && near(middle[0], order->eye[0]) && near(middle[1], order->eye[1]));
     assert(middle[2] < order->eye[2] && near(middle[1], 3.9 + .05));     // its foot is on the table
@@ -180,7 +182,7 @@ void one_picture() {
     p.run(*row);
     const auto print = p.take<PhotoPrint>(6);
     assert(std::string(print.name.data()) == "lab/rack_a/amp" && std::string(print.side.data()) == "front");
-    assert(near(print.scale * 2150., .48 * 1.0 + .48 * .12, 2e-4) && print.middle == studio().subjects[0].middle && print.distance > .5);
+    assert(near(print.scale * 806., .09 * 1.12, 1e-6) && print.middle == studio().subjects[0].middle && print.distance > .5);
     album(print);
 
     // The back of the same machine is turned to the camera.
@@ -204,7 +206,7 @@ void one_picture() {
     while (!p.outputs[2].empty()) nodus_tensor_destroy(p.take<std::uint64_t>(2));
     std::optional<PhotoOrder> rack;
     while (!p.outputs[3].empty()) rack = decode_photo_order(doubles(p, 3));
-    assert(rack && rack->height == 4096 && rack->parts == studio().subjects[3].parts);
+    assert(rack && rack->height == 8192 && rack->parts == studio().subjects[3].parts);
     assert(near(rack->stands.front().second[12], 8.6 - 5.55) && near(rack->stands.front().second[14], 5. - .77));
     assert(near(studio_set::moved(rack->subject, {28., 0., 12.})[1], 3.));
     p.send(0, words("clear"));
@@ -385,6 +387,164 @@ void sync_rack() {
     for (int k = 0; k < 5; ++k) p.run(*row);
     assert(levels()["fill"] == .5 && p.outputs[1].size() == 1);
 }
+template <class S> void set(ITool& row, const S& settings) {
+    MemoryOutputArchive saved, again;
+    assert(settings.serialize(saved));
+    MemoryInputArchive in(saved.bytes);
+    assert(row.deserialize(in) && row.serialize(again) && again.bytes == saved.bytes);
+}
+std::uint64_t order_tensor(std::uint64_t ticket) {
+    PhotoOrder order;
+    order.ticket = ticket;
+    const auto words = encode_photo_order(order);
+    const std::uint64_t count = words.size();
+    const auto tensor = nodus_tensor_create(NODUS_DTYPE_F64, 1, &count);
+    nodus_tensor_write(tensor, 0, words.data(), count * 8);
+    return tensor;
+}
+// A camera's spool: one order at a time to the shutter, round robin, each picture back under its requester's own ticket.
+void camera_spool() {
+    auto row = std::unique_ptr<ITool>(make_camera_spool());
+    set(*row, CameraSpoolSettings{2, 3});
+    Ports p;
+    for (const int pin : {2, 4, 5, 6}) p.available[pin] = true;
+    // Both requesters use ticket 1. The last order is one more than the spool has room for.
+    for (const std::uint64_t ticket : {1, 2, 3, 4}) p.send(0, order_tensor(ticket));
+    p.send(1, order_tensor(1));
+    p.run(*row);
+    assert(p.inputs[0].size() == 1 && p.outputs[2].size() == 1);
+    assert((p.take<CameraSpoolState>(6) == CameraSpoolState{3, 1, 0, 0}));
+    std::vector<std::pair<int, std::uint64_t>> back;
+    for (int k = 0; k < 5; ++k) {
+        const auto shot = decode_photo_order(doubles(p, 2));
+        assert(shot && p.outputs[2].empty());
+        p.send(3, PhotoTaken{shot->ticket + 100, picture(2, 2)});       // a picture nobody here ordered
+        p.run(*row);
+        assert(p.outputs[2].empty() && p.outputs[4].empty() && p.outputs[5].empty());
+        p.send(3, PhotoTaken{shot->ticket, k == 4 ? 0 : picture(2, 2)});
+        p.run(*row);
+        for (const int pin : {4, 5})
+            while (!p.outputs[pin].empty()) {
+                const auto photo = p.take<PhotoTaken>(pin);
+                assert(bool(photo.image) == (k != 4));
+                if (photo.image) nodus_tensor_destroy(photo.image);
+                back.emplace_back(pin - 4, photo.ticket);
+            }
+    }
+    assert((back == std::vector<std::pair<int, std::uint64_t>>{{0, 1}, {1, 1}, {0, 2}, {0, 3}, {0, 4}}));
+    CameraSpoolState last{};
+    while (!p.outputs[6].empty()) last = p.take<CameraSpoolState>(6);
+    assert((last == CameraSpoolState{0, 0, 4, 1}));
+}
+// Two cameras on the photo rack: one that is busy does not hold up the other, and the heads rest when both are done.
+void sync_two_cameras() {
+    PhotoSyncSettings s;
+    s.lamps = {{"key", 1}};
+    s.outputs = {1};
+    s.settle = 0;
+    s.cameras = 2;
+    auto row = std::unique_ptr<ITool>(make_photo_sync());
+    set(*row, s);
+    assert(row->row_port_count() == 10);
+    Ports p;
+    for (const int pin : {3, 5, 7, 9}) p.available[pin] = true;         // the first camera's shutter is busy
+    const auto a = order_tensor(1), b = order_tensor(1);
+    p.send(0, a);
+    p.send(6, b);
+    for (int k = 0; k < 4; ++k) p.run(*row);
+    assert(p.outputs[1].empty() && p.outputs[7].size() == 1 && p.take<std::uint64_t>(7) == b);
+    p.available[1] = true;
+    p.run(*row);
+    assert(p.take<std::uint64_t>(1) == a);
+    p.send(8, PhotoTaken{1, 0});
+    p.run(*row);
+    assert(p.outputs[9].size() == 1 && p.outputs[3].empty());
+    p.send(2, PhotoTaken{1, 0});
+    p.run(*row);
+    assert(p.outputs[3].size() == 1);
+    while (!p.outputs[5].empty()) nodus_tensor_destroy(p.take<std::uint64_t>(5));
+    nodus_tensor_destroy(a);
+    nodus_tensor_destroy(b);
+}
+// The desk with three cameras' spools: a wide picture from each placed one, and the player's while they expose.
+void every_camera() {
+    auto s = studio();
+    s.handheld = 7;
+    s.cameras = {{"studio", 0, s.eye, {0., 0., -1.}, 0}, {"oblique", 1, {1., 2., 3.}, {1., 0., 0.}, 0}, {"held", 0, {}, {0., 0., -1.}, 1}};
+    auto row = std::unique_ptr<ITool>(make_photo_desk());
+    set(*row, s);
+    assert(row->row_port_count() == 17);
+    Ports p;
+    for (const int pin : {1, 2, 3, 5, 6, 10, 11, 13, 15}) p.available[pin] = true;
+    p.send(0, words("every"));
+    p.send(0, words("every"));
+    p.run(*row);
+    assert(p.outputs[3].empty() && p.outputs[11].size() == 2 && p.outputs[13].size() == 2 && p.outputs[15].empty());
+    const auto first = decode_photo_order(doubles(p, 13)), second = decode_photo_order(doubles(p, 13));
+    assert(first && second && first->ticket != second->ticket && first->eye == s.cameras[1].eye && first->direction == s.cameras[1].direction);
+    p.send(7, PlayerPhotoPose{{4., 5., 6.}, {0., 0., -1.}, 60., 2.});
+    p.send(0, words("shoot-here"));
+    p.run(*row);
+    const auto held = decode_photo_order(doubles(p, 15));
+    assert(held && (held->eye == std::array<double, 3>{4., 5., 6.}));
+    // Both of the oblique camera's pictures are printed, each under a name of its own.
+    p.send(14, PhotoTaken{first->ticket, picture(8, 6)});
+    p.send(14, PhotoTaken{second->ticket, picture(8, 6)});
+    p.run(*row);
+    const auto one = p.take<PhotoPrint>(6), two = p.take<PhotoPrint>(6);
+    assert(std::string(one.name.data()) == "oblique" && std::string(two.name.data()) == "oblique");
+    assert(std::string(one.side.data()) != two.side.data());
+    nodus_tensor_destroy(one.image);
+    nodus_tensor_destroy(two.image);
+    clear_screen(p);
+}
+// A control unit's card gives null at a start mark, and the route sends the lines to the camera the selector names.
+void control_units() {
+    std::map<std::string, double> fields{{"resolution", 1.}, {"rays", 40.4}, {"focus", 2.5}, {"camera", 1.}};
+    ToolTableObject table{&fields, nullptr, [](void* host, const char* name, std::uint64_t* count, const char** storage) -> void* {
+        auto& held = *static_cast<std::map<std::string, double>*>(host);
+        const auto at = held.find(name);
+        if (at == held.end()) return nullptr;
+        *count = 1;
+        *storage = "float64";
+        return &at->second;
+    }};
+    auto unit = std::unique_ptr<ITool>(make_photo_settings()), route = std::unique_ptr<ITool>(make_photo_settings_route());
+    set(*unit, PhotoSettingsSettings{{{"resolution", "camera.resolution", 0., {0., 1.}, 0, {"512", "1024"}}, {"rays", "rays", 8., {1., 64.}, 1, {}},
+                                      {"focus", "camera.focus_distance_m", .1, {.1, 10.}, 0, {}}}});
+    set(*route, PhotoSettingsRouteSettings{"camera", 1, 2});
+    Ports from, to;
+    from.available[0] = to.available[1] = to.available[2] = true;
+    const auto lines = [&] {
+        from.run(*unit, &table);
+        while (!from.outputs[0].empty()) to.send(0, from.take<std::uint64_t>(0));
+        to.run(*route, &table);
+        std::array<std::string, 2> out;
+        for (int k = 0; k < 2; ++k)
+            while (!to.outputs[1 + k].empty()) {
+                const auto tensor = to.take<std::uint64_t>(1 + k);
+                NodusTensorDesc d{};
+                assert(nodus_tensor_describe(tensor, &d) == NODUS_OK);
+                out[k].assign(std::size_t(d.total_bytes), ' ');
+                nodus_tensor_read(tensor, 0, out[k].data(), out[k].size());
+                nodus_tensor_destroy(tensor);
+            }
+        return out;
+    };
+    using Sent = std::array<std::string, 2>;
+    const std::string set_lines = "photo_setting camera.resolution 1024\nphoto_setting rays 40\nphoto_setting camera.focus_distance_m 2.5\n";
+    assert((lines() == Sent{"", set_lines}));
+    assert((lines() == Sent{}));                        // nothing has moved
+    fields["camera"] = 0.;
+    assert((lines() == Sent{set_lines, ""}));
+    fields["resolution"] = 0.;
+    fields["focus"] = .1;
+    assert((lines() == Sent{"photo_setting camera.resolution null\nphoto_setting rays 40\nphoto_setting camera.focus_distance_m null\n", ""}));
+    fields["rays"] = 500.;                              // turned past its end stops
+    fields["focus"] = -3.;
+    assert((lines() == Sent{"photo_setting camera.resolution null\nphoto_setting rays 64\nphoto_setting camera.focus_distance_m null\n", ""}));
+    assert(fields["rays"] == 64. && fields["focus"] == .1);
+}
 }  // namespace
 
 static void player_shutter() {
@@ -456,5 +616,9 @@ int main() {
     one_picture();
     every_machine();
     player_shutter();
+    camera_spool();
+    sync_two_cameras();
+    every_camera();
+    control_units();
     std::puts("photo desk ok");
 }

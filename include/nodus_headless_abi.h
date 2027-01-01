@@ -31,6 +31,7 @@
 #include "python_row_workflow.h"
 #include "turing_product_adopter.h"
 #include "common/tensors/abstraction/tensor_abi.h"
+#include "regex_request.h"
 
 // NODUS_HEADLESS_STATIC: these sources compiled into one image with the canvas library (the native host,
 // frontend_shell; docs/NODUS_NATIVE_HOST_PLAN_2026-11-23.md), so nothing is exported or imported.
@@ -51,6 +52,11 @@ extern "C" {
 #endif
 
 typedef struct NodusHeadlessGraph NodusHeadlessGraph;
+
+// Execute one caller-owned regex packet. A malformed envelope returns 0
+// untouched. Regex errors and empty results are completed packets (1).
+NODUS_HEADLESS_API int32_t nodus_regex_request(void* packet, uint64_t bytes,
+                                              uint32_t default_action, uint32_t default_flags);
 
 // NODUS_EVT_QUIESCENT and NODUS_EVT_OVERFLOW are fired by this Phase A
 // implementation (see src/headless/nodus_headless_abi.cpp). NODUS_EVT_

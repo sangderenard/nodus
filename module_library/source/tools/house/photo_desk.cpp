@@ -62,10 +62,13 @@ public:
         menu_ = {};
         sent_menu_.reset();
         picture_ = {};
+        lanes_.assign(s_.cameras.size(), {});
+        eye_ = s_.eye;
+        direction_ = s_.direction;
         say(s_.subjects.empty() ? "The house lists no machine to photograph" : "Ready");
         return true;
     }
-    int32_t row_port_count() const override { return 11; }
+    int32_t row_port_count() const override { return 11 + 2 * int(s_.cameras.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .1f, "commands", sizeof(PhotoCommand)};
@@ -78,8 +81,15 @@ public:
         case 8: return {ToolPortKind::Argument, 0.f, .88f, "player hands", sizeof(ActorHand)};
         case 9: return {ToolPortKind::Argument, 0.f, .96f, "camera use", sizeof(AdmittedFire)};
         case 10: return {ToolPortKind::Return, 1.f, .99f, "camera menu", sizeof(PlayerCameraMenu)};
-        default: return {ToolPortKind::Return, 1.f, .95f, "print", sizeof(PhotoPrint)};
+        case 6: return {ToolPortKind::Return, 1.f, .95f, "print", sizeof(PhotoPrint)};
         }
+        static const char* orders[]{"camera order 0", "camera order 1", "camera order 2", "camera order 3",
+                                    "camera order 4", "camera order 5", "camera order 6", "camera order 7"};
+        static const char* photos[]{"camera photo 0", "camera photo 1", "camera photo 2", "camera photo 3",
+                                    "camera photo 4", "camera photo 5", "camera photo 6", "camera photo 7"};
+        const float at = float(pin) / float(row_port_count());
+        if ((pin - 11) % 2) return {ToolPortKind::Argument, 0.f, at, photos[(pin - 11) / 2], sizeof(PhotoTaken)};
+        return {ToolPortKind::Return, 1.f, at, orders[(pin - 11) / 2], 8};
     }
     void execute_stack(ToolStackContext& context) override {
         context.succeeded = true;
@@ -88,6 +98,9 @@ public:
         std::size_t used{};
         for (PhotoTaken taken{}; ports.consume(ports.host, 4, &taken, sizeof(taken), &used);)
             if (used == sizeof(taken)) receive(taken);
+        for (std::size_t k = 0; k < lanes_.size(); ++k)
+            for (PhotoTaken taken{}; ports.consume(ports.host, 12 + 2 * int(k), &taken, sizeof(taken), &used);)
+                if (used == sizeof(taken)) receive_from(k, taken);
         for (PlayerPhotoPose pose{}; ports.consume(ports.host, 7, &pose, sizeof(pose), &used);)
             if (used == sizeof(pose) && pose.vertical_fov > 0. && pose.vertical_fov < 180. &&
                 pose.aspect >= .125 && pose.aspect <= 8. &&
@@ -108,6 +121,8 @@ public:
             shoot_here(pose, menu_.quality);
         }
         menu_.busy = waiting_ && std::string_view(what_.name.data()) == "player-camera";
+        for (std::size_t k = 0; k < lanes_.size(); ++k)
+            if (s_.cameras[k].carried && !lanes_[k].jobs.empty()) menu_.busy = true;
         if (menu_ != sent_menu_ && ports.connected && ports.connected(ports.host, 10) &&
             ports.can_publish(ports.host, 10, 1) && ports.publish(ports.host, 10, &menu_, sizeof(menu_)))
             sent_menu_ = menu_;
@@ -115,22 +130,31 @@ public:
             moves_.pop_front();
         send(ports, 2, camera_);
         // The order goes last: the raster holds it until the stands it names have arrived.
-        if (moves_.empty()) send(ports, 3, order_);
-        if (print_.image && ports.connected && !ports.connected(ports.host, 6)) drop_print();
-        if (print_.image && ports.can_publish(ports.host, 6, 1) && ports.publish(ports.host, 6, &print_, sizeof(print_))) print_ = {};
-        if (print_next_ && !print_.image) next_of_series();
+        if (moves_.empty()) {
+            send(ports, 3, order_);
+            for (std::size_t k = 0; k < lanes_.size(); ++k)
+                while (!lanes_[k].orders.empty() && send(ports, 11 + 2 * int(k), lanes_[k].orders.front())) lanes_[k].orders.pop_front();
+        }
+        if (ports.connected && !ports.connected(ports.host, 6)) drop_prints();
+        while (!prints_.empty() && ports.can_publish(ports.host, 6, 1) && ports.publish(ports.host, 6, &prints_.front(), sizeof(PhotoPrint)))
+            prints_.pop_front();
+        if (print_next_ && prints_.empty()) next_of_series();
         if (ports.connected && !ports.connected(ports.host, 5)) return;
         if (stale_ && !screen_) { screen_ = draw(); stale_ = false; }
         if (screen_ && ports.can_publish(ports.host, 5, 1) && ports.publish(ports.host, 5, &screen_, sizeof(screen_))) screen_ = 0;
     }
 
 private:
-    void drop_print() {
-        if (print_.image) nodus_tensor_destroy(print_.image);
-        print_ = {};
+    // What a camera with a spool has been asked for: the orders still to be sent to it, and what each ticket is of.
+    struct Lane { std::deque<std::vector<double>> orders; std::map<std::uint64_t, PhotoPrint> jobs; };
+
+    void drop_prints() {
+        for (const auto& print : prints_) nodus_tensor_destroy(print.image);
+        prints_.clear();
     }
     void drop() {
-        drop_print();
+        drop_prints();
+        lanes_.assign(lanes_.size(), {});
         if (screen_) nodus_tensor_destroy(screen_);
         screen_ = 0;
         moves_.clear(); camera_.clear(); order_.clear();
@@ -196,6 +220,7 @@ private:
             else say("Waiting for the player's camera pose");
             return;
         }
+        if (word == "every") { shoot_every(); return; }
         if (word == "camera-menu") {
             if (holding_camera()) menu_.open = !menu_.open;
             return;
@@ -233,8 +258,8 @@ private:
 
     bool holding_camera() const { return s_.handheld > 0 && hands_.mine() == s_.handheld; }
 
-    void shoot_here(const PlayerPhotoPose& pose, int quality = 0) {
-        if (waiting_) { say("Exposure already in progress"); return; }
+    // A picture of the whole house from `pose`, with the studio's units where they now stand.
+    PhotoOrder view_order(const PlayerPhotoPose& pose, int quality) {
         PhotoOrder order;
         order.ticket = ++ticket_;
         order.eye = pose.eye;
@@ -246,6 +271,62 @@ private:
         order.job = RenderJob::player_camera;
         order.player_quality = quality;
         order.subject = kAsBuilt;
+        for (const auto& [unit, matrix] : stands_) if (matrix != kAsBuilt) order.stands.emplace_back(unit, matrix);
+        return order;
+    }
+    // One more picture for camera k's spool.
+    void spool(std::size_t k, const PlayerPhotoPose& pose, int quality) {
+        const auto order = view_order(pose, quality);
+        PhotoPrint job{};
+        const auto name = [](auto& to, const std::string& from) { std::ranges::copy_n(from.begin(), std::ptrdiff_t(std::min(from.size(), to.size() - 1)), to.begin()); };
+        name(job.name, s_.cameras[k].name);
+        name(job.title, s_.cameras[k].name);
+        name(job.side, std::to_string(order.ticket));       // the album keeps each of a camera's pictures
+        job.middle = pose.eye;
+        lanes_[k].jobs.emplace(order.ticket, job);
+        lanes_[k].orders.push_back(encode_photo_order(order));
+    }
+    std::size_t spooled() const {
+        std::size_t count = 0;
+        for (const auto& lane : lanes_) count += lane.jobs.size();
+        return count;
+    }
+    void shoot_every() {
+        const double wide = s_.lens[2], tall = s_.lens[3], shortest = s_.lens[0];
+        if (!(wide > 0. && tall > 0. && shortest > 0.)) { say("The studio lens is not declared"); return; }
+        std::size_t asked = 0;
+        for (std::size_t k = 0; k < s_.cameras.size(); ++k) {
+            const auto& c = s_.cameras[k];
+            if (c.carried) continue;
+            const bool studio = c.head == s_.head;          // this one moves with its stand
+            spool(k, {studio ? eye_ : c.eye, studio ? direction_ : c.direction,
+                      2. * std::atan(.5 * tall / shortest) / studio_set::degrees, wide / tall}, 0);
+            ++asked;
+        }
+        say(asked ? std::to_string(spooled()) + " pictures in the cameras" : "No placed camera has a spool");
+    }
+    void receive_from(std::size_t k, const PhotoTaken& taken) {
+        const auto job = lanes_[k].jobs.find(taken.ticket);
+        if (job == lanes_[k].jobs.end()) {
+            if (taken.image) nodus_tensor_destroy(taken.image);
+            return;
+        }
+        const auto what = job->second;
+        lanes_[k].jobs.erase(job);
+        const bool shown = keep(what, taken.image);
+        say(s_.cameras[k].name + (shown ? ": picture taken, " : ": no picture, ") + std::to_string(spooled()) + " waiting");
+    }
+
+    void shoot_here(const PlayerPhotoPose& pose, int quality = 0) {
+        for (std::size_t k = 0; k < s_.cameras.size(); ++k)
+            if (s_.cameras[k].carried) {
+                spool(k, pose, quality);
+                say(std::to_string(lanes_[k].jobs.size()) + " in the player camera");
+                return;
+            }
+        if (waiting_) { say("Exposure already in progress"); return; }
+        const auto order = view_order(pose, quality);
+        set_ticket_ = order.ticket;
         order_ = encode_photo_order(order);
         series_ = false;
         waiting_ = shooting_ = true;
@@ -333,9 +414,11 @@ private:
         trail_cords();
         send_stands(before);
         camera_ = {set.camera.at[0], set.camera.at[1], set.camera.at[2], 0., 0., -1., double(s_.head)};
+        eye_ = set.camera.at;
+        direction_ = {0., 0., -1.};
 
         PhotoOrder order;
-        order.ticket = ++ticket_;
+        order.ticket = set_ticket_ = ++ticket_;
         const double wide = face.width * (1. + 2. * kMargin), tall = face.height * (1. + 2. * kMargin);
         const double density = std::min(kFaceDensity, kFaceLongest / std::max(wide, tall));
         if (shoot) {
@@ -370,8 +453,10 @@ private:
         for (auto& [pose, matrix] : stands_) matrix = kAsBuilt;
         send_stands(before);
         camera_ = {s_.eye[0], s_.eye[1], s_.eye[2], s_.direction[0], s_.direction[1], s_.direction[2], double(s_.head)};
+        eye_ = s_.eye;
+        direction_ = s_.direction;
         PhotoOrder order;
-        order.ticket = ++ticket_;
+        order.ticket = set_ticket_ = ++ticket_;
         order_ = encode_photo_order(order);
         waiting_ = series_ = shooting_ = false;
         set_.clear();
@@ -389,25 +474,32 @@ private:
         chosen_ = next;
         return set_up(true);
     }
-    void receive(const PhotoTaken& taken) {
-        const bool mine = waiting_ && taken.ticket == ticket_;
-        if (mine) waiting_ = false;
-        if (taken.image) {
-            NodusTensorDesc d{};
-            if (mine && nodus_tensor_describe(taken.image, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 3 && d.shape[2] == 3 &&
-                d.shape[0] <= photo_largest && d.shape[1] <= photo_largest) {
-                Picture p{int(d.shape[1]), int(d.shape[0]), std::vector<std::uint8_t>(std::size_t(d.shape[0] * d.shape[1] * 3)),
-                          std::string(what_.title.data()) + (what_.side[0] ? ", " + std::string(what_.side.data()) : "")};
-                if (nodus_tensor_read(taken.image, 0, p.rgb.data(), p.rgb.size()) == std::int64_t(p.rgb.size())) {
-                    picture_ = std::move(p);
-                    drop_print();
-                    print_ = what_;
-                    print_.image = taken.image;
-                }
+    // Shows a finished picture and sends it to the album, which then owns it. False, and the picture gone, when it is not one.
+    bool keep(const PhotoPrint& what, std::uint64_t image) {
+        if (!image) return false;
+        NodusTensorDesc d{};
+        if (nodus_tensor_describe(image, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && d.rank == 3 && d.shape[2] == 3 &&
+            d.shape[0] <= photo_largest && d.shape[1] <= photo_largest) {
+            Picture p{int(d.shape[1]), int(d.shape[0]), std::vector<std::uint8_t>(std::size_t(d.shape[0] * d.shape[1] * 3)),
+                      std::string(what.title.data()) + (what.side[0] ? ", " + std::string(what.side.data()) : "")};
+            if (nodus_tensor_read(image, 0, p.rgb.data(), p.rgb.size()) == std::int64_t(p.rgb.size())) {
+                picture_ = std::move(p);
+                prints_.push_back(what);
+                prints_.back().image = image;
+                return true;
             }
-            if (print_.image != taken.image) nodus_tensor_destroy(taken.image);
         }
-        if (!mine) return;
+        nodus_tensor_destroy(image);
+        return false;
+    }
+    void receive(const PhotoTaken& taken) {
+        const bool mine = waiting_ && taken.ticket == set_ticket_;
+        if (!mine) {
+            if (taken.image) nodus_tensor_destroy(taken.image);
+            return;
+        }
+        waiting_ = false;
+        keep(what_, taken.image);
         if (!shooting_) { say("Set up"); return; }
         if (!taken.image) { series_ = false; say("The renderer could not take the picture"); return; }
         ++shot_;
@@ -470,9 +562,13 @@ private:
     std::optional<PlayerCameraMenu> sent_menu_;
     std::deque<WalkEdit> moves_;
     std::vector<double> camera_, order_;        // to be sent, when not empty; a newer one takes its place
+    std::vector<Lane> lanes_;                   // the cameras with spools, as in the settings
+    std::array<double, 3> eye_{}, direction_{}; // where the studio camera was last sent
     std::uint64_t ticket_{}, screen_{};
+    std::uint64_t set_ticket_{};                // the order the studio camera was last given
     bool waiting_{}, shooting_{}, series_{}, print_next_{}, stale_{true};
-    PhotoPrint what_, print_;                   // the picture being taken, and the one waiting to leave
+    PhotoPrint what_;                           // the picture being taken
+    std::deque<PhotoPrint> prints_;             // those waiting to leave
     int shot_{}, refused_{};
     std::string status_{"Ready"}, set_;
     Picture picture_;
