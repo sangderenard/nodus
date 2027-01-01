@@ -2844,8 +2844,18 @@ private:
                 const auto match = rank.find(group);
                 return match == rank.end() ? rank.size() : match->second;
             };
+            // The Camera board's order is of lamps where they were built. One on a body that moves ranks by the light it gives who
+            // looks, in powers of two so that a step does not choose anew, and one that gives nearly none has no claim.
+            const auto given = [&](const StudioLight& lamp) {
+                if (!lamp.pose) return 0;
+                double square = .04;
+                for (std::size_t i = 0; i < 3; ++i) square += (lamp.position[i]-view.eye[i])*(lamp.position[i]-view.eye[i]);
+                const double power = lamp.intensity*lamp.intensity_gain/square;
+                return square < 400. && power > 0. ? 64+std::clamp(int(std::floor(std::log2(power))),-63,63) : -1;
+            };
             std::stable_sort(first_point,selected.end(),[&](const auto& a, const auto& b) {
                 if (a.priority != b.priority) return a.priority > b.priority;
+                if (const int x = given(a), y = given(b); x != y) return x > y;
                 return order(a.group) < order(b.group);
             });
             if (selected.size() > limit) selected.resize(limit);
