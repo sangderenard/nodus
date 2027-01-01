@@ -231,6 +231,7 @@ void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, th
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
 void build_blank_server_ring(HouseBuild&);
 void build_blank_graph_board(HouseBuild&);
+void build_geometry_record(HouseBuild&);
 void build_blank_power(HouseBuild&);
 // One supply's volts to every load (its port, its cable's contract), eight outlets a strip: port_split tables `strip`<from>-<to>.
 void distribute_volts(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& strip, const std::string& source,

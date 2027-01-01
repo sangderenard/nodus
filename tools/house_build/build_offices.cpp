@@ -2648,6 +2648,24 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
 
 void restore_raster_job_rows(HouseBuild& h);
 
+// A Blank Union level that records where everything in it stands: its renderer's geometry goes to the log beside the canvas, for
+// photographs of a moment of it (house_archive_exposure.recorded_moment). map_record_geometry "BOARD"
+void build_geometry_record(HouseBuild& h) {
+    using namespace studio::machines;
+    for (auto& line : h.lines_of("map_record_geometry")) {
+        const auto board = word(line, "recorder board");
+        const auto machine = machine_of(h, h.house, owner_of(board));
+        const int table = h.table(machine.canvas, board);
+        h.table_class(machine.canvas, table, classed("DataDish"));
+        h.power_board(machine.canvas, table, always_on(), {});
+        h.row(machine.canvas, table, "data_dish", saved(GeometryArchiveSettings{
+            (h.home/"geometry-log").generic_string(), geometry_archive_segment_mib, geometry_archive_retain_mib, true}));
+        h.cable("@"+h.raster_board()+".phong_raster:geometry feed > @"+board+".data_dish:geometry in",
+                "bytes 8 slots 4 type abstract-tensor dtype 16 empty skip");
+        if (!nodus_headless_set_module_empty_input(machine.canvas, table, 1)) throw std::runtime_error("Cannot clock "+board);
+    }
+}
+
 void build_offices(HouseBuild& h) {
     restore_raster_job_rows(h);
     lay_rest(h);

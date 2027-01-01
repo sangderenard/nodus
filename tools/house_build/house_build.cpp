@@ -888,7 +888,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "poses", "minimum", "maximum", "camera", "controls", "box", "map_mount_canvas",
         "map_flock_placement", "map_flock_bodies", "map_native_head_peer", "map_blueprint", "map_view_rack", "map_compute_rack",
         "map_compute_board", "map_compute_worker", "map_compute_orders", "map_compute_fiber", "map_phong_target_fps",
-        "map_compute_cable_kernel", "map_compute_cable_meter",
+        "map_record_geometry", "map_compute_cable_kernel", "map_compute_cable_meter",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
         "map_graph_light", "map_running_services", "map_projectile_trigger_board", "map_level_camera", "map_level_shot",
@@ -978,6 +978,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         house_build::build_chip_machines(build);
         house_build::cable_equipment_poses(build);
         house_build::build_blank_graph_board(build);
+        house_build::build_geometry_record(build);
         if (player_state) house_build::build_player_state(build);
         else house_build::build_blank_inventory(build);
         house_build::build_creature_view(build);

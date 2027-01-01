@@ -1808,8 +1808,9 @@ void lay_level_camera(HouseBuild& h) {
     h.power_board(h.top, album, always_on(), {});
     h.row(h.top, album, "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}}));
     if (!nodus_headless_set_module_exec_mode(h.top, album, 3)) throw std::runtime_error("Cannot run " + name + "'s album on its own");
+    // "any", as for the rack's camera (build_offices): a photograph goes on where no live picture is asked for.
     h.cable("@" + name + ".face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(studio::machines::raster_photo_order_pin),
-            "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+            "bytes 8 slots 1 type abstract-tensor dtype 16 empty any");
     h.cable("@" + raster + ".phong_raster:" + std::to_string(studio::machines::raster_photo_pin) + " > @" + name + ".face_photo:photo",
             "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 2 empty skip");
     h.cable("@" + name + ".face_photo:print > @" + name + " album.photo_album:prints", "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty any");
