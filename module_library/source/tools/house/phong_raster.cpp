@@ -2820,8 +2820,9 @@ private:
                         const auto point=index++;
                         if (!influence.empty() && influence[point]==0.) return true;
                         if (plan.passes.empty()) return false;
-                        // The Camera board judged the lamps where they were built: a moved one stays.
-                        if (lamp.pose && lamp.position!=lamp.built_position) return false;
+                        // The Camera board judged the lamps where they were built, and with what moves standing where it was
+                        // built: one on a body that moves stays, also while it stands there.
+                        if (lamp.pose) return false;
                         if (&candidates==&scene_.lights)
                             return !std::ranges::binary_search(plan.passes,point+fixed);
                         return std::ranges::none_of(plan.passes,[&](auto id) {

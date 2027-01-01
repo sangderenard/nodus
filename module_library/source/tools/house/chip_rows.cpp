@@ -104,6 +104,10 @@ public:
                 std::vector<std::uint8_t> message(s_.packet);
                 if (field.count==s_.packet) for (std::size_t k=0;k<message.size();++k) message[k]=field.data[k]!=0.;
                 else if (field.count*sizeof(double)==s_.packet) std::memcpy(message.data(),field.data,message.size());
+                else if (field.count*sizeof(std::int32_t)==s_.packet) for (std::size_t k=0;k<field.count;++k) {
+                    const auto whole=std::int32_t(field.data[k]);
+                    std::memcpy(message.data()+k*sizeof(whole),&whole,sizeof(whole));
+                }
                 else continue;
                 if (port.can_publish(port.host,pin,1)) port.publish(port.host,pin,message.data(),message.size());
             } else if (s_.out) send(port,pin,NODUS_DTYPE_F64,std::vector<double>(field.data,field.data+field.count));

@@ -24,7 +24,8 @@ struct FieldTensorsSettings {
     std::vector<std::string> fields;
     bool out{};
     std::string clock;
-    // Not a tensor but the plain message of this many bytes: the field's float64s, or a byte for each of its numbers.
+    // Not a tensor but the plain message of this many bytes: the field's float64s, a byte for each of its numbers
+    // (1 where it is not 0), or an int32 for each.
     // On the way in, `skip` of its float64s come before the field's. A tensor skipped into may be longer than that and the
     // field, and may hold whole numbers.
     std::uint32_t packet{},skip{};

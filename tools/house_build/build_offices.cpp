@@ -2598,6 +2598,8 @@ void join_services(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas
 void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
     HouseBuild peer;
     peer.library=house.library;peer.package=house.package;peer.home=file.parent_path();
+    // Its streams follow a service order from the same first port as the house's own (head_stream).
+    for(const auto [record,end]=house.lines.equal_range("map_native_head_peer");const auto& line:std::ranges::subrange(record,end))peer.lines.insert(line);
     peer.top=peer.house=nodus_headless_create();
     if(!peer.top)throw std::runtime_error("Cannot create the device peer canvas");
     try {

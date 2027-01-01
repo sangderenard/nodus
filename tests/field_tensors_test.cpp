@@ -72,5 +72,21 @@ int main() {
     tensor<std::int64_t>(ports,NODUS_DTYPE_I64,{6,7});
     ports.run(*whole,&table);
     CHECK((fields["pair"]==std::vector<double>{1.,2.}));
+    // A plain message: a byte a number (1 where it is not 0), or whole numbers of four bytes.
+    ports.available[0]=true;
+    const auto send=[&](std::uint32_t bytes) {
+        machines::FieldTensorsSettings settings;
+        settings.fields={"pair"};
+        settings.out=true;
+        settings.packet=bytes;
+        Kept kept;
+        std::unique_ptr<ITool> made(machines::make_field_tensors());
+        if (settings.serialize(kept) && made->deserialize(kept)) ports.run(*made,&table);
+    };
+    fields["pair"]={19100.,0.};
+    send(2);
+    CHECK((ports.take<std::array<std::uint8_t,2>>(0)==std::array<std::uint8_t,2>{1,0}));
+    send(8);
+    CHECK((ports.take<std::array<std::int32_t,2>>(0)==std::array<std::int32_t,2>{19100,0}));
     std::cout<<"field tensors: passed\n";
 }

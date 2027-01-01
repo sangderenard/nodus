@@ -974,6 +974,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         house_build::build_benches(build);
         house_build::build_play_boundary(build);
         house_build::build_blank_power(build);      // before the machines that hang on its outlet
+        house_build::build_running_services(build);
         house_build::build_chip_machines(build);
         house_build::cable_equipment_poses(build);
         house_build::build_blank_graph_board(build);
