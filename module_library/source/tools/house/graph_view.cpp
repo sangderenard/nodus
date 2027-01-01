@@ -263,6 +263,19 @@ private:
         float rate[2]{}, phase[2]{};
     };
     std::map<std::string, Shown> bud_seen_;
+    std::map<int, std::pair<std::size_t, V>> lifted_;   // a unit's tables: which bud, and where in it
+    std::vector<float> lift_, rise_;                     // how far each bud's are up, and how much its stem has grown since
+    V stood(std::size_t b) const { return b < rise_.size() ? buds_[b].over * (rise_[b] * buds_[b].base[3]) : V{}; }
+    // Once a unit's bud stands its stem goes on growing, very slowly, till the ball stands up a little, in a minute.
+    float bud_rise(const Bud& b) const {
+        constexpr float most = .14f;
+        if (b.lifted.empty()) return 0;
+        const auto at = bud_seen_.find(b.key);
+        if (at == bud_seen_.end()) return most;
+        if (at->second.unit == Clock::time_point{}) return 0;
+        const float u = std::clamp((std::chrono::duration<float>(Clock::now() - at->second.unit).count() - 2.5f) / 60, 0.f, 1.f);
+        return most * u * u * (3 - 2 * u);
+    }
     // What is asleep inside a unit's shell: 0 not, 2 already, 3 on its way in, 4 on its way out, by table; and since when.
     std::vector<char> deep_;
     std::set<std::string> asleep_;
@@ -272,6 +285,8 @@ private:
     std::array<float, 4> rest() const { const V c = shape_ ? shape_->balls[0].c : V{}; return {c[0], c[1], c[2], slept()}; }
     V placed(int t) const {                          // where a table is drawn now
         const auto& x = shape_->nodes[std::size_t(shape_->leaf[std::size_t(t)])];
+        // A table of a unit goes up into its bud; one asleep in a shell is drawn in.
+        if (const auto up = lifted_.find(t); up != lifted_.end() && up->second.first < lift_.size()) { const auto& [b, to] = up->second; return x.p + (to + stood(b) - x.p) * lift_[b]; }
         const int d = std::size_t(t) < deep_.size() ? deep_[std::size_t(t)] : 0;
         return d ? shape_->inward(x, d == 2 ? 1.f : d == 3 ? slept() : 1 - slept()) : x.p;
     }
@@ -750,6 +765,9 @@ private:
         if (buds_now != bud_key_) {
             bud_key_ = buds_now;
             buds_ = buds_of(*g, *shape_);
+            lifted_.clear();
+            for (std::size_t b = 0; b < buds_.size(); ++b)
+                for (std::size_t k = 0; k < buds_[b].lifted.size(); ++k) lifted_[buds_[b].tables[k]] = {b, buds_[b].lifted[k]};
             const auto on = g->fusion_bands(), asleep = g->asleep();
             std::set<std::string> names;
             for (std::size_t t = 0; t < asleep.size(); ++t) if (asleep[t]) names.insert(g->tables[t].name);
@@ -788,7 +806,9 @@ private:
         }
         s.stages.clear();
         s.flows.clear();
-        for (const auto& b : buds_) { const auto at = bud_stage(b); s.stages.push_back({at[0], at[1], bud_lit(b) ? 1.f : .1f}); s.flows.push_back(bud_flow(b)); }
+        lift_.clear(); rise_.clear();
+        for (const auto& b : buds_) { const auto at = bud_stage(b); s.stages.push_back({at[0], at[1], bud_lit(b) ? 1.f : .1f}); s.flows.push_back(bud_flow(b)); lift_.push_back(at[1]); rise_.push_back(bud_rise(b)); }
+        s.rises = rise_;
         const auto* old = peer();
         if (!hold_) { const auto at = my_ > 84 && before_.devices.mouse_captured != 0. ? pick() : std::pair{-1, -1}; look(at.first, at.second, false); }
         if (stale_) { dress(*g, old); stale_ = false; }
@@ -887,8 +907,8 @@ private:
             const float grown = s.stages[i][0], shrunk = s.stages[i][1];
             if (s.stages[i][2] < 1) continue;
             const Color ink{b.ink[0], b.ink[1], b.ink[2], 1};
-            for (const auto& [p, born] : b.dots) if (born <= grown) { const V q = seen(p + (b.seat + (p - b.mid) * .26f - p) * shrunk); s.disc(q[0], q[1], 2.4f - 1.2f * shrunk, ink); }
-            if (names_[3] && (b.hint || grown >= .62f || b.key.starts_with("forming:")) && (b.unit || b.kit || b.copy || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
+            for (const auto& [p, born] : b.dots) if (born <= grown) { const V q = seen(p + (b.seat + stood(i) + (p - b.mid) * b.pack - p) * shrunk); s.disc(q[0], q[1], 2.4f - 1.2f * shrunk, ink); }
+            if (names_[3] && (b.hint || grown >= .62f || b.key.starts_with("forming:")) && (b.unit || b.kit || b.copy || focused || buds_.size() <= 4)) { const V q = seen(b.unit ? b.seat + stood(i) : b.mid); label(b.name, q[0] - s.width(b.name) / 2, q[1] - 14, white); }
         }
         if (!focused) {
             std::vector<const Node*> heads;
