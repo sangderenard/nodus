@@ -7,6 +7,7 @@
 // "photo_settings_route": it sends every unit's lines to the camera its selector names. A camera keeps what it was last sent.
 #include "row_settings.h"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -17,24 +18,25 @@ namespace studio::machines {
 struct PhotoControl {
     std::string field, name;               // the table's field (float64), and the setting's name in the photo's contract
     double start{};
+    std::array<double, 2> stops{};         // its end stops: a knob turned past one stays at it
     std::uint8_t whole{};                  // a whole number
     std::vector<std::string> positions;    // a switch's JSON values, by position; none for a dial
 };
-// Magic 'HPCU', version 1.
+// Magic 'HPCU', version 2.
 struct PhotoSettingsSettings {
     std::vector<PhotoControl> controls;
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HPCU"), 1) || !w(std::uint64_t(controls.size())).ok) return false;
-        for (const auto& c : controls) w(c.field)(c.name)(c.start)(c.whole)(c.positions);
+        if (!house::open_settings(w, house::magic("HPCU"), 2) || !w(std::uint64_t(controls.size())).ok) return false;
+        for (const auto& c : controls) w(c.field)(c.name)(c.start)(c.stops)(c.whole)(c.positions);
         return w.ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint64_t count{};
-        if (!house::open_settings(r, house::magic("HPCU"), 1) || !r(count).ok || count > 256) return false;
+        if (!house::open_settings(r, house::magic("HPCU"), 2) || !r(count).ok || count > 256) return false;
         std::vector<PhotoControl> read(static_cast<std::size_t>(count));
-        for (auto& c : read) r(c.field)(c.name)(c.start)(c.whole)(c.positions);
+        for (auto& c : read) r(c.field)(c.name)(c.start)(c.stops)(c.whole)(c.positions);
         if (!r.ok) return false;
         controls = std::move(read);
         return true;

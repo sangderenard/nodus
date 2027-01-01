@@ -510,8 +510,8 @@ void control_units() {
         return &at->second;
     }};
     auto unit = std::unique_ptr<ITool>(make_photo_settings()), route = std::unique_ptr<ITool>(make_photo_settings_route());
-    set(*unit, PhotoSettingsSettings{{{"resolution", "camera.resolution", 0., 0, {"512", "1024"}}, {"rays", "rays", 8., 1, {}},
-                                      {"focus", "camera.focus_distance_m", .1, 0, {}}}});
+    set(*unit, PhotoSettingsSettings{{{"resolution", "camera.resolution", 0., {0., 1.}, 0, {"512", "1024"}}, {"rays", "rays", 8., {1., 64.}, 1, {}},
+                                      {"focus", "camera.focus_distance_m", .1, {.1, 10.}, 0, {}}}});
     set(*route, PhotoSettingsRouteSettings{"camera", 1, 2});
     Ports from, to;
     from.available[0] = to.available[1] = to.available[2] = true;
@@ -540,6 +540,10 @@ void control_units() {
     fields["resolution"] = 0.;
     fields["focus"] = .1;
     assert((lines() == Sent{"photo_setting camera.resolution null\nphoto_setting rays 40\nphoto_setting camera.focus_distance_m null\n", ""}));
+    fields["rays"] = 500.;                              // turned past its end stops
+    fields["focus"] = -3.;
+    assert((lines() == Sent{"photo_setting camera.resolution null\nphoto_setting rays 64\nphoto_setting camera.focus_distance_m null\n", ""}));
+    assert(fields["rays"] == 64. && fields["focus"] == .1);
 }
 }  // namespace
 

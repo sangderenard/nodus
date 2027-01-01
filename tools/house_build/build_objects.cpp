@@ -1355,7 +1355,8 @@ void lay_photo_settings(HouseBuild& h, const std::vector<CameraSeat>& seats) {
         PhotoControl c;
         int whole{};
         std::size_t positions{};
-        if (!(line >> std::quoted(board) >> std::quoted(c.field) >> std::quoted(c.name) >> c.start >> whole >> positions) || positions > 64)
+        if (!(line >> std::quoted(board) >> std::quoted(c.field) >> std::quoted(c.name) >> c.start >> c.stops[0] >> c.stops[1] >> whole >> positions) ||
+            positions > 64 || !(c.stops[0] <= c.start && c.start <= c.stops[1]))
             throw std::runtime_error("The photo control " + c.field + " is invalid");
         c.whole = std::uint8_t(whole);
         c.positions.resize(positions);
@@ -2053,6 +2054,8 @@ void lay_control_desk(HouseBuild& h) {
             const auto* packet = reinterpret_cast<const std::uint8_t*>(&bench->second.second);
             face.native_packet.assign(packet, packet + sizeof(BoardControl));
             detents(ControlSteps::real, offsetof(BoardControl, value));
+        } else if (machine=="nodus.studio.photo_settings") {
+            throw std::runtime_error("The photo control "+identity+" has no record on the control engine (map_bench_scalar)");
         } else if (machine=="nodus.studio.joystick_reader" && action=="select" &&
                    !joystick.empty() && joystick.substr(0,joystick.rfind('/'))==owner) {
             route(face,"@"+joystick+".joystick_reader:pad selector",std::int32_t{});
@@ -2096,13 +2099,13 @@ void lay_control_desk(HouseBuild& h) {
             const auto seat=std::ranges::find(photo_seats,owner,&CameraSeat::owner);
             if (action=="direct_mis" && seat!=photo_seats.end()) {
                 route(face,"@"+seat->board+".camera_head:direct MIS",std::int32_t(1));
-                continue;
+            } else {
+                const int code=action_index(camera_heads,owner);
+                if(code<0)continue;
+                if (action=="view" || action=="finder")
+                    route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
+                else continue;
             }
-            const int code=action_index(camera_heads,owner);
-            if(code<0)continue;
-            if (action=="view" || action=="finder")
-                route(face,"@"+camera+".rack_camera:13",std::array<double,2>{double(camera_order::head),double(code)},true);
-            else continue;
         } else if (machine=="nodus.studio.video.matrix" && !matrix.empty()) {
             const std::string pin=action=="shell_source"?"shell_selector":action=="projector_source"?"projector_selector":action=="tv_source"?"tv_selector":"";
             if(pin.empty() || (action=="tv_source" && !h.has("map_video_lab_tv")))continue;

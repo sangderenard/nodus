@@ -4,6 +4,7 @@
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "tool_api.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <optional>
@@ -13,11 +14,11 @@
 namespace studio::machines {
 namespace {
 
-const double* number(const ToolStackContext& context, const std::string& field) {
+double* number(const ToolStackContext& context, const std::string& field) {
     std::uint64_t count{};
     const char* storage{};
-    const auto* value = context.object ? context.object->field(context.object->host, field.c_str(), &count, &storage) : nullptr;
-    return value && count == 1 && storage && std::string_view(storage) == "float64" ? static_cast<const double*>(value) : nullptr;
+    auto* value = context.object ? context.object->field(context.object->host, field.c_str(), &count, &storage) : nullptr;
+    return value && count == 1 && storage && std::string_view(storage) == "float64" ? static_cast<double*>(value) : nullptr;
 }
 bool send_text(const ToolRowPortAccess& ports, int pin, const std::string& text) {
     if (!ports.can_publish(ports.host, pin, 1)) return false;
@@ -52,7 +53,8 @@ public:
         std::ostringstream lines;
         lines << std::setprecision(17);
         for (const auto& c : s_.controls) {
-            const auto* value = number(context, c.field);
+            auto* value = number(context, c.field);
+            if (value && std::isfinite(*value)) *value = std::clamp(*value, c.stops[0], c.stops[1]);
             const double at = value ? c.whole || !c.positions.empty() ? std::round(*value) : *value : 0.;
             if (!value || !std::isfinite(at) || (!c.positions.empty() && (at < 0. || at >= double(c.positions.size())))) {
                 context.succeeded = false;
