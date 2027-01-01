@@ -33,6 +33,7 @@
 
 #include "machine_table.h"
 
+#include "house/avatar_projector.h"
 #include "house/board_controls.h"
 #include "house/chip_rows.h"
 #include "house/field_init.h"
@@ -252,6 +253,20 @@ Laid lay_program(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& b
             words >> s.field >> s.first >> s.vertices;
             if (!words || !widths.contains(s.field) || widths.at(s.field) != std::size_t(s.vertices) * 6) throw std::runtime_error(board + ": invalid mesh");
             out.ports["out " + s.field + "_update"] = {h.row(canvas, table, "field_mesh", saved(s)), 0};
+        } else if (key == "avatar_projector") {
+            AvatarProjectorSettings s;
+            if (!(words >> s.mesh_first >> s.mesh_vertices)) throw std::runtime_error(board + ": invalid avatar_projector");
+            for (int pose; words >> pose;) s.articulated_poses.push_back(pose);
+            words.clear();
+            if (!s.has_physics_loop()) throw std::runtime_error(board + ": avatar_projector requires articulated poses or mesh_vertices");
+            const int row = h.row(canvas, table, "avatar_projector", saved(s));
+            out.ports["in pose"] = {row, 0};
+            out.ports["out avatar_pose"] = {row, 1};
+            out.ports["in physics_poses"] = {row, 4};
+            out.ports["in physics_mesh"] = {row, 5};
+            out.ports["out physics_edits"] = {row, 6};
+            out.ports["out mesh_out"] = {row, 7};
+            out.ports["out physics_feedback"] = {row, 8};
         } else if (key == "surface") {
             LatticeSurfaceSettings s;
             words >> s.first >> s.capacity >> s.lines >> s.even >> s.low[0] >> s.low[1] >> s.high[0] >> s.high[1] >> s.base >> s.bottom >>

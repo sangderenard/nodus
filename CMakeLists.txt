@@ -1191,6 +1191,14 @@ target_link_libraries(phong_raster_test PRIVATE nodus_headless nodus_tensor_core
 target_compile_features(phong_raster_test PUBLIC cxx_std_20)
 target_compile_definitions(phong_raster_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 
+add_executable(phong_still tools/phong_still.cpp)
+nodus_fast_gl(phong_still)
+target_include_directories(phong_still PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(phong_still PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(phong_still PUBLIC cxx_std_20)
+target_compile_definitions(phong_still PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+
 add_executable(house_rows_test tests/house_rows_test.cpp)
 target_include_directories(house_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(house_rows_test PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
@@ -2757,6 +2765,14 @@ target_link_libraries(field_tensors_test PRIVATE nodus_tensor_core)
 target_compile_features(field_tensors_test PRIVATE cxx_std_20)
 target_compile_definitions(field_tensors_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 add_test(NAME field_tensors_test COMMAND field_tensors_test)
+add_executable(avatar_projector_physics_test tests/avatar_projector_physics_test.cpp
+  module_library/source/tools/house/avatar_projector.cpp)
+target_include_directories(avatar_projector_physics_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+target_link_libraries(avatar_projector_physics_test PRIVATE nodus_tensor_core)
+target_compile_features(avatar_projector_physics_test PRIVATE cxx_std_20)
+target_compile_definitions(avatar_projector_physics_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME avatar_projector_physics_test COMMAND avatar_projector_physics_test)
 
 add_executable(nodus_text_adventure_lay tools/text_adventure_lay.cpp src/frame_tensor_packet_tool.cpp
   module_library/source/tools/house/walk_world.cpp)
