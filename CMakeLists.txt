@@ -907,6 +907,12 @@ target_include_directories(creature_trainer_test PRIVATE ${CMAKE_CURRENT_SOURCE_
 target_compile_definitions(creature_trainer_test PRIVATE NOMINMAX)
 target_link_libraries(creature_trainer_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(creature_trainer_test PRIVATE cxx_std_20)
+# Its two display rows on real tries: treadmill boxes and what is laid over them; run by hand, with the chips' folder and trained weights.
+add_executable(creature_screen_test tests/creature_screen_test.cpp)
+target_include_directories(creature_screen_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_definitions(creature_screen_test PRIVATE NOMINMAX)
+target_link_libraries(creature_screen_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(creature_screen_test PRIVATE cxx_std_20)
 # Cables introduced over a hub: an instance opens one with no address and no key of its own.
 add_executable(link_udp_test tests/link_udp_test.cpp)
 target_include_directories(link_udp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
