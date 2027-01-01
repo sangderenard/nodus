@@ -1364,6 +1364,7 @@ constexpr std::uint16_t head_photo_control_port=18822;
 constexpr std::uint16_t head_photo_pose_port=18823;
 constexpr std::uint16_t head_camera_menu_port=18820;
 constexpr std::uint16_t head_go_to_port=18821;
+constexpr std::uint16_t head_service_port=18825;     // which service the window is to be joined to next
 static_assert(distinct_ports({head_go_to_port,head_work_readout_port,head_photo_control_port,head_photo_pose_port,
                               head_carried_port,head_camera_menu_port,head_input_port,head_display_info_port,head_display_port,head_pointer_port,head_audio_port,
                               head_wheel_port,head_aim_port,head_hotbar_port,page_policy.port,head_policy.port,solver_policy.port}),
@@ -1373,7 +1374,7 @@ std::uint16_t device_port(HouseBuild& h, std::uint16_t port) {
     auto lines = h.lines_of("map_native_head_peer");
     if (lines.empty() || !more(lines.front())) return port;
     const int first = number<int>(lines.front(), "native device base port");
-    if (first < 1024 || first > 65535 - (head_work_readout_port - head_input_port) || more(lines.front()))
+    if (first < 1024 || first > 65535 - (head_service_port - head_input_port) || more(lines.front()))
         throw std::runtime_error("Invalid native device base port");
     return static_cast<std::uint16_t>(first + (port - head_input_port));
 }
@@ -1389,6 +1390,7 @@ HeadRow head_stream(HouseBuild& h,NodusHeadlessGraph* canvas,const std::string& 
     config.broadcast_readers=broadcast?4:0;
     config.zero_on_disconnect=release;
     config.send_bytes=outgoing?bytes:back;config.receive_bytes=outgoing?back:bytes;
+    if(dial)config.service_port=device_port(h,head_input_port);
     const int table=h.table(canvas,name);
     h.table_class(canvas,table,classed("DevicePeerStream"));
     h.power_board(canvas,table,always_on(),{});
@@ -1564,6 +1566,7 @@ void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
     shot.print.scale = tall / order.height;
     order.vertical_fov = 2. * std::atan(.5 * tall / shot.print.distance) * 180. / std::numbers::pi;
     order.ticket = 1;
+    order.job = RenderJob::rack_photograph;
     for (std::size_t i = 0; i < 3; ++i) {
         order.eye[i] = frame.middle[i] + facing[i] * shot.print.distance;
         order.direction[i] = -facing[i];
@@ -1635,8 +1638,9 @@ void lay_work_station(HouseBuild& h, NodusHeadlessGraph* canvas) {
     if (!nodus_headless_set_module_exec_mode(canvas,album,3))
         throw std::runtime_error("Cannot run the rack photo album on its own");
     constexpr auto image = "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip";
-    // Skipped when empty: an "any" port here would hold back the renderer's own work until a photograph is ordered.
-    h.cable("@Rack face camera.face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin), image);
+    // "any", as the renderer's own work is: it runs for either, so a photograph goes on where no live picture is asked for.
+    h.cable("@Rack face camera.face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(raster_photo_order_pin),
+            "bytes 8 slots 1 type abstract-tensor dtype 16 empty any");
     h.cable("@" + raster + ".phong_raster:" + std::to_string(raster_photo_pin) + " > @Rack face camera.face_photo:photo",
             "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 2 empty skip");
     h.cable("@Rack face camera.face_photo:print > @Rack photo album.photo_album:prints",
@@ -1749,6 +1753,8 @@ void lay_head_transport(HouseBuild& h,NodusHeadlessGraph* canvas) {
         if (!wired)
             h.cable("@Native head wheel.tcp_byte_stream:receive > @"+io+".game_controller:wheel",cable_text(sizeof(double),8)+" empty skip");
     }
+    // Another service's first port, from a machine of the map that sends its visitors on (build_chips "window").
+    head_stream(h,canvas,"Native head service",device_port(h,head_service_port),sizeof(std::int32_t),true,false);
     head_stream(h,canvas,"Native head pointer",device_port(h,head_pointer_port),sizeof(NodusShellPointer),true,false,true);
     lay_work_station(h, canvas);
     // Where the player stands and looks, for the head's work view; the newest.
@@ -2568,6 +2574,27 @@ void wire_blank_power(HouseBuild& h) {
     distribute_volts(h, cabinet, ups + "/PDU/", backed, plugs, 0, plugs.size());
 }
 
+// The window belongs to no service: every one has the same streams, each at its own place after the service's first port. When the service
+// it is joined to names another one's first port, all of them dial there, this one with them.
+void join_services(HouseBuild& house,HouseBuild& peer,NodusHeadlessGraph* canvas) {
+    const auto service=head_stream(peer,canvas,"Device service",device_port(house,head_service_port),sizeof(std::int32_t),false,true);
+    const auto four=fifo(sizeof(std::int32_t),4);
+    std::vector<FoundRow> streams;
+    find_tool_rows(canvas,peer.tool_id("tcp_byte_stream"),streams);
+    int from=service.table,out=contact(service.row,1);
+    std::size_t next=0;
+    for(int k=0;next<streams.size();++k) {
+        const std::string name="Device service split "+std::to_string(k);
+        peer.split_table(canvas,name,sizeof(std::int32_t),false,false);
+        const int split=nodus_headless_find_place(canvas,("@"+name).c_str(),nullptr);
+        edge(canvas,from,out,split,contact(0,0),four,"service");
+        const std::size_t left=streams.size()-next,room=HouseBuild::split_outputs-(left>HouseBuild::split_outputs?1:0);
+        for(std::size_t p=0;p<std::min<std::size_t>(left,room);++p,++next)
+            edge(canvas,split,contact(0,int(p)+1),streams[next].table,contact(streams[next].row,3),four,"service");
+        from=split;out=contact(0,HouseBuild::split_outputs);
+    }
+}
+
 void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
     HouseBuild peer;
     peer.library=house.library;peer.package=house.package;peer.home=file.parent_path();
@@ -2605,8 +2632,10 @@ void build_device_peer(HouseBuild& house,const std::filesystem::path& file) {
             if(const auto view=peer.tool_id("graph_view");!view.empty()) {
                 auto link=head_policy;
                 link.port=device_port(house,link.port);
+                link.service=device_port(house,head_input_port);
                 lay_graph_view(canvas,view.c_str(),peer.tool_id("tcp_byte_stream").c_str(),link);
             }
+        join_services(house,peer,canvas);
         if(!nodus_headless_save_file(canvas,file.string().c_str()))throw std::runtime_error("Cannot save the device peer canvas");
         nodus_headless_destroy(peer.top);
     } catch(...) {

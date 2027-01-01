@@ -2125,8 +2125,20 @@ void main() {
             gl_.Uniform2f(loc(phong_,"uSkyShadowTexel"),1.f/sky_shadow_size,1.f/sky_shadow_size);
     }
 
+    // An exposure taken a few lamps at a time, so that the live picture is drawn between its parts. Its lamps are the ones that
+    // burned when it began.
+    struct Exposing {
+        std::vector<StudioLight> points;
+        std::size_t strong{}, next{};
+        std::vector<std::vector<float>> linear;
+        bool begun{}, done{};
+    };
+    static constexpr std::size_t lamps_a_part = 4;
+    // With `part`, exposes until `until` has passed, at least once, and leaves the rest for the next call; what it returns is then
+    // empty and the picture is in `part` when that is done.
     std::vector<std::vector<float>> capture_hdr(std::span<const DrawRequest> views, int tile_size = 0,
-                                                 std::optional<PhotoWindow> window = {}) {
+                                                 std::optional<PhotoWindow> window = {}, Exposing* part = nullptr,
+                                                 std::chrono::steady_clock::time_point until = {}) {
         if (views.empty() || !views.front().target) throw std::runtime_error("Empty HDR exposure");
         const int width=views.front().width,height=views.front().height;
         auto& target=*views.front().target;
@@ -2193,6 +2205,15 @@ void main() {
             strong+=power>=burning.front().first*.001;
             points.push_back(light);
         }
+        const bool going_on=part && part->begun;
+        if (going_on) {
+            points=part->points;
+            strong=part->strong;
+        } else if (part) {
+            part->points=points;
+            part->strong=strong;
+            part->begun=true;
+        }
         const int strong_shadow_size=strong<=24 ? 1024 : strong<=48 ? 512 : mesh_shadow_size;
         const auto point_lights=std::span(points);
         const bool projector=wall_ && screens_[std::size_t(Screen::projector)].uploaded;
@@ -2203,8 +2224,8 @@ void main() {
         } atlas{gl_};
         gl_.GenTextures(1,&atlas.fixed);
         shadow_atlas(atlas.fixed,23,fixed_shadow_size,int(std::max<std::size_t>(1,fixed)));
-        if (fixed && !lamp_room) shadow_pass(sun_,0,{},atlas.fixed);
-        if (fixed>1 && !lamp_room) shadow_pass(*wall_,1,{},atlas.fixed);
+        if (fixed && !lamp_room && !going_on) shadow_pass(sun_,0,{},atlas.fixed);
+        if (fixed>1 && !lamp_room && !going_on) shadow_pass(*wall_,1,{},atlas.fixed);
         const auto capture_far=point_shadow_far();
         struct Restore {
             Studio& studio;
@@ -2236,7 +2257,9 @@ void main() {
         gl_.BindTexture(GL_TEXTURE_2D_ARRAY,atlas.fixed);
 
         const std::size_t count=std::size_t(crop.width)*crop.height*4;
-        std::vector<std::vector<float>> linear(views.size(),std::vector<float>(count));
+        std::vector<std::vector<float>> whole;
+        auto& linear=part ? part->linear : whole;
+        if (!going_on) linear.assign(views.size(),std::vector<float>(count));
         std::vector<float> exposure(std::size_t(tile_width)*tile_height*4);
         const auto expose=[&](std::span<const StudioLight> batch,int first,int samples) {
             for (std::size_t face=0;face<views.size();++face) {
@@ -2288,32 +2311,37 @@ void main() {
                 }
             }
         };
-        expose({},-1,0);
+        if (!going_on) expose({},-1,0);
         const auto configured_limit=tile_size && in_.lighting ? in_.lighting->lights_limit() : studio_light_slots;
         const auto batch_limit=std::clamp<std::size_t>(configured_limit,fixed+1,studio_light_slots);
-        const std::size_t capacity=batch_limit-fixed;
+        const std::size_t capacity=part ? std::min(batch_limit-fixed,lamps_a_part) : batch_limit-fixed;
         std::size_t kept=0;
         std::size_t group=0;
-        for (std::size_t begin=0,end=0;begin<point_lights.size() || begin==0;begin=end) {
+        for (std::size_t begin=part ? part->next : 0,end=0;begin<point_lights.size() || begin==0;begin=end) {
             const std::size_t last=begin<strong ? strong : point_lights.size();
             end=std::max(begin+std::min(capacity,last-begin),begin+1);
             const auto batch=point_lights.subspan(begin,std::min(end,point_lights.size())-begin);
             const int size=begin<strong ? strong_shadow_size : mesh_shadow_size;
-            const auto point=batch.empty() ? atlas.fixed : capture_shadows(group++,batch,size,kept);
+            const auto point=batch.empty() ? atlas.fixed : capture_shadows(part ? std::size_t(begin>=strong) : group++,batch,size,kept);
             gl_.UseProgram(phong_);
             gl_.Uniform2f(loc(phong_,"uCaptureShadowTexel"),1.f/fixed_shadow_size,1.f/size);
             gl_.ActiveTexture(GL_TEXTURE0+24);
             gl_.BindTexture(GL_TEXTURE_2D_ARRAY,point);
             expose(batch,begin ? int(fixed)+1 : 1,int(batch.size()+(begin?0:fixed)));
+            if (part) {
+                part->next=std::max<std::size_t>(end,1);
+                part->done=part->next>=point_lights.size();
+                if (part->done || std::chrono::steady_clock::now()>=until) break;
+            }
         }
         if (const auto error=gl_.GetError(); error!=GL_NO_ERROR) {
             for (auto& shadows : capture_shadows_) shadows.views.clear();
             throw std::runtime_error("Studio HDR exposure error "+std::to_string(error));
         }
-        if (diagnostics().profile)
+        if (diagnostics().profile && (!part || part->done))
             std::fprintf(stderr,"[phong HDR] %zu perspectives, %zu active point lights (%zu with their shadows kept), %zu fixed lights\n",
                 views.size(),points.size(),kept,fixed);
-        return linear;
+        return whole;
     }
 
 
@@ -4863,8 +4891,21 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
     return pixels;
 }
 
-// A photo order's picture: one view, square on, no people, no lens blur. RGB, top row first.
-std::vector<std::uint8_t> capture_photo(Raster& raster,const PhotoOrder& order) {
+// A photo order on its way: its picture so far, and the window of the sensor that is being exposed. A player's own camera has its
+// lens and its whole sensor at once; every other picture is made a window at a time.
+struct Photographing {
+    PhotoOrder order;
+    std::vector<PhotoWindow> windows;
+    std::size_t window{};
+    Studio::Exposing exposing;
+    std::vector<float> linear;
+};
+constexpr int photo_window = 1024;
+
+// Goes on with a photo order's picture until `until` has passed: one view, square on, no people, no lens blur. RGB, top row first,
+// when it is whole, else nothing.
+std::vector<std::uint8_t> capture_photo(Raster& raster,Photographing& work,std::chrono::steady_clock::time_point until) {
+    const auto& order=work.order;
     DrawRequest view;
     view.eye=order.eye;
     view.direction=order.direction;
@@ -4883,11 +4924,26 @@ std::vector<std::uint8_t> capture_photo(Raster& raster,const PhotoOrder& order) 
     view.height=order.height;
     const int tile_size=order.player_view ? 0 : 2048;
     const auto crop=order.window.value_or(PhotoWindow{0,0,order.width,order.height});
-    const int target_width=tile_size ? std::min(crop.width,tile_size) : crop.width;
-    const int target_height=tile_size ? std::min(crop.height,tile_size) : crop.height;
-    view.target=&raster.prepare(raster.still_target(),target_width,target_height,GL_RGBA32F);
-    const auto captured=raster.studio()->capture_hdr(std::span<const DrawRequest>(&view,1),tile_size,order.window);
-    return exposed_bytes(captured.front(),crop.width,crop.height,order.ev,3);
+    if (work.windows.empty()) {
+        if (order.player_view) work.windows={crop};
+        else for (int y=0;y<crop.height;y+=photo_window) for (int x=0;x<crop.width;x+=photo_window)
+            work.windows.push_back({crop.x+x,crop.y+y,std::min(photo_window,crop.width-x),std::min(photo_window,crop.height-y)});
+        work.linear.assign(std::size_t(crop.width)*crop.height*4,0.f);
+    }
+    do {
+        const auto part=work.windows[work.window];
+        view.target=&raster.prepare(raster.still_target(),part.width,part.height,GL_RGBA32F);
+        raster.studio()->capture_hdr(std::span<const DrawRequest>(&view,1),tile_size,part,&work.exposing,until);
+        if (!work.exposing.done) return {};
+        // The sensor's rows run upwards.
+        const int left=part.x-crop.x, bottom=crop.y+crop.height-part.y-part.height;
+        for (int row=0;row<part.height;++row)
+            std::copy_n(work.exposing.linear.front().data()+std::size_t(row)*part.width*4,std::size_t(part.width)*4,
+                        work.linear.data()+(std::size_t(bottom+row)*crop.width+left)*4);
+        work.exposing={};
+        if (++work.window==work.windows.size()) return exposed_bytes(work.linear,crop.width,crop.height,order.ev,3);
+    } while (std::chrono::steady_clock::now()<until);
+    return {};
 }
 
 // The base shader's sphere: six direct views, already displayed at the exposure the live base view has, so the faces are
@@ -5301,6 +5357,7 @@ public:
         // The ticket is the work row's: it reads the ticket back and destroys it after this pass (as the shader job's).
         // Destroying it here too freed its id for the camera order sent below, which the work row then destroyed in its
         // FIFO, and the id came back as a work batch on the camera's order pin.
+        if (const auto job = next_photo(); job && share(*job).priority < share(RenderJob::live).priority) take_photo(context);
         context.succeeded = ticket(context,input.id,desc);
     }
 
@@ -5316,18 +5373,20 @@ private:
                 signs_=next;
                 mark_render_input(navigation::raster_signs);
             }
-        // Only the newest photo order waits; one it replaces is answered with no picture.
+        // Of each job's photographs only the newest waits; one it replaces is answered with no picture.
         drain(port,raster_photo_order_pin,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);    // an F64 tensor; bytes_of reads byte tensors
             std::vector<double> words(b.size()%sizeof(double) ? 0 : b.size()/sizeof(double));
             if (!words.empty()) std::memcpy(words.data(),b.data(),b.size());
+            if (words.size()==1 && words[0]==photo_held) return;
             auto order = decode_photo_order(words);
             if (!order) {
                 std::fprintf(stderr,"[phong_raster] a photo order did not decode (%zu bytes)\n",b.size());
                 return;
             }
-            if (photo_order_) photo_answers_.push_back({photo_order_->ticket,0});
-            photo_order_ = std::move(order);
+            auto& place = photos_[std::size_t(order->job)];
+            if (place) photo_answers_.push_back({place->order.ticket,0});
+            place.emplace().order = std::move(*order);
         });
         const auto& a = s_.phong.addresses;
         for (std::uint64_t handle{}; port->consume(port->host,5,&handle,sizeof(handle),&bytes);) {
@@ -6129,6 +6188,11 @@ private:
             auto draw = read_view(a.view+std::uint64_t(feed)+1,placements);
             if (!draw || draw->feed != feed) { say_once("feed " + std::to_string(feed) + " has no matching view"); continue; }
             ++drawn;
+            if (feed==0 && (draw->eye!=last_eye_ || draw->direction!=last_direction_)) {
+                last_eye_=draw->eye;
+                last_direction_=draw->direction;
+                view_moved_=std::chrono::steady_clock::now();
+            }
             // The ordered player DVI is the recording path. Use the same
             // complete light catalogue and stacked exposures as the panorama.
             const bool recorded=paired && (feed==phong_bake_feed || (feed==0 && context.row_ports && context.row_ports->connected && !context.row_ports->connected(context.row_ports->host,raster_bake_video_pin)));
@@ -6284,21 +6348,34 @@ private:
 
     // Take every perspective from the same live raster and scene snapshot.
     // The linear faces use one exposure calculation after stitching.
-    // The shutter. The order waits, without blocking, for the scene and for room on the photo port.
+    const RenderShare& share(RenderJob job) const { return s_.mixer[std::size_t(job)]; }
+    // The job whose photograph is next: the first in the mixer's order of those that wait and whose view has stood still long enough.
+    std::optional<RenderJob> next_photo() const {
+        const double still = std::chrono::duration<double>(std::chrono::steady_clock::now()-view_moved_).count();
+        std::optional<RenderJob> best;
+        for (std::size_t k = 0; k < photos_.size(); ++k)
+            if (const auto job = RenderJob(k); photos_[k] && still >= share(job).still_s &&
+                (!best || share(job).priority < share(*best).priority)) best = job;
+        return best;
+    }
+    // The shutter, for one part of a photograph.
+    // The order waits, without blocking, for the scene and for room on the photo port.
     void take_photo(ToolStackContext& context) {
         send_photo_answers(context);
         const auto* port = context.row_ports;
-        if (!photo_order_ || !port || !port->can_publish || !port->publish) return;
-        if (photo_order_->width && !port->can_publish(port->host,raster_photo_pin,1)) return;
+        const auto now = std::chrono::steady_clock::now();
+        const auto job = next_photo();
+        if (!job || !port || !port->can_publish || !port->publish) return;
+        auto& place = photos_[std::size_t(*job)];
+        if (place->order.width && !port->can_publish(port->host,raster_photo_pin,1)) return;
         if (!raster_.studio() && !scene_complete()) return;
-        PhotoTaken taken{photo_order_->ticket,0};
+        PhotoTaken taken{place->order.ticket,0};
         try {
             const auto fail = open();
             if (!fail.empty()) throw std::runtime_error(fail);
             auto* studio = raster_.studio();
             if (!studio) return;
-            const auto order = std::move(*photo_order_);
-            photo_order_.reset();
+            const auto& order = place->order;
             studio->set_subject(order);
             subject_ = order;
             if (order.width) {
@@ -6308,7 +6385,8 @@ private:
                 } stands{*geometry_owner_,*studio};
                 geometry_owner_->set_pose_changes(StudioGeometryState::photo_stands,photo_stands(studio->pose_table(),order));
                 studio->sync_geometry();
-                const auto pixels = capture_photo(raster_,order);
+                const auto pixels = capture_photo(raster_,*place,now+std::chrono::microseconds(std::llround(1e3*share(*job).part_ms)));
+                if (pixels.empty()) return;            // the rest of it later
                 const auto crop=order.window.value_or(PhotoWindow{0,0,order.width,order.height});
                 const std::uint64_t shape[3]{std::uint64_t(crop.height),std::uint64_t(crop.width),3};
                 const auto image = nodus_tensor_create(NODUS_DTYPE_U8,3,shape);
@@ -6320,8 +6398,8 @@ private:
             }
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] photo %llu: %s\n",static_cast<unsigned long long>(taken.ticket),error.what());
-            photo_order_.reset();
         }
+        place.reset();
         photo_answers_.push_back(taken);
         send_photo_answers(context);
     }
@@ -6489,7 +6567,9 @@ private:
     PhongRasterScene scene_;
     std::shared_ptr<StudioGeometryState> geometry_owner_;
     bool geometry_source_dirty_{true};
-    std::optional<PhotoOrder> photo_order_;    // the one order waiting for the shutter
+    std::array<std::optional<Photographing>,render_jobs.size()> photos_;   // each job's photograph that waits for the shutter or is being taken
+    std::chrono::steady_clock::time_point view_moved_{};
+    V3 last_eye_{}, last_direction_{};
     std::optional<PhotoOrder> subject_;        // the last one taken: what a scene loaded again shows
     const Studio* subject_scene_{};
     std::deque<PhotoTaken> photo_answers_;

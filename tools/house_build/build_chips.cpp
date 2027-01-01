@@ -339,6 +339,8 @@ void build_chip_machines(HouseBuild& h) {
         if (board == "walker") return {walker, "walk_collide", port};
         if (board == "mains") return {mains, "power_switch", port};
         if (board == "inventory" && out) return {inventory, "inventory", port};
+        if (board == "window" && !out) return {"Native head service", "tcp_byte_stream", "send"};
+        if (board == "graph" && out) return {"Running services", "running_services", port};
         if (board == "raster")
             return {raster, "phong_raster", port == "claim" ? std::to_string(raster_claim_pin) : port == "mesh" ? "28" :
                     port.starts_with("panel ") ? std::to_string(raster_panel_pin + std::stoi(port.substr(6))) : port};

@@ -1605,6 +1605,20 @@ void lay_graph_light(HouseBuild& h) {
     }
 }
 
+// Which other services are running, for a machine of the map (map_running_services; build_chips "graph services"): asked of the map's own
+// graph, on a hook port of its own (house/running_services.cpp).
+void lay_running_services(HouseBuild& h) {
+    if (!h.has("map_running_services")) return;
+    const std::string name = "Running services";
+    const int table = h.table(h.top,name);
+    h.row(h.top,table,"running_services",{});
+    const int port = nodus_headless_declare_canvas_port(h.top,"running_services",GP_CANVAS_PORT_HOOK,0), root = nodus_headless_canvas_root_module(h.top);
+    if (port < 0 || root < 0) throw std::runtime_error("The map has no hook to ask for its services");
+    lay_cable(h.top,{table,row_contact(0,1),root,port},tensors(8));
+    lay_cable(h.top,{root,port,table,row_contact(0,0)},tensors(8));
+    h.own_clocks.push_back(name);
+}
+
 // A level's own camera, where nothing else orders the renderer's photographs. map_level_camera "<camera>" <seconds from round to round>,
 // then map_level_shot "<name>" <eye> <direction> <degrees high> <width> <height> <exposure>, each a photograph in the level's album.
 void lay_level_camera(HouseBuild& h) {
@@ -1770,7 +1784,8 @@ void lay_control_desk(HouseBuild& h) {
     const bool handheld = !inventory.empty() && h.has("map_inventory_camera") &&
                           h.has("map_studio_spectral_photo") && !photo_desk_board(h).empty();
     const auto cable_stocks = h.lines_of("map_bnc_stock");
-    const bool triggered = std::ranges::any_of(h.inventory_readers, [](const auto& reader) { return reader.port == "unclaimed fire"; });
+    const auto triggers = std::ranges::count_if(h.inventory_readers, [](const auto& reader) { return reader.port == "unclaimed fire"; });
+    const bool triggered = triggers > 0;
     if ((wall_press && ground) || (handheld && (wall_press || ground)) ||
         (!cable_stocks.empty() && (wall_press || ground || handheld || cable_stocks.size() > 1)))
         h.split(inventory,"inventory",{"hands"},sizeof(studio::machines::ActorHand),false,false);
@@ -1798,7 +1813,11 @@ void lay_control_desk(HouseBuild& h) {
         if(actor_uses)h.cable(hand+"actor unclaimed use > "+press+"actor use ray",actor_contract);
         hand=press;
     }
-    // What a machine of the level works by the trigger (build_chips) hears it once the wall has not taken it.
+    // What a machine of the level works by the trigger (build_chips) hears it once the wall has not taken it. A port feeds one cable,
+    // so each of several gets its own from a split.
+    if (triggers > 1 && (wall_press || !handheld))
+        h.split(wall_press ? std::string(kWallPress) : inventory, wall_press ? "wall_press" : "inventory", {"unclaimed fire"},
+                sizeof(studio::machines::AdmittedFire), false, false);
     for (const auto& reader : h.inventory_readers) {
         if (reader.port != "unclaimed fire") continue;
         if (ground) throw std::runtime_error("Two take the trigger after the wall press: the ground and "+reader.to);
@@ -2310,6 +2329,7 @@ void build_creature_view(HouseBuild& h) {
     if (h.has("map_creature_view")) lay_creature_view(h);
     if (h.has("map_dyno_cell") || h.has("map_bench")) lay_panel_screens(h);
     lay_graph_light(h);
+    lay_running_services(h);
     lay_level_camera(h);
     if (!h.has("map_player_journeys")) lay_control_desk(h);
 }
@@ -2395,6 +2415,7 @@ void build_objects(HouseBuild& h) {
     lay_photo_desk(h);
     lay_panel_screens(h);
     lay_graph_light(h);
+    lay_running_services(h);
     lay_wall_press(h);
     lay_control_desk(h);
     lay_edit_asker(h);

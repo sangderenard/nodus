@@ -643,7 +643,6 @@ void HouseBuild::cable(const std::string& pair, const std::string& contract) {
         throw std::runtime_error("Cannot lay the cable " + pair + ": " + error);
 }
 
-constexpr std::uint32_t split_outputs = 8;
 void HouseBuild::split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest) {
     const int t = table(canvas, name);
     row(canvas, t, "port_split", saved(PortSplitSettings{bytes, split_outputs, tensors, newest}));
@@ -892,7 +891,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_compute_cable_kernel", "map_compute_cable_meter",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
-        "map_graph_light", "map_level_camera", "map_level_shot",
+        "map_graph_light", "map_running_services", "map_level_camera", "map_level_shot",
         "map_chip_machine", "map_rack_strip", "map_chip_cable", "map_chip_control", "map_chip_timing", "timing_crystal",
         "map_occupancy", "map_occupant", "map_place", "map_surface", "map_edge", "map_chip",
         "map_spawn", "map_seed", "map_read", "map_placement_bounds",
@@ -901,7 +900,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_object_class", "map_object", "map_object_store", "map_unit",
         "inventory_part", "inventory_portable", "inventory_worn", "map_item_release", "inventory_game_item",
         "inventory_chassis", "inventory_chassis_poses", "inventory_service", "inventory_fixed_service",
-        "map_wired_head", "map_wired_hand_lead", "map_hidden_pose", "map_blank_service_rack", "map_blank_power", "map_developer_item", "map_developer_catalogue", "map_developer_slot", "map_stock_pile", "map_blank_rack_line", "panel_screen", "map_bench", "map_phosphor", "map_bench_scalar", "map_face_photo", "map_rack_photo", "map_photo_base", "map_photo_key", "map_photo_state", "map_bnc_stock", "map_bnc_jack", "map_bnc_mesh", "map_bench_factory_power",
+        "map_wired_head", "map_wired_hand_lead", "map_hidden_pose", "map_blank_service_rack", "map_blank_power", "map_developer_item", "map_developer_catalogue", "map_developer_slot", "map_stock_pile", "map_blank_rack_line", "panel_screen", "map_bench", "map_phosphor", "map_bench_scalar", "map_face_photo", "map_render_job", "map_rack_photo", "map_photo_base", "map_photo_key", "map_photo_state", "map_bnc_stock", "map_bnc_jack", "map_bnc_mesh", "map_bench_factory_power",
     };
     for (const auto& [key, value] : build.ordered)
         if (!keys.contains(key)) throw std::runtime_error("Unexpected blank map declaration " + key);

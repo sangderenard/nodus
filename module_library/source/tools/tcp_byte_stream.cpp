@@ -84,6 +84,14 @@ struct TcpByteStreamTool::Impl {
         dialing=INVALID_SOCKET;dial_connected=false;greeting_sent=0;
         dial_after=std::chrono::steady_clock::now()+std::chrono::milliseconds(100);
     }
+    // To the same stream of another service: what this one had not sent or finished receiving goes with its connection.
+    void dial(std::uint16_t port) {
+        if(port==dial_port)return;
+        if(peer!=INVALID_SOCKET)close_peer();
+        close_dial();
+        outbound.clear();
+        dial_port=port;dial_after={};
+    }
     void poll_dial() {
         if(peer!=INVALID_SOCKET||uncertain)return;
         if(dialing==INVALID_SOCKET) {
@@ -222,10 +230,11 @@ void TcpByteStreamTool::configure(TcpByteStreamConfig config){
 }
 // Saved state: the row's settings (magic "TCB1", version 1, id, port, frame limit, pending frames, broadcast readers).
 namespace {
-constexpr std::uint32_t kTcpSettingsMagic=0x31424354,kTcpSettingsVersion=3;
+constexpr std::uint32_t kTcpSettingsMagic=0x31424354,kTcpSettingsVersion=4;
 }
 bool TcpByteStreamTool::serialize(OutputArchive& out) const { return config_.serialize(out); }
 ToolRowPort TcpByteStreamTool::row_port(int32_t pin) const {
+    if(pin==3)return {ToolPortKind::Argument,0.f,.1f,"service",4};
     if(pin==2)return {ToolPortKind::Return,1.f,.9f,"connected",4};
     const auto bytes=pin==0?config_.send_bytes:config_.receive_bytes;
     return {pin==0?ToolPortKind::Argument:ToolPortKind::Return,pin==0?0.f:1.f,.5f,pin==0?"send":"receive",std::uint32_t(bytes<0?8:bytes)};
@@ -254,6 +263,8 @@ bool TcpByteStreamTool::deserialize(InputArchive& in){
         read.dial=transport[0];read.reconnectable=transport[1];
         read.zero_on_disconnect=transport[2];
     }
+    if(head[1]>=4 && (!in.read(&read.service_port,sizeof(read.service_port)) || !read.dial || !read.reconnectable ||
+                      !read.service_port || read.service_port>read.port))return false;
     configure(std::move(read));
     return true;
 }
@@ -293,8 +304,15 @@ void TcpByteStreamTool::execute_stack(ToolStackContext& context){
         const auto& ports=*context.row_ports;
         const auto tell=[&] {
             const std::int32_t connected=impl_->peer!=INVALID_SOCKET;
-            if(row_port_count()==3 && connected!=impl_->told && ports.publish(ports.host,2,&connected,sizeof(connected)))impl_->told=connected;
+            if(row_port_count()>=3 && connected!=impl_->told && ports.publish(ports.host,2,&connected,sizeof(connected)))impl_->told=connected;
         };
+        if(row_port_count()==4) {
+            std::int32_t service{};
+            std::size_t used{};
+            const std::int32_t stream=config_.port-config_.service_port;
+            while(ports.consume(ports.host,3,&service,sizeof(service),&used))
+                if(used==sizeof(service) && service>=1024 && service<=65535-stream)impl_->dial(std::uint16_t(service+stream));
+        }
         tell();
         // Take every waiting packet, at most a queue's worth per visit so a live producer cannot hold the row.
         for(std::size_t taken=0;taken<impl_->capacity && config_.send_bytes && !impl_->uncertain &&

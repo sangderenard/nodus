@@ -8,10 +8,12 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <span>
 
 namespace studio::machines {
 namespace {
 // The fixed face camera takes its photograph on the renderer's normal turn.
+// What it had taken before a restart it does not take again.
 class FacePhoto final : public ITool {
 public:
     ~FacePhoto() override { if (print_.image) nodus_tensor_destroy(print_.image); }
@@ -43,9 +45,10 @@ public:
         if (!checked_) {
             checked_=true;
             if (has_bake()) { next_=settings_.shots.size(); return; }
+            while (next_<settings_.shots.size() && has_layer(settings_.shots[next_])) ++next_;
         }
         const auto& ports = *ctx.row_ports;
-        ask(ports);
+        if (sent_) send(ports,{&photo_held,1}); else ask(ports);
         const auto& shot = settings_.shots[next_];
         PhotoTaken answer;
         std::size_t size{};
@@ -79,34 +82,39 @@ public:
         }
     }
 private:
+    std::filesystem::path album() const { return std::filesystem::path(std::u8string(settings_.album.begin(),settings_.album.end())); }
+    bool has_layer(const FacePhotoShot& shot) const {
+        if (!shot.patch.sequence || settings_.album.empty() || settings_.revision.empty()) return false;
+        const auto& base=settings_.shots.back().print;
+        std::error_code error;
+        return std::filesystem::is_regular_file(album()/photo_layers(photo_file_name(base.name.data(),base.side.data()),settings_.revision)/
+                                                (std::to_string(shot.patch.sequence)+".png"),error);
+    }
     bool has_bake() const {
         if (settings_.album.empty() || settings_.revision.empty() || settings_.shots.empty()) return false;
         const auto& base=settings_.shots.back().print;
         const auto name=photo_file_name(base.name.data(),base.side.data());
-        const auto album=std::filesystem::path(std::u8string(settings_.album.begin(),settings_.album.end()));
-        std::ifstream file(album/(name+".png"),std::ios::binary);
+        std::ifstream file(album()/(name+".png"),std::ios::binary);
         if (!file) return false;
         const std::vector<std::uint8_t> bytes{std::istreambuf_iterator<char>(file),{}};
         const auto image=png::read(bytes,false);
         if (!image || !std::ranges::any_of(image->text,[this](const auto& entry) {
             return entry.first=="pose-revision" && entry.second==settings_.revision;
         })) return false;
-        const auto folder=album/photo_layers(name,settings_.revision);
-        return std::ranges::all_of(settings_.shots,[&](const auto& shot) {
-            std::error_code error;
-            return !shot.patch.sequence || std::filesystem::is_regular_file(folder/(std::to_string(shot.patch.sequence)+".png"),error);
-        });
+        return std::ranges::all_of(settings_.shots,[&](const auto& shot) { return !shot.patch.sequence || has_layer(shot); });
     }
     void ask(const ToolRowPortAccess& ports) {
-        if (next_==settings_.shots.size() || sent_ || !ports.can_publish(ports.host,0,1)) return;
-        const auto& request=settings_.shots[next_].request;
-        const std::uint64_t shape[]{request.size()};
+        if (next_!=settings_.shots.size() && !sent_) sent_=send(ports,settings_.shots[next_].request);
+    }
+    static bool send(const ToolRowPortAccess& ports, std::span<const double> words) {
+        if (!ports.can_publish(ports.host,0,1)) return false;
+        const std::uint64_t shape[]{words.size()};
         const auto handle=nodus_tensor_create(NODUS_DTYPE_F64,1,shape);
-        if (!handle) return;
-        const auto bytes=request.size()*sizeof(double);
-        sent_=nodus_tensor_write(handle,0,request.data(),bytes)==std::int64_t(bytes) &&
-              ports.publish(ports.host,0,&handle,sizeof(handle));
-        if (!sent_) nodus_tensor_destroy(handle);
+        if (!handle) return false;
+        const bool sent=nodus_tensor_write(handle,0,words.data(),words.size_bytes())==std::int64_t(words.size_bytes()) &&
+                        ports.publish(ports.host,0,&handle,sizeof(handle));
+        if (!sent) nodus_tensor_destroy(handle);
+        return sent;
     }
     void advance() { ++next_; sent_ = false; }
     FacePhotoSettings settings_;

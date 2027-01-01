@@ -573,6 +573,15 @@ PhongSettings phong_settings(const Compute& c) {
 }
 PhongRasterSettings raster_settings(HouseBuild& h, const Compute& c) {
     PhongRasterSettings settings;
+    for (auto& line : h.lines_of("map_render_job")) {
+        std::string name;
+        RenderShare share;
+        if (!(line >> std::quoted(name) >> share.priority >> share.part_ms >> share.still_s)) throw std::runtime_error("Invalid render job "+name);
+        const auto job = std::ranges::find(render_jobs, name);
+        if (job == render_jobs.end()) throw std::runtime_error("The renderer has no job called "+name);
+        settings.mixer[std::size_t(job-render_jobs.begin())] = share;
+    }
+    if (!valid(settings.mixer)) throw std::runtime_error("Invalid render job");
     settings.preview_panorama=h.has("map_video_lab_vcr");
     settings.record_environment=settings.preview_panorama?(h.has("map_data_dish")?2:1):0;
     settings.phong = phong_settings(c);
@@ -1289,7 +1298,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     // The library and its workers run Free. What makes each ready is its ports' empty settings (port_empty.h), the
     // reading port's end of each cable. Orders and completions wake the library. The mint keeps its blank FIFO
     // full whether there is work or not. Require that supply for dispatch, but never wake on supply alone.
-    // A worker needs its work to run (wait), and
+    // A worker runs for its work (any), or for a rack camera that holds its shutter (build_offices.cpp, any too);
     // the rest of its ports are independent (skip).
     if (rack.library >= 0 && c.order_ports) {
         std::set<int> workers;
@@ -1303,7 +1312,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             // independent of the others (the raster's views, frame orders, sky).
             const int setting = e.b_module == rack.library
                                     ? (e.b_contact_idx == pin(rack.library_row, 0) ? nodus::kPortEmptyWait : nodus::kPortEmptyAny)
-                                : workers.count(e.b_module) ? (e.b_contact_idx == 0 ? nodus::kPortEmptyWait : nodus::kPortEmptySkip)
+                                : workers.count(e.b_module) ? (e.b_contact_idx == 0 ? nodus::kPortEmptyAny : nodus::kPortEmptySkip)
                                                             : -1;
             if (setting >= 0 && !nodus_headless_set_port_empty(R, e.b_module, e.b_contact_idx, setting))
                 throw std::runtime_error("Cannot set the empty setting of a cable into the tensor library or a worker");

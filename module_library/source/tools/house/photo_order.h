@@ -7,6 +7,8 @@
 // `subject`; the machine itself stays in its rack. It is drawn, and casts, until another order names other parts or none.
 // The stands are the house's own moving parts: the picture is drawn with each where `stands` puts it, so it is never of a
 // set still on its way.
+#include "render_mixer.h"
+
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -38,6 +40,7 @@ struct PhotoOrder {
     bool player_view{};
     int player_quality{};                                      // 0 uses the commissioned test settings
     std::optional<PhotoWindow> window;
+    RenderJob job{RenderJob::studio_photograph};               // whose it is, for the renderer's mixer (render_mixer.h)
 };
 
 struct PlayerPhotoPose {
@@ -58,6 +61,9 @@ static_assert(sizeof(PhotoTaken) == 16);
 
 inline constexpr double photo_order_mark = 1346914640.;           // "PHOO" + 1, version 2
 inline constexpr int photo_largest = 8192;
+// An order of this one number is no order: the shutter is still held. The renderer takes a photograph in parts, and where no live
+// picture is asked for, only what comes in lets it go on.
+inline constexpr double photo_held = 0.;
 inline constexpr int raster_photo_order_pin = 49;  // the Phong raster's ports: the orders in, PhotoTaken out
 inline constexpr int raster_photo_pin = 50;
 // Then the monitors: port raster_panel_pin + k takes the picture of the package's k-th panel_screen line (a pixel frame,
@@ -86,6 +92,7 @@ inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
         const auto& w = *o.window;
         out.insert(out.end(), {5., double(w.x), double(w.y), double(w.width), double(w.height)});
     }
+    if (o.job != RenderJob::studio_photograph) out.push_back(10. + double(o.job));
     return out;
 }
 
@@ -113,6 +120,10 @@ inline std::optional<PhotoOrder> decode_photo_order(std::span<const double> in) 
         o.player_view = extra.front() >= 2.;
         if (o.player_view) o.player_quality = int(extra.front()) - 2;
         extra = extra.subspan(1);
+    }
+    if (!extra.empty() && whole(extra.back(), 9. + double(render_jobs.size())) && extra.back() >= 10. && (extra.size() == 1 || extra.size() == 6)) {
+        o.job = RenderJob(int(extra.back()) - 10);
+        extra = extra.first(extra.size() - 1);
     }
     if (!extra.empty()) {
         if (extra.size() != 5 || extra[0] != 5. || o.player_view ||

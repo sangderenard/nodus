@@ -124,6 +124,7 @@ struct HouseBuild {
     void split(const std::string& place, const std::string& row, const std::vector<std::string>& names, std::uint32_t bytes,
                bool tensors, bool newest);
     // The table alone: in at port 0, out at 1 and on.
+    static constexpr std::uint32_t split_outputs = 8;
     void split_table(NodusHeadlessGraph* canvas, const std::string& name, std::uint32_t bytes, bool tensors, bool newest);
     struct Split { std::string row, table; std::set<std::string> names; std::uint32_t used{}; };
     std::multimap<std::string, Split> splits;                 // by the source table's identity
