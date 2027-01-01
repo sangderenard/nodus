@@ -891,7 +891,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_record_geometry", "map_compute_cable_kernel", "map_compute_cable_meter",
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
-        "map_graph_light", "map_running_services", "map_projectile_trigger_board", "map_level_camera", "map_level_shot",
+        "map_graph_light", "map_running_services", "map_portal_door", "map_visitor_seat", "map_projectile_trigger_board", "map_level_camera", "map_level_shot",
         "map_chip_machine", "map_rack_strip", "map_chip_cable", "map_chip_control", "map_chip_timing", "timing_crystal",
         "map_occupancy", "map_occupant", "map_place", "map_surface", "map_edge", "map_chip",
         "map_spawn", "map_seed", "map_read", "map_placement_bounds",
@@ -975,6 +975,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         house_build::build_play_boundary(build);
         house_build::build_blank_power(build);      // before the machines that hang on its outlet
         house_build::build_running_services(build);
+        house_build::build_portal_door(build);
         house_build::build_chip_machines(build);
         house_build::cable_equipment_poses(build);
         house_build::build_blank_graph_board(build);

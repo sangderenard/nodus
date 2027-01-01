@@ -47,7 +47,7 @@ public:
         case seat_door_receipts: return {out, 1.f, .3f, "seat receipts", sizeof(WalkReceipt)};
         case seat_door_observation: return {out, 1.f, .4f, "seat observation", sizeof(ActorWalkObservation)};
         case seat_door_crossing: return {in, 0.f, .7f, "crossing", 8};
-        case seat_door_side: return {out, 1.f, .7f, "side", 1};
+        case seat_door_side: return {out, 1.f, .7f, "side", 8};
         default: return {};
         }
     }
@@ -97,8 +97,14 @@ public:
             order_ = !port.publish(port.host, seat_door_orders_out + int(side_), &held_, sizeof(held_));
             if (order_) break;
         }
-        const auto side = std::uint8_t(side_);
-        if (told_ != int(side) && port.publish(port.host, seat_door_side, &side, 1)) told_ = side;
+        if (told_ != int(side_)) {
+            const double side = side_;
+            const std::uint64_t shape[1]{1}, handle = nodus_tensor_create(NODUS_DTYPE_F64, 1, shape);
+            if (!handle) return;
+            nodus_tensor_write(handle, 0, &side, sizeof(side));
+            if (port.publish(port.host, seat_door_side, &handle, sizeof(handle))) told_ = int(side_);
+            else nodus_tensor_destroy(handle);
+        }
     }
 
 private:

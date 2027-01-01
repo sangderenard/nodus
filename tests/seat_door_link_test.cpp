@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
     port(home, "seat_receipts", false, door, seat_door_receipts, sizeof(WalkReceipt));
     port(home, "seat_observation", false, door, seat_door_observation, sizeof(ActorWalkObservation));
     port(home, "crossing", true, door, seat_door_crossing, 8);
-    port(home, "side", false, door, seat_door_side, 1);
+    port(home, "side", false, door, seat_door_side, 8);
     port(home, "orders_here", false, door, seat_door_orders_out, sizeof(WalkOrder));
     port(home, "receipts_here", true, door, seat_door_receipts_in, sizeof(WalkReceipt));
     port(home, "observation_here", true, door, seat_door_observation_in, sizeof(ActorWalkObservation));
@@ -92,7 +92,10 @@ int main(int argc, char** argv) {
         const int32_t p = port(away, c.there, !c.outward, -1, 0, c.bytes), root = nodus_headless_canvas_root_module(away);
         CHECK(nodus_headless_cross_records(away, c.name, root, p, c.outward ? 0 : 1, c.bytes, 64));
         const std::string mine = std::string("far.") + c.name;
-        CHECK(nodus_headless_hub_cable(home, "level", mine.c_str(), c.name) && nodus_headless_cross_records(home, mine.c_str(), door, base + c.pin, c.outward ? 1 : 0, c.bytes, 64));
+        char why[256] = {};
+        CHECK(nodus_headless_hub_cable(home, "level", mine.c_str(), c.name));
+        if (!nodus_headless_cross_records_at(home, mine.c_str(), ("Door.0:" + std::to_string(c.pin)).c_str(), c.outward ? 1 : 0, c.bytes, 64, why, sizeof(why)))
+            std::printf("FAIL %s\n", why), ++failures;
         CHECK(nodus_headless_cross_records(home, mine.c_str(), door, base + c.pin, c.outward ? 1 : 0, c.bytes, 64));      // asked again: the same one
         CHECK(!nodus_headless_cross_records(home, "nowhere", door, base + c.pin, 1, c.bytes, 64));
     }
@@ -111,7 +114,7 @@ int main(int argc, char** argv) {
         here.turn();
         for (WalkReceipt r{}; take(home, "seat_receipts", r);) { CHECK(r.ticket > 0 && r.ticket <= sent && told.insert(r.ticket).second); answered = std::int64_t(told.size()); }
         for (ActorWalkObservation o{}; take(home, "seat_observation", o);) eye = o.eye[0];
-        for (std::uint8_t s{}; take(home, "side", s);) side = s;
+        for (std::uint64_t h{}; take(home, "side", h);) { double s = -1.; nodus_tensor_read(h, 0, &s, sizeof(s)); nodus_tensor_destroy(h); side = int(s); }
     };
     const auto until = [&](auto&& done, double seconds = 20.) {
         for (const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(seconds); std::chrono::steady_clock::now() < end;) {

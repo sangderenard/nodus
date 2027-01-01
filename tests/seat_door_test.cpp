@@ -15,6 +15,13 @@ using house_test::Ports;
 
 namespace {
 constexpr int here = 0, there = 1;
+double side(Ports& p) {
+    const auto handle = p.take<std::uint64_t>(seat_door_side);
+    double value = -1.;
+    nodus_tensor_read(handle, 0, &value, sizeof(value));
+    nodus_tensor_destroy(handle);
+    return value;
+}
 void cross(Ports& p, double side) {
     const double asked[7]{side, 10., 1.65, 20., 0., -50., 0.};
     const std::uint64_t shape[]{7};
@@ -35,7 +42,7 @@ int main() {
     p.send(seat_door_orders, step(1)); p.send(seat_door_receipts_in + here, WalkReceipt{1, 0}); p.send(seat_door_observation_in + here, seen(3.));
     p.send(seat_door_observation_in + there, seen(99.));                       // the free body over there is nobody's yet
     p.run(*row);
-    assert(p.take<std::uint8_t>(seat_door_side) == here && p.take<WalkOrder>(seat_door_orders_out + here).ticket == 1);
+    assert(side(p) == here && p.take<WalkOrder>(seat_door_orders_out + here).ticket == 1);
     assert(p.take<WalkReceipt>(seat_door_receipts).ticket == 1 && p.take<ActorWalkObservation>(seat_door_observation).eye[0] == 3.);
     assert(p.outputs[2].empty() && p.outputs[8].empty());
 
@@ -64,7 +71,7 @@ int main() {
     p.run(*row); p.run(*row);
     const auto leave = p.take<WalkOrder>(seat_door_orders_out + here);
     assert(leave.ticket < 0 && leave.command.operation == WalkOperation::place && leave.command.parameters[1] == -50.);
-    assert(p.take<WalkOrder>(seat_door_orders_out + there).ticket == 3 && p.take<std::uint8_t>(seat_door_side) == there);
+    assert(p.take<WalkOrder>(seat_door_orders_out + there).ticket == 3 && side(p) == there);
     p.send(seat_door_receipts_in + here, WalkReceipt{leave.ticket, 0}); p.send(seat_door_receipts_in + there, WalkReceipt{3, 0});
     p.send(seat_door_observation_in + here, seen(0.)); p.send(seat_door_observation_in + there, seen(11.));
     p.run(*row);
@@ -86,7 +93,7 @@ int main() {
     const auto home = p.take<WalkOrder>(seat_door_orders_out + here);
     p.send(seat_door_receipts_in + here, WalkReceipt{home.ticket, 0}); p.send(seat_door_orders, step(8));
     p.run(*row); p.run(*row);
-    assert(p.take<WalkOrder>(seat_door_orders_out + here).ticket == 8 && p.take<std::uint8_t>(seat_door_side) == here);
+    assert(p.take<WalkOrder>(seat_door_orders_out + here).ticket == 8 && side(p) == here);
 
     // And a crossing nobody answers is taken back by asking for this side.
     p.available[2] = true;

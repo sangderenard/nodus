@@ -25,6 +25,8 @@
 //   --hub-offer HUB:ID:TRANSPORT:HOST:PORT   the peer of link HUB may have link ID, dialed there; TRANSPORT is ws, wss or udp
 //   --hub-cable HUB:ID:OFFERED   opens link ID here as the one the peer of link HUB offers as OFFERED: no address, no key
 //   (nodus_headless_hub_offer, nodus_headless_hub_cable; both are saved with the canvas)
+//   --cross-records ID:BYTES:out|in:PLACE   joins the port PLACE (@table.row:port, in the top canvas) to link ID: plain records of BYTES each,
+//   sent from there or arriving there (nodus_headless_cross_records_at); saved with the canvas
 //   --link-options ID:PACK:REPAIR:SEAL   what link ID does to what it carries (nodus_headless_set_link_options)
 //   --offer-worker ID:FILE.json   offers this machine's processors on link ID for the laws FILE lists: one program, or a
 //   list of them, each {id, library, entry, inputs, outputs[, concurrent]} with the library beside the file
@@ -137,6 +139,8 @@ struct Options {
     std::vector<LinkOptions> link_options;
     std::vector<HubOffer> hub_offers;
     std::vector<HubCable> hub_cables;
+    struct CrossRecords { std::string link; int32_t bytes = 0; bool outward = false; std::string place; };
+    std::vector<CrossRecords> cross_records;
     std::vector<std::pair<std::string, std::string>> offer_rows;      // link id, the folder rows are built in
     std::string beside;                                               // the folder this program stands in
     std::vector<std::pair<std::string, std::string>> offer_workers;   // link id, the file naming the laws
@@ -312,6 +316,12 @@ inline bool parse(int argc, char** argv, Options& o) {
             const auto p = detail::split_first(value, 2);
             if (p.size() != 3) throw std::invalid_argument("--hub-cable expects HUB:ID:OFFERED, got '" + value + "'");
             o.hub_cables.push_back({p[0], p[1], p[2]});
+        }
+        else if (name == "--cross-records") {
+            const auto p = detail::split_first(value, 3);
+            if (p.size() != 4 || !detail::digits(p[1]) || std::stoull(p[1]) < 1 || std::stoull(p[1]) > (1u << 20) || (p[2] != "out" && p[2] != "in") || p[3].empty())
+                throw std::invalid_argument("--cross-records expects ID:BYTES:out|in:PLACE, got '" + value + "'");
+            o.cross_records.push_back({p[0], int32_t(std::stoull(p[1])), p[2] == "out", p[3]});
         }
         else if (name == "--link-options") {
             const auto p = detail::split_first(value, 3);
@@ -530,6 +540,11 @@ public:
             for (const auto& h : o_.hub_cables)
                 if (!nodus_headless_hub_cable(g_, h.hub.c_str(), h.id.c_str(), h.offered.c_str()))
                     throw std::runtime_error("link " + h.id + " could not be opened over hub " + h.hub);
+            for (const auto& c : o_.cross_records) {
+                char why[256] = {};
+                if (!nodus_headless_cross_records_at(g_, c.link.c_str(), c.place.c_str(), c.outward ? 1 : 0, c.bytes, 64, why, sizeof(why)))
+                    throw std::runtime_error(why);
+            }
             if (!o_.supercanvas_routes.empty()) {
                 std::ifstream routes(o_.supercanvas_routes);
                 if (!routes) throw std::runtime_error("Cannot read the supercanvas routes");

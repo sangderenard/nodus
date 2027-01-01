@@ -8,6 +8,7 @@
 //   2 its receipt comes: from now on the seat walks there, and the body here is put out of the way
 // A level that refuses says so in the receipt, and the body stays. A link that is down gives none, so it stays too, and a door that is asked for the near side again forgets the crossing.
 // Receipts name their order; about a crossing the last of the one level may come among the first of the other.
+// The side it is on is told (one float64) whenever it changes.
 // The row does not decide: the law on the door's board does (engine_toy portal_door.py).
 #include <cstdint>
 
