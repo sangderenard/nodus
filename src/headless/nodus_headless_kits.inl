@@ -822,6 +822,29 @@ extern "C" int32_t nodus_headless_plant_kit(NodusHeadlessGraph* g, const int32_t
     return planter;
 }
 
+extern "C" int32_t nodus_headless_cross_records(NodusHeadlessGraph* g, const char* link_id, int32_t module, int32_t contact,
+                                                int32_t outward, int32_t bytes, int32_t slots) {
+    if (!g || !g->ctx || g->parent || !link_id || !link_name_ok(link_id, 60) || bytes < 1 || bytes > (1 << 20) || slots < 1 || slots > 65536) return 0;
+    const WorkersStand still(g);
+    const int32_t end = byte_end(g, link_id, outward != 0, uint32_t(bytes), uint32_t(slots));
+    if (end < 0 || end == module) return 0;
+    GP_CanvasEdgeDesc cable{};
+    cable.a_module = outward ? module : end; cable.a_contact_idx = outward ? contact : kRowPorts + 1;
+    cable.b_module = outward ? end : module; cable.b_contact_idx = outward ? kRowPorts : contact;
+    for (int32_t k = 0, n = nodus_headless_get_edge_count(g); k < n; ++k) {
+        GP_CanvasEdgeDesc d{};
+        int32_t type_id = 0;
+        if (nodus_headless_get_edge(g, k, &d, &type_id) && d.a_module == cable.a_module && d.a_contact_idx == cable.a_contact_idx &&
+            d.b_module == cable.b_module && d.b_contact_idx == cable.b_contact_idx) return 1;   // a load brought it back
+    }
+    NodusHeadlessFifoConfig fifo{};
+    fifo.token_bytes = bytes; fifo.slots = slots; fifo.type_id = -1; fifo.layout = 2;
+    const int32_t edge = nodus_headless_add_edge(g, &cable, 0);
+    if (edge >= 0 && nodus_headless_configure_edge_fifo(g, edge, &fifo)) return 1;
+    if (edge >= 0) nodus_headless_remove_edge(g, edge);
+    return 0;
+}
+
 extern "C" int32_t nodus_headless_kit_count(NodusHeadlessGraph* g, const char* link_id) {
     nodus::work::KitPlantSettings s;
     const int32_t planter = g && link_id ? planter_of(top_of(g), link_id) : -1;

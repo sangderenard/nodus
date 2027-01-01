@@ -1218,6 +1218,22 @@ target_link_libraries(photo_desk_test PRIVATE nodus_tensor_core)
 target_compile_features(photo_desk_test PUBLIC cxx_std_20)
 target_compile_definitions(photo_desk_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 
+# A door between two levels: the seat's pilot and both walkers, all played by this test.
+add_executable(seat_door_test tests/seat_door_test.cpp)
+target_include_directories(seat_door_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(seat_door_test PRIVATE nodus_tensor_core)
+target_compile_features(seat_door_test PUBLIC cxx_std_20)
+target_compile_definitions(seat_door_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+
+# The same door between two instances with a real link.
+add_executable(seat_door_link_test tests/seat_door_link_test.cpp)
+target_include_directories(seat_door_link_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_link_libraries(seat_door_link_test PRIVATE nodus_headless nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(seat_door_link_test PUBLIC cxx_std_20)
+target_compile_definitions(seat_door_link_test PRIVATE NODUS_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}" NOMINMAX)
+
 # The head's work view and its shelf, over an album this test writes.
 add_executable(work_view_test tests/work_view_test.cpp)
 target_include_directories(work_view_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include

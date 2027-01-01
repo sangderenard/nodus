@@ -622,6 +622,24 @@ void independent_walker_channels() {
             nodus_tensor_destroy(tensor);
         }
     }
+    // A door between levels puts a seat's body down on the map's ground, and out of the way again (seat_door.h); nobody else moves.
+    for(const auto& [x,y,room]:{std::tuple{7.,WalkActor::eye_height,std::int64_t{0}},std::tuple{3.,-50.,std::int64_t{-1}}}) {
+        pins.send(actor,WalkOrder{-1,{WalkOperation::place,{x,y,1.,1.}}});
+        for(int i=0;i<3;++i)pins.run(tool,&object);
+        const auto told=pins.take<WalkReceipt>(actor+1);
+        assert(told.ticket==-1&&told.result==0);
+        const auto put=pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
+        assert(std::string(put.identity.data())=="NN-1"&&put.feet[0]==x);
+        ActorWalkObservation seen{};
+        while(!pins.outputs[tool.actor_observation_pin()].empty())seen=pins.take<ActorWalkObservation>(tool.actor_observation_pin());
+        assert(seen.receipt.ticket==-1&&seen.eye[0]==x&&seen.room==room);
+        assert(pins.outputs[tool.actor_moves_pin()].empty()&&pins.outputs[tool.local_move_pin()].empty());
+    }
+    pins.send(actor,WalkOrder{5,{WalkOperation::reset}});
+    for(int i=0;i<3;++i)pins.run(tool,&object);
+    while(!pins.outputs[actor+1].empty())pins.take<WalkReceipt>(actor+1);
+    while(!pins.outputs[tool.actor_moves_pin()].empty())pins.take<studio::machines::MapOrder>(tool.actor_moves_pin());
+    while(!pins.outputs[tool.actor_observation_pin()].empty())pins.take<ActorWalkObservation>(tool.actor_observation_pin());
     pins.available[5]=true;
     pins.send(4,WalkOrder{4,{WalkOperation::place,{2.,WalkActor::eye_height,2.,1.}}});
     pins.run(tool,&object);
