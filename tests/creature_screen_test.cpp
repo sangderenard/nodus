@@ -41,17 +41,26 @@ struct Try { std::vector<double> film, line; };
 struct Seen { std::vector<std::uint8_t> picture; double milliseconds{}; int pictures{}; };
 
 // `seconds` of the screen with these tries on it: the last picture.
-Seen show(const CreatureScreenSettings& s, const std::vector<Try>& tries, double seconds, const std::string& scratch) {
+Seen show(const CreatureScreenSettings& s, const std::vector<Try>& tries, double seconds, const std::string& scratch, const std::vector<double>& turned_to = {}) {
     std::unique_ptr<ITool> boxes(create_boxes()), overlay(create_overlay());
     { FileOutputArchive out(scratch.c_str()); CHECK(s.serialize(out)); }
     for (auto* row : {boxes.get(), overlay.get()}) { FileInputArchive in(scratch.c_str()); CHECK(row->deserialize(in)); }
-    Queue film, told, told_too, picture, panes, screen;
+    Queue film, told, told_too, picture, panes, screen, turned;
     Ports a, b;
-    a.in = {{0, &film}, {1, &told}}; a.out = {{2, &picture}, {3, &panes}}; b.in = {{0, &picture}, {1, &panes}, {2, &told_too}}; b.out = {{3, &screen}};
+    a.in = {{0, &film}, {1, &told}}; a.out = {{2, &picture}, {3, &panes}}; b.in = {{0, &picture}, {1, &panes}, {2, &told_too}, {4, &turned}}; b.out = {{3, &screen}};
     for (const auto& t : tries) { film.push_back(tensor(t.film)); told.push_back(tensor(t.line)); told_too.push_back(tensor(t.line)); }
     Seen seen;
+    std::size_t next = 0;
+    const auto turn = [&] { std::vector<double> v(49); v[0] = turned_to[next++]; v[1] = v[2] = v[14] = 1.; turned.push_back(tensor(v)); };
+    if (!turned_to.empty()) {   // the tries belong to the first of them
+        for (auto t : told_too) nodus_tensor_destroy(t);
+        told_too.clear();
+        turn();
+    }
     auto began = std::chrono::steady_clock::now();
     for (int k = 0; k < int(seconds * 60); ++k) {
+        if (k == 1 && !turned_to.empty()) for (const auto& t : tries) told_too.push_back(tensor(t.line));
+        if (k >= 3 && next < turned_to.size()) turn();
         for (auto [row, ports] : {std::pair{boxes.get(), &a}, std::pair{overlay.get(), &b}}) { ToolStackContext c; c.row_ports = &ports->access; c.dt = 1. / 60; row->execute_stack(c); CHECK(c.succeeded); }
         for (; !screen.empty(); screen.pop_front()) {
             NodusTensorDesc d{};
@@ -102,7 +111,12 @@ int main(int n, char** arg) {
     for (auto& h : hands) h.join();
     for (const auto& t : tries) std::printf("  %-10s %-15s loss %7.4f, %3.0f frames over %.2f s\n", names.bodies[std::size_t(t.line[0])].name.c_str(), names.goals[std::size_t(t.line[1])].c_str(), t.line[6], t.line[18], t.line[16]);
     const std::string scratch = to + "/creature_screen.settings";
-    const auto here = show(s, tries, .5, scratch); CHECK(here.pictures >= 10); write_bmp(to + "/screen.bmp", here, s.width, s.height);
+    const auto here = show(s, tries, .5, scratch); CHECK(here.pictures >= 10);
+    {   // with a carousel: a card's curves are its own, and are there again when it is turned back to
+        auto ring = s; ring.cards.assign(48, ""); ring.cards[0] = "herd network"; ring.cards[1] = "herd network, from nothing"; ring.cards[13] = "linear layers"; CHECK(ring.valid());
+        const auto card = show(ring, tries, .5, scratch, {1.}), other = show(ring, tries, .5, scratch, {1., 14.}), again = show(ring, tries, .5, scratch, {1., 14., 1.});
+        CHECK(apart(card, again) == 0.); CHECK(apart(card, other) > .002); CHECK(apart(card, here) > .0002); CHECK(other.pictures > 2); write_bmp(to + "/screen.bmp", card, s.width, s.height); write_bmp(to + "/screen_other.bmp", other, s.width, s.height);
+    }
     std::printf("  %d pictures, %.1f ms each, both rows\n", here.pictures, here.milliseconds);
     for (const double far_off : {100., -100.}) {       // a hundred metres is a whole number of every ground's lines
         auto moved = tries;

@@ -70,6 +70,7 @@ struct CreatureScreenSettings {
     std::uint64_t frames{}, wide{}, told{36};                    // the film's shape, and how many numbers are told of a try
     double rate{30.};                                            // pictures a second
     std::uint32_t order_of_goals{0x32104}, goals{5};             // the goals from the top down, as CreatureTrainerSettings has them
+    std::vector<std::string> cards;                              // what stands in each seat of the carousel (house/card_carousel.h), from seat 1; empty: no carousel
 
     std::uint32_t boxes_width() const { return width - side; }
     std::uint32_t boxes_height() const { return height - bar; }
@@ -78,19 +79,19 @@ struct CreatureScreenSettings {
     std::uint64_t pane() const { return creature_pane::said + gates(); }
     bool valid() const {
         return !bodies.empty() && width <= 8192 && height <= 8192 && side < width && bar < height && boxes_width() >= 64 && boxes_height() >= 64 && columns && rows && panes() <= 24 && frames >= 2 && frames <= 4096 &&
-            wide >= creature_film::gates && gates() <= 64 && told >= creature_told::first + 16 && told <= 1024 && rate > 0. && rate <= 240. && goals && goals <= 8;
+            wide >= creature_film::gates && gates() <= 64 && told >= creature_told::first + 16 && told <= 1024 && rate > 0. && rate <= 240. && goals && goals <= 8 && (cards.empty() || cards.size() == 48);
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
         if (!house::open_settings(w, house::magic("HCRS"), 1)) return false;
-        return w(bodies)(width)(height)(bar)(side)(columns)(rows)(frames)(wide)(told)(rate)(order_of_goals)(goals).ok;
+        return w(bodies)(width)(height)(bar)(side)(columns)(rows)(frames)(wide)(told)(rate)(order_of_goals)(goals)(cards).ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t magic{}, version{};
         r(magic)(version);
         if (!r.ok || magic != house::magic("HCRS") || version != 1) return false;
-        r(bodies)(width)(height)(bar)(side)(columns)(rows)(frames)(wide)(told)(rate)(order_of_goals)(goals);
+        r(bodies)(width)(height)(bar)(side)(columns)(rows)(frames)(wide)(told)(rate)(order_of_goals)(goals)(cards);
         return r.ok && valid();
     }
 };

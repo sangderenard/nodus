@@ -28,15 +28,16 @@ public:
         try { all_ = CreatureBodies::read(next.bodies, false); }
         catch (const std::exception& e) { std::fprintf(stderr, "[creature overlay] %s\n", e.what()); return false; }
         s_ = std::move(next);
-        losses_.assign(all_.goals.size(), {});
+        by_card_.clear();
+        seat_ = 0;
         canvas_ = PixelCanvas(int(s_.width), int(s_.height));
         return true;
     }
-    int32_t row_port_count() const override { return 4; }
+    int32_t row_port_count() const override { return 5; }
     ToolRowPort row_port(int32_t pin) const override {
-        constexpr const char* names[] = {"boxes", "panes", "told", "picture"};
-        if (pin < 0 || pin > 3) return {};
-        return pin == 3 ? ToolRowPort{ToolPortKind::Return, 1.f, .5f, names[3], sizeof(std::uint64_t)} : ToolRowPort{ToolPortKind::Argument, 0.f, .25f * float(pin + 1), names[pin], sizeof(std::uint64_t)};
+        constexpr const char* names[] = {"boxes", "panes", "told", "picture", "turned"};
+        if (pin < 0 || pin > 4) return {};
+        return pin == 3 ? ToolRowPort{ToolPortKind::Return, 1.f, .5f, names[3], sizeof(std::uint64_t)} : ToolRowPort{ToolPortKind::Argument, 0.f, .2f * float(pin == 4 ? 4 : pin + 1), names[pin], sizeof(std::uint64_t)};
     }
     void execute_stack(ToolStackContext& ctx) override {
         if (!ctx.row_ports || !s_.valid()) { ctx.succeeded = false; return; }
@@ -44,16 +45,19 @@ public:
         while (const auto t = creature_next(ports, 2)) {
             const auto line = creature_numbers(t, s_.told);
             if (line.empty()) continue;
-            steps_ = line[creature_told::steps];
+            auto& now = card();
+            now.steps = line[creature_told::steps];
             const double* told = line.data() + creature_told::first;
             const double goal = line[creature_told::goal], who = line[creature_told::who];
-            if (!(goal >= 0. && goal < double(losses_.size()) && who >= 0. && who < double(all_.bodies.size())) || told[1] < .5 || !std::isfinite(told[2])) continue;
-            auto& of = losses_[std::size_t(goal)];
+            if (!(goal >= 0. && goal < double(now.losses.size()) && who >= 0. && who < double(all_.bodies.size())) || told[1] < .5 || !std::isfinite(told[2])) continue;
+            auto& of = now.losses[std::size_t(goal)];
             of.push_back(told[2]);
             if (of.size() > 20000) of.erase(of.begin(), of.begin() + 10000);
-            capped_ += (told[10] - capped_) * .1;
-            last_ = all_.bodies[std::size_t(who)].name + " " + all_.goals[std::size_t(goal)];
+            now.capped += (told[10] - now.capped) * .1;
+            now.last = all_.bodies[std::size_t(who)].name + " " + all_.goals[std::size_t(goal)];
         }
+        // Another card is turned to: what it has to show comes after this.
+        while (const auto t = creature_next(ports, 4)) if (const auto v = creature_numbers(t, 49); !v.empty() && v[0] >= 0. && v[0] <= 48.) { seat_ = int(v[0]); filled_.assign(v.begin() + 1, v.end()); }
         if (!ports.can_publish(ports.host, 3, 1)) return;
         while (const auto t = creature_next(ports, 1)) if (auto v = creature_numbers(t, s_.panes() * s_.pane()); !v.empty()) panes_ = std::move(v);
         const auto boxes = creature_next(ports, 0);
@@ -73,6 +77,9 @@ public:
     }
 
 private:
+    struct Shown { std::vector<std::vector<double>> losses; std::string last; double steps{}, capped{}; };
+    // Every card keeps its own curves, whichever is turned to.
+    Shown& card() { auto& c = by_card_[seat_]; if (c.losses.empty()) c.losses.resize(all_.goals.size()); return c; }
     // The text as it fits into `room`: what is too long ends in two points.
     void text(float x, float y, std::string t, float size, PixelColor c, float room) {
         if (PixelCanvas::text_width(t) * size > room) { while (!t.empty() && PixelCanvas::text_width(t + "..") * size > room) t.pop_back(); t += ".."; }
@@ -106,11 +113,12 @@ private:
     static double mean(const std::vector<double>& c, std::size_t from, std::size_t to) { double t = 0.; for (auto i = from; i < to; ++i) t += c[i]; return t / double(std::max<std::size_t>(1, to - from)); }
     void side() {
         if (s_.side < 80) return;
+        const auto& losses = card().losses;
         const float left = float(s_.boxes_width()), each = float(s_.height - s_.bar) / float(s_.goals), x = left + 16, wide = float(s_.side) - 32;
         for (std::uint32_t i = 0; i < s_.goals; ++i) {
             const std::size_t goal = s_.order_of_goals >> (4 * i) & 15u;
-            if (goal >= losses_.size()) continue;
-            const auto& c = losses_[goal];
+            if (goal >= losses.size()) continue;
+            const auto& c = losses[goal];
             const float y = float(s_.bar) + float(i) * each, y0 = y + 62, tall = each - 76;
             if (i % 2) canvas_.box(left, y, float(s_.side), each, stripe);
             text(x, y + 10, all_.goals[goal], 1.45f, gold, wide);
@@ -130,11 +138,28 @@ private:
             }
         }
     }
+    // The ring as it is seen from above, 24 bays with a seat either side of each, and the card that is turned to. Gives how much room it took.
+    float carousel() {
+        if (s_.cards.empty()) return 0.f;
+        const float tall = float(s_.bar), r = .5f * tall - 5, cx = float(s_.width) - 12 - r, cy = .5f * tall, words = 210;
+        for (int seat = 1; seat <= 48; ++seat) {
+            const double turn = 2. * 3.14159265358979 * (double((seat - 1) / 2) + (seat % 2 ? .28 : .72)) / 24. - .5 * 3.14159265358979;
+            const bool on = seat == seat_, in = filled_.size() == 48 && filled_[std::size_t(seat - 1)] > .5;
+            const float c = float(std::cos(turn)), s = float(std::sin(turn)), from = on ? .45f * r : .66f * r;
+            canvas_.line(cx + from * c, cy + from * s, cx + r * c, cy + r * s, on ? gold : in ? bright : ruled);
+        }
+        const std::string name = seat_ >= 1 && seat_ <= 48 ? s_.cards[std::size_t(seat_ - 1)] : "";
+        const float x = cx - r - 12 - words;
+        text(x, 12, seat_ ? say("Card %d", seat_) : std::string("No card"), 1.5f, gold, words);
+        text(x, 33, name.empty() ? std::string("empty seat") : name, 1.15f, soft, words);
+        return 2 * r + 24 + words;
+    }
     void top() {
-        const float room = float(s_.width) - 36;
-        text(18, 9, say("The network has changed %.0f times", steps_), 1.5f, bright, room);
+        const float room = float(s_.width) - 36 - carousel();
+        const auto& now = card();
+        text(18, 9, say("The network has changed %.0f times", now.steps), 1.5f, bright, room);
         text(18, 29, say("One network for all %zu bodies. It learns from every try the moment it is done, by real gradients back through the whole of it.", all_.bodies.size()), 1.1f, soft, room);
-        text(18, 44, last_.empty() ? std::string("Waiting for the first try") : "Last learned from: " + last_ + say(".   Gradient capped on %.0f%% of ticks", 100 * capped_), 1.1f, dim, room);
+        text(18, 44, now.last.empty() ? std::string("Waiting for the first try") : "Last learned from: " + now.last + say(".   Gradient capped on %.0f%% of ticks", 100 * now.capped), 1.1f, dim, room);
     }
 
     CreatureScreenSettings s_;
@@ -142,9 +167,9 @@ private:
     PixelCanvas canvas_;
     std::vector<std::uint8_t> under_;
     std::vector<double> panes_;
-    std::vector<std::vector<double>> losses_;
-    std::string last_;
-    double steps_{}, capped_{};
+    std::map<int, Shown> by_card_;          // by seat; 0 without a carousel
+    std::vector<double> filled_;
+    int seat_{};
 };
 }  // namespace
 }  // namespace studio::machines
