@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <optional>
@@ -78,6 +79,16 @@ public:
             }
             auto f = field(c.field.data());
             if (f.empty() || !std::isfinite(c.value)) continue;
+            if (c.op == BoardControl::turn) {
+                if (c.index < 0 || std::size_t(c.index) >= f.size() || std::trunc(c.value) != c.value) continue;
+                // Several mouse events can arrive in one board period. Present their
+                // signed sum once, then clear the input just like a momentary contact.
+                const auto index = std::size_t(c.index);
+                auto& turns = f[index];
+                turns += c.value;
+                pulsed_.emplace_back(c.field.data(), index);
+                continue;
+            }
             if (c.op == BoardControl::fill) { std::ranges::fill(f, c.value); continue; }
             if (c.index < 0 || std::size_t(c.index) >= f.size()) continue;
             auto& v = f[std::size_t(c.index)];
@@ -89,7 +100,10 @@ public:
             case BoardControl::detent_add:
             case BoardControl::detent_scale: {
                 const auto steps = c.value == 0. ? 1. : std::clamp(c.value, -128., 128.);
-                const auto adjusted = c.op == BoardControl::detent_add ? v + steps * c.lo : v * std::pow(c.lo, steps);
+                // Undo a scale using the same divisor as the forward turn.
+                // Multiplying by a rounded reciprocal moves the focus stop.
+                const auto adjusted = c.op == BoardControl::detent_add ? v + steps * c.lo :
+                                      steps < 0 ? v / std::pow(c.lo,-steps) : v * std::pow(c.lo,steps);
                 if (std::isfinite(adjusted) && (c.op != BoardControl::detent_scale || adjusted > 0.)) v = adjusted;
                 break;
             }
@@ -118,7 +132,15 @@ public:
             const auto& state=photo_.states[i];
             const auto values=field(state.field.data());
             double value{};
-            if (!values.empty()) value = values.front();
+            if (state.kind==BoardPhotoState::position) {
+                const auto channel=std::size_t(state.visual.key);
+                if (channel>=values.size()) return false;
+                value=values[channel];
+                if (!photo_.ranges.empty()) {
+                    const auto scale = photo_.ranges[i];
+                    value = (value - scale.low) / (scale.high - scale.low);
+                }
+            } else if (!values.empty()) value = values.front();
             else {
                 std::uint64_t count{};
                 const char* storage{};
@@ -131,7 +153,11 @@ public:
             auto sample=state.visual;
             sample.key=photo_key(state,value);
             if (!refresh && last_keys_[i]==sample.key) return false;
-            if (ports.publish(ports.host,1,&sample,sizeof(sample))) last_keys_[i]=sample.key;
+            if (ports.publish(ports.host,1,&sample,sizeof(sample))) {
+                if (last_keys_[i]!=sample.key && std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+                    std::fprintf(stderr,"[V board] %s field %.17g key %d\n", sample.layer.data(), value, sample.key);
+                last_keys_[i]=sample.key;
+            }
             return true;
         };
         for (std::size_t i=0;i<photo_.states.size();++i) if (send(i,false)) return;
@@ -142,6 +168,7 @@ public:
 private:
     static int photo_key(const BoardPhotoState& state,double value) {
         switch (state.kind) {
+        case BoardPhotoState::position: return int(std::lround(std::clamp(value,0.,1.)*(state.keys-1)));
         case BoardPhotoState::selector: return int(std::clamp(value,0.,double(state.keys-1)));
         case BoardPhotoState::sign: return value>=0.;
         case BoardPhotoState::kilo: return value>=1000. && value<=99999.99;
@@ -172,18 +199,18 @@ public:
     void render(RenderContext&) override {}
     // Settings: the number of boards (HCDK v1) plus the optional placed face controls (v2).
     bool serialize(OutputArchive& out) const override {
-        return ControlDeskSettings{boards_,faces_,native_outputs_,local_actor_,local_hand_}.serialize(out);
+        return ControlDeskSettings{boards_,faces_,native_outputs_,local_actor_,local_hand_,photo_input_}.serialize(out);
     }
     bool deserialize(InputArchive& in) override {
         house::Reader r{in};
         int boards{};
         std::uint32_t magic{}, version{};
-        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || (version > 6 && version != 8)) ||
+        if (!r(magic)(version)(boards).ok || magic != house::magic("HCDK") || (version < 1 || (version > 6 && version != 8 && version != 9)) ||
             boards < 0 || (boards == 0 && version < 2) || boards > 256) return false;
         std::vector<ControlFace> faces;
         std::vector<int> native_outputs;
         std::uint64_t local_actor{};
-        std::uint8_t local_hand{};
+        std::uint8_t local_hand{}, photo_input{};
         if (version >= 2) {
             std::uint64_t count{};
             if (!r(count).ok || count > house::Reader::kMaxCount) return false;
@@ -198,18 +225,19 @@ public:
                     if(!r(allowed).ok||allowed>1)return false;
                     face.guest_allowed=allowed!=0;
                 }
-                if (version==8) {
+                if (version>=8) {
                     std::uint8_t steps{};
                     r(steps)(face.steps_offset);
-                    if (steps > std::uint8_t(ControlSteps::real)) return false;
+                    if (steps > std::uint8_t(ControlSteps::integer64)) return false;
                     face.steps=ControlSteps(steps);
                 }
-                if (version==8) r(face.identity);
+                if (version>=8) r(face.identity);
             }
             if (version>=3) r(native_outputs);
             if (version>=4) r(local_actor);
-            if (version==8) r(local_hand);
-            if (!r.ok || local_hand>1 || native_outputs.size()>256) return false;
+            if (version>=8) r(local_hand);
+            if (version>=9) r(photo_input);
+            if (!r.ok || local_hand>1 || photo_input>1 || native_outputs.size()>256) return false;
             for (auto size:native_outputs) if (!size || size>256 || size<-1) return false;
             for (const auto& face : faces) {
                 if (face.field.empty() || face.field.size()>=BoardControl{}.field.size() || face.half[0]<=0. || face.half[1]<=0.) return false;
@@ -226,9 +254,9 @@ public:
                     if (size>0 && face.native_packet.size()!=std::size_t(size)) return false;
                     if (size<0 && (face.native_packet.empty() || face.native_packet.size()>256 || face.native_packet.size()%sizeof(double))) return false;
                     if (face.actor_offset>=0 && (size<=0 || std::size_t(face.actor_offset)+sizeof(std::uint64_t)>face.native_packet.size())) return false;
-                    const auto width=face.steps==ControlSteps::real?sizeof(double):sizeof(std::int32_t);
+                    const auto width=face.steps==ControlSteps::integer ? sizeof(std::int32_t) : sizeof(std::int64_t);
                     if (face.steps!=ControlSteps::none &&
-                        ((size<0?face.steps!=ControlSteps::real:face.steps!=ControlSteps::integer) ||
+                        ((size<0?face.steps!=ControlSteps::real:face.steps==ControlSteps::real) ||
                          face.steps_offset+width>face.native_packet.size())) return false;
                 }
             }
@@ -236,6 +264,7 @@ public:
         boards_ = boards;
         local_actor_=local_actor;
         local_hand_=local_hand!=0;
+        photo_input_=photo_input!=0;
         faces_=std::move(faces);
         placed_=faces_;
         waiting_.assign(std::size_t(boards_), {});
@@ -255,7 +284,7 @@ public:
     }
     int32_t aim_pin() const { return boards_+3+int(native_outputs_.size()); }
     bool has_aim() const { return local_hand_ || !faces_.empty(); }
-    int32_t row_port_count() const override { return has_aim() ? aim_pin()+(local_hand_?10:5) : 1+boards_; }
+    int32_t row_port_count() const override { return has_aim() ? aim_pin()+(local_hand_?10:photo_input_?6:5) : 1+boards_; }
     ToolRowPort row_port(int32_t pin) const override {
         if (pin == 0) return {ToolPortKind::Argument, 0.f, .1f, "orders", sizeof(BoardControlOrder)};
         if (has_aim() && pin==boards_+1) return {ToolPortKind::Argument,0.f,.45f,"aimed controls",sizeof(InventoryPickupRay)};
@@ -269,7 +298,7 @@ public:
         if(local_hand_&&pin==aim_pin()+6)return {ToolPortKind::Return,1.f,.1f,"player input",sizeof(NodusShellInputV2)};
         if(local_hand_&&pin==aim_pin()+7)return {ToolPortKind::Argument,0.f,.2f,"device wheel",sizeof(double)};
         if(local_hand_&&pin==aim_pin()+8)return {ToolPortKind::Return,1.f,.2f,"player wheel",sizeof(double)};
-        if(local_hand_&&pin==aim_pin()+9)return {ToolPortKind::Argument,0.f,.3f,"photo controls",sizeof(PhotoControlUse)};
+        if((local_hand_||photo_input_)&&pin==aim_pin()+(local_hand_?9:5))return {ToolPortKind::Argument,0.f,.3f,"photo controls",sizeof(PhotoControlUse)};
         if (pin>=boards_+3 && std::size_t(pin-boards_-3)<native_outputs_.size()) {
             const auto size=native_outputs_[pin-boards_-3];
             return {ToolPortKind::Return,1.f,.8f,"native control",std::uint32_t(size<0?8:size)};
@@ -293,9 +322,12 @@ public:
             }
             const auto* face=local_aim_?aimed(*local_aim_):nullptr;
             if (local_aim_) pointer_pending_=grip_.has_value() || face!=nullptr;
-            if (local_hand_) {
-                for (PhotoControlUse command{}; ports.consume(ports.host,aim_pin()+9,&command,sizeof(command),&used);)
+            if (local_hand_ || photo_input_) {
+                const int input = aim_pin() + (local_hand_ ? 9 : 5);
+                for (PhotoControlUse command{}; ports.consume(ports.host,input,&command,sizeof(command),&used);)
                     if (used == sizeof(command)) photo_control(command);
+            }
+            if (local_hand_) {
                 const int out=aim_pin()+6, wheel_out=aim_pin()+8;
                 for (NodusShellInputV2 sample{}; ports.can_publish(ports.host,out,1) &&
                      ports.consume(ports.host,aim_pin()+5,&sample,sizeof(sample),&used);) {
@@ -439,7 +471,11 @@ private:
             separation += d*d;
             side += d*control->normal[i];
         }
-        if (side > .02 && separation <= 2.5*2.5) send(*control, local_actor_, command.steps);
+        if (side > .02 && separation <= 2.5*2.5) {
+            if (std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+                std::fprintf(stderr, "[V control] %s steps %d\n", command.identity.data(), int(command.steps));
+            send(*control, local_actor_, command.steps);
+        }
     }
 
     void send(const ControlFace& face,std::uint64_t actor,std::int32_t steps=0) {
@@ -448,6 +484,10 @@ private:
             if(face.actor_offset>=0)std::memcpy(packet.data()+face.actor_offset,&actor,sizeof(actor));
             if (face.steps==ControlSteps::integer)
                 std::memcpy(packet.data()+face.steps_offset,&steps,sizeof(steps));
+            if (face.steps==ControlSteps::integer64 && steps) {
+                const std::int64_t value=steps;
+                std::memcpy(packet.data()+face.steps_offset,&value,sizeof(value));
+            }
             if (face.steps==ControlSteps::real) {
                 const double value=steps;
                 std::memcpy(packet.data()+face.steps_offset,&value,sizeof(value));
@@ -458,7 +498,7 @@ private:
             BoardControl pulse{};
             if (face.native_packet.size()==sizeof(pulse)) {
                 std::memcpy(&pulse,face.native_packet.data(),sizeof(pulse));
-                if (face.steps==ControlSteps::real) pulse.value=steps;
+                if (face.steps==ControlSteps::real && (steps || pulse.op!=BoardControl::turn)) pulse.value=steps;
             } else {
                 std::strncpy(pulse.field.data(),face.field.c_str(),pulse.field.size()-1);
                 pulse.op=BoardControl::pulse;
@@ -506,7 +546,7 @@ private:
     std::vector<int> native_outputs_;
     std::vector<std::deque<std::vector<std::uint8_t>>> native_waiting_;
     std::optional<bool> pointer_pending_,pointer_sent_;
-    bool local_hand_{},previous_use_{},claimed_use_{};
+    bool local_hand_{},photo_input_{},previous_use_{},claimed_use_{};
     std::optional<InventoryPickupRay> local_aim_;
     std::optional<Grip> grip_;
     const ControlFace* wheel_face_{};

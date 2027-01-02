@@ -103,6 +103,13 @@ public:
                 state = (state+steps%positions+positions)%positions;
                 changed = true;
             }
+            if (context.object && context.object->field) {
+                static constexpr const char* fields[]{"shell_source","projector_source","tv_source"};
+                std::uint64_t count{};
+                const char* kind{};
+                auto* value=context.object->field(context.object->host,fields[sink],&count,&kind);
+                if (value && count==1 && kind && !std::strcmp(kind,"int64")) *static_cast<std::int64_t*>(value)=state;
+            }
             if (sink == video_tv_sink && !tv_) continue;
             const auto source = int(state);
             const auto serial = source < sources ? serial_[source] : 0;

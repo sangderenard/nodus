@@ -1226,6 +1226,15 @@ target_link_libraries(work_view_test PRIVATE nodus_tensor_core)
 target_compile_features(work_view_test PUBLIC cxx_std_20)
 target_compile_definitions(work_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 
+# Focus, input routing and the installed monitor pixels on a native peer.
+add_executable(terminal_view_test tests/terminal_view_test.cpp)
+target_include_directories(terminal_view_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(terminal_view_test PRIVATE nodus_tensor_core)
+target_compile_features(terminal_view_test PUBLIC cxx_std_20)
+target_compile_definitions(terminal_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME terminal_view_test COMMAND terminal_view_test)
+
 # The number keys, the inventory's slots and the hotbar drawn over a picture.
 add_executable(hotbar_test tests/hotbar_test.cpp module_library/source/tools/house/inventory.cpp
   module_library/source/tools/house/game_io_rows.cpp)

@@ -890,6 +890,11 @@ private:
             player_projection_=((player_projection_+int(std::fmod(lens.projection_steps,5.)))%5+5)%5;
             invalidate_plans();
         }
+        // Read back the actual selected head or player stops, including changes from the lens wire.
+        static constexpr const char* controls[]{"lens","focus","iris","back","finder"};
+        for (std::size_t k=0; k<std::size(controls); ++k)
+            if (auto* value=own_field<std::int64_t>(object,controls[k],1)) *value=detent(k);
+        if (auto* value=own_field<std::int64_t>(object,"mesh_detail",1)) *value=detail_;
         // The window the camera serves: the shell's display info (nodus_shell_contract.h).
         NodusShellDisplayInfo shown{};
         std::size_t used{};
@@ -2023,7 +2028,7 @@ public:
     void shutdown() override { clear_photo(); }
     void tick(double,HostAPI&) override {}
     void render(RenderContext&) override {}
-    int32_t row_port_count() const override { return 14; }
+    int32_t row_port_count() const override { return 15; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Return,1.f,.5f,"pose",8};
@@ -2039,6 +2044,7 @@ public:
         case 11: return {ToolPortKind::Argument,0.f,.75f,"direct MIS",sizeof(std::int32_t)};
         case 12: return {ToolPortKind::Argument,0.f,.78f,"manifold NEE",sizeof(std::int32_t)};
         case 13: return {ToolPortKind::Argument,0.f,.85f,"photo settings",8};   // photo_settings.h's lines
+        case 14: return {ToolPortKind::Return,1.f,.95f,"dt sync",sizeof(double)};
         default: return {ToolPortKind::Argument,0.f,.9f,"spectral image",8};
         }
     }
@@ -2059,7 +2065,11 @@ public:
         const bool timed = spectral && ports.connected(ports.host, 9);
         for (int pin : {11, 12}) {
             for (std::int32_t press{}; ports.consume(ports.host, pin, &press, sizeof(press), &used);)
-                if (spectral && used == sizeof(press) && press == 1) sampling_ ^= 1u << (pin - 11);
+                if (spectral && used == sizeof(press) && press == 1) {
+                    sampling_ ^= 1u << (pin - 11);
+                    if (std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+                        std::fprintf(stderr, "[camera controls] head %.0f pin %d sampling %u\n", pose[6], pin, sampling_);
+                }
         }
         if (spectral) {
             read_text(ports, 5, lamp_levels_);
@@ -2075,7 +2085,7 @@ public:
             }
         }
         if (!image_) {
-            if (spectral) receive_spectral(ports);
+            if (spectral && !phong_shutter_) receive_spectral(ports);
             else {
                 PhotoTaken received{};
                 if (ports.consume(ports.host, 3, &received, sizeof(received), &used) && used == sizeof(received)) {
@@ -2108,11 +2118,20 @@ public:
                 desc.dtype == NODUS_DTYPE_F64 && desc.rank == 1 &&
                 desc.shape[0] >= photo_head && desc.shape[0] <= photo_head + 2'000'000 + 170'000) {
                 std::vector<double> words(desc.shape[0]);
-                if (nodus_tensor_read(incoming.id, 0, words.data(), desc.total_bytes) == std::int64_t(desc.total_bytes) &&
-                    decode_photo_order(words)) {
+                const auto decoded = nodus_tensor_read(incoming.id, 0, words.data(), desc.total_bytes) == std::int64_t(desc.total_bytes)
+                    ? decode_photo_order(words) : std::nullopt;
+                if (decoded) {
+                    phong_shutter_ = decoded->studio_phong || !spectral;
+                    if (std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+                        std::fprintf(stderr, "[camera shutter] head %.0f %s %dx%d MIS %u\n", pose[6],
+                            phong_shutter_ ? "Studio Phong" : "Spectral", decoded->width, decoded->height, sampling_);
+                    if (decoded->studio_phong && ports.connected && !ports.connected(ports.host, 2)) {
+                        image_ = PhotoTaken{*ticket_, 0};
+                        return;
+                    }
                     order_ = std::exchange(incoming.id, 0);
                     shutter_sampling_ = sampling_;
-                    if (timed && words[2] > 0 && words[3] > 0) {
+                    if (!phong_shutter_ && timed && words[2] > 0 && words[3] > 0) {
                         duration_ = shutter_duration();
                         elapsed_ = 0.;
                         slices_.clear();
@@ -2128,10 +2147,16 @@ public:
             if (!order_) image_ = PhotoTaken{*ticket_, 0};
         }
         if (!order_) return;
-        if (timed && elapsed_ < duration_) {
+        if (!phong_shutter_ && timed && elapsed_ < duration_) {
             if (filament_state_.empty() || (archived && !geometry_.sequence) ||
                 !std::isfinite(context.dt) || context.dt <= 0.) return;
             if (slice_tick_ != context.tick_id) {
+                // A connected table gets exactly the interval the shutter accepts,
+                // including a partial last tick. Never advance a graph from here.
+                const double interval = std::min(context.dt, duration_ - elapsed_);
+                if (ports.connected(ports.host, 14) &&
+                    (!ports.can_publish(ports.host, 14, 1) ||
+                     !ports.publish(ports.host, 14, &interval, sizeof(interval)))) return;
                 if (slices_.empty() && ports.can_publish(ports.host, 9, 1))
                     ports.publish(ports.host, 9, &*ticket_, sizeof(*ticket_));
                 if (slices_.empty() || slices_.back().second != filament_state_)
@@ -2147,7 +2172,7 @@ public:
             }
             if (elapsed_ < duration_) return;
         }
-        if (spectral) send_spectral(ports, static_cast<std::uint32_t>(pose[6]));
+        if (!phong_shutter_) send_spectral(ports, static_cast<std::uint32_t>(pose[6]));
         else if (ports.can_publish(ports.host, 2, 1) && ports.publish(ports.host, 2, &order_, sizeof(order_))) order_ = 0;
     }
 private:
@@ -2278,6 +2303,7 @@ private:
     RecordedCameraPose shutter_pose_{};
     double duration_{}, elapsed_{};
     std::optional<std::uint64_t> slice_tick_;
+    bool phong_shutter_{};
     unsigned sampling_{}, shutter_sampling_{};
 };
 } // namespace

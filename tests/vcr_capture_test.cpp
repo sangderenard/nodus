@@ -24,7 +24,8 @@ int main(int argc,char** argv) {
     const bool geometry=argc>1 && std::string_view(argv[argc-1])=="geometry";
     const bool environment=geometry || (argc>1 && std::string_view(argv[argc-1])=="environment");
     const std::string ffmpeg=argc>1 && std::string_view(argv[1])!="environment" && std::string_view(argv[1])!="geometry"?argv[1]:"";
-    const bool tiny=ffmpeg.empty() || argc>2;
+    const bool format = argc==3 && (std::string_view(argv[2])=="apng" || std::string_view(argv[2])=="mjpeg");
+    const bool tiny=ffmpeg.empty() || (argc>2 && !format);
     const std::uint64_t width=tiny?3:32, height=tiny?2:16;
     assert((VcrSettings{root.generic_string(),ffmpeg,std::uint8_t(geometry?2:environment?1:0),geometry && !ffmpeg.empty()}.serialize(saved)));
     MemoryInputArchive input(saved.bytes);
@@ -36,6 +37,22 @@ int main(int argc,char** argv) {
         else if(environment)pins.send(0,VcrExposureOrder{order,sky});
         else pins.send(0,order);
     };
+    std::int64_t codec{};
+    const ToolTableObject board{&codec, [](void*)->const char* {return "VcrCapture";},
+        [](void* host,const char* name,std::uint64_t* count,const char** kind)->void* {
+            if (std::string_view(name)!="codec") return nullptr;
+            *count=1; *kind="int64"; return host;
+        }};
+    if (format) {
+        pins.send(vcr->row_port_count()-1,std::int32_t{1});
+        pins.run(*vcr,&board);
+        assert(codec==1);
+        if (std::string_view(argv[2])=="apng") {
+            pins.send(vcr->row_port_count()-1,std::int32_t{-1});
+            pins.run(*vcr,&board);
+            assert(codec==0);
+        }
+    }
     send(VcrOrder{25,0,VcrOperation::begin});
     RecordedSky sky{};
     sky.sky.days=9849.5;sky.sky.revision=3.;sky.sky.cloud_cover=.4;
@@ -139,6 +156,7 @@ int main(int argc,char** argv) {
         assert(!std::getline(camera,line));
         assert(!std::filesystem::exists(root/"take-25"/"frames.rgba"));
         if (!tiny) assert(std::filesystem::file_size(root/"take-25"/"playback.mp4")>0);
+        if (format) assert(std::filesystem::file_size(root/"take-25"/(codec?"recording.avi":"recording.png"))>0);
         nodus::exec::Child decoder;
         std::string why, decoded;
         assert(decoder.start({ffmpeg,{"-hide_banner","-loglevel","error","-i","frames.mkv",

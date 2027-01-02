@@ -1,5 +1,7 @@
 // The photo rack's control units (photo_settings.h). Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "photo_settings.h"
+#include <cstdio>
+#include <cstdlib>
 
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "tool_api.h"
@@ -68,7 +70,11 @@ public:
             lines << '\n';
         }
         context.succeeded = true;
-        if (const auto text = lines.str(); context.row_ports && text != sent_ && send_text(*context.row_ports, 0, text)) sent_ = text;
+        if (const auto text = lines.str(); context.row_ports && text != sent_ && send_text(*context.row_ports, 0, text)) {
+            if (!sent_.empty() && std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+                std::fprintf(stderr, "[photo settings] %s", text.c_str());
+            sent_ = text;
+        }
     }
 
 private:

@@ -128,7 +128,10 @@ void one_picture() {
     assert(p.outputs[5].size() == 1 && p.outputs[1].empty() && p.outputs[2].empty());   // nothing is moved until it is asked
     clear_screen(p);
 
-    p.send(0, words("shoot"));
+    TerminalDelivery click{};
+    click.event.session=1;
+    std::strcpy(click.action.data(),"shoot");
+    p.send(row->row_port_count()-1, click);
     p.run(*row);
     const auto sent = stands(p);
     assert(!sent.contains(8));                 // the fill light is not part of this
@@ -185,8 +188,29 @@ void one_picture() {
     assert(near(print.scale * 806., .09 * 1.12, 1e-6) && print.middle == studio().subjects[0].middle && print.distance > .5);
     album(print);
 
-    // The back of the same machine is turned to the camera.
-    p.send(0, words("side"));
+    // Down chooses the next machine once even when held. The wheel goes
+    // back to this amp's rear face, and a click selects an individual row.
+    TerminalDelivery key{};
+    key.event.session=1;
+    key.event.input.devices.keys[1]=1ull<<(81-64);
+    p.send(row->row_port_count()-1,key);
+    p.send(row->row_port_count()-1,key);
+    key.event.input={};
+    key.event.wheel=1;
+    p.send(row->row_port_count()-1,key);
+    p.send(0, words("place"));
+    p.run(*row);
+    const auto wheel_back=decode_photo_order(doubles(p,3));
+    assert(wheel_back && near(wheel_back->subject[0],-1.));
+    nodus_tensor_destroy(p.take<std::uint64_t>(2));
+    stands(p);
+    p.send(0,words("side"));
+    p.run(*row);
+    key.event.wheel=0;
+    key.event.x=.1;
+    key.event.y=195./600.;
+    key.event.input.mouse_presses[0]=1;
+    p.send(row->row_port_count()-1,key);
     p.send(0, words("place"));
     p.run(*row);
     const auto back = decode_photo_order(doubles(p, 3));
@@ -473,19 +497,23 @@ void every_camera() {
     s.cameras = {{"studio", 0, s.eye, {0., 0., -1.}, 0}, {"oblique", 1, {1., 2., 3.}, {1., 0., 0.}, 0}, {"held", 0, {}, {0., 0., -1.}, 1}};
     auto row = std::unique_ptr<ITool>(make_photo_desk());
     set(*row, s);
-    assert(row->row_port_count() == 17);
+    assert(row->row_port_count() == 18);
     Ports p;
     for (const int pin : {1, 2, 3, 5, 6, 10, 11, 13, 15}) p.available[pin] = true;
     p.send(0, words("every"));
+    p.send(0, words("camera-phong"));
     p.send(0, words("every"));
     p.run(*row);
     assert(p.outputs[3].empty() && p.outputs[11].size() == 2 && p.outputs[13].size() == 2 && p.outputs[15].empty());
     const auto first = decode_photo_order(doubles(p, 13)), second = decode_photo_order(doubles(p, 13));
+    assert(first && second && !first->studio_phong && second->studio_phong);
+    assert(second->width == 768 && second->job == RenderJob::player_camera);
     assert(first && second && first->ticket != second->ticket && first->eye == s.cameras[1].eye && first->direction == s.cameras[1].direction);
     p.send(7, PlayerPhotoPose{{4., 5., 6.}, {0., 0., -1.}, 60., 2.});
     p.send(0, words("shoot-here"));
     p.run(*row);
     const auto held = decode_photo_order(doubles(p, 15));
+    assert(held && held->studio_phong && held->width == 768 && held->height == 384);
     assert(held && (held->eye == std::array<double, 3>{4., 5., 6.}));
     // Both of the oblique camera's pictures are printed, each under a name of its own.
     p.send(14, PhotoTaken{first->ticket, picture(8, 6)});
@@ -606,6 +634,33 @@ static void player_shutter() {
     const auto printed = photo.take<PhotoPrint>(6);
     assert(printed.image == pixels && printed.middle == order->eye);
     nodus_tensor_destroy(pixels);
+
+    // The renderer key goes through the same keyboard and menu contacts as F7.
+    pressed = {};
+    pressed.keys[0] = std::uint64_t{1} << studio::signals::key_slash;
+    device.send(0, pressed);
+    device.send(0, released);
+    device.run(*input);
+    while (!device.outputs[1].empty()) game.send(0, device.take<studio::signals::KeySet>(1));
+    game.run(*controller);
+    photo.send(0, menu);
+    photo.send(0, game.take<PhotoCommand>(9));
+    photo.send(0, menu);
+    photo.send(9, use);
+    photo.run(*desk);
+    const auto phong = decode_photo_order(doubles(photo, 3));
+    assert(phong && phong->studio_phong && phong->width == 1024 && phong->height == 512);
+    assert(phong->eye == use.eye && phong->direction == use.direction && phong->vertical_fov == 60.);
+
+    photo.send(4, PhotoTaken{phong->ticket, 0});
+    photo.run(*desk);
+    pose.direction = {0., -1., 0.};
+    photo.send(7, pose);
+    photo.send(0, words("shoot-here"));
+    photo.run(*desk);
+    const auto vertical = decode_photo_order(doubles(photo, 3));
+    assert(vertical && vertical->studio_phong && vertical->direction == pose.direction);
+    assert((vertical->up == std::array<double, 3>{0., 0., -1.}));
 }
 
 int main() {

@@ -90,12 +90,13 @@ public:
             std::size_t bytes{};
             for (HdrExposure exposure{}; port.consume(port.host,6,&exposure,sizeof(exposure),&bytes);)
                 if (bytes == sizeof(exposure)) { scalar("camera_ev") = exposure.ev; scalar("peak") = exposure.peak; }
+            constexpr double trim_limit=6.;
             for (HdrControl control{}; port.consume(port.host,7,&control,sizeof(control),&bytes);) {
                 if (bytes != sizeof(control)) continue;
                 if (control.action == HdrControl::manual)
                     integer("manual") = control.steps ? control.steps > 0 : !integer("manual");
                 else if (control.action == HdrControl::trim)
-                    scalar("trim_ev") = std::clamp(scalar("trim_ev")+.25*(control.steps ? control.steps : 1),-6.,6.);
+                    scalar("trim_ev") = std::clamp(scalar("trim_ev")+.25*(control.steps ? control.steps : 1),-trim_limit,trim_limit);
                 adjust_ = changed = true;
             }
             for (std::uint64_t id{}; port.consume(port.host,0,&id,sizeof(id),&bytes);) {
@@ -104,6 +105,11 @@ public:
                 receive_image(input.id,scalar,integer,port);
             }
             changed |= capture_tick(port,scalar,integer);
+            std::uint64_t count{};
+            const char* kind{};
+            auto* travel=table.field(table.host,"trim_position",&count,&kind);
+            if (travel && count==1 && kind && std::string_view(kind)=="float64")
+                *static_cast<double*>(travel)=.5*(1.+scalar("trim_ev")/trim_limit);
             if (std::exchange(adjust_,false) && !preview_.empty()) {
                 const auto scale = normalization(scalar,integer);
                 scalar("scale") = scale;

@@ -441,7 +441,7 @@ std::string rocker_board(const HouseBuild& h, const std::string& owner) {
     }
     // The lines whose first word is a mains-fed board that build_offices lays as a table of that same identity, and the
     // Resident, whose supply feeds its receiver's table.
-    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_assembler_job", "map_freight_board", "map_hal_panel", "map_resident_rack"})
+    for (const char* key : {"map_sheet_motion", "map_panel_order", "map_assembler_job", "map_freight_board", "map_hal_panel", "map_resident_rack", "map_dyno_cell"})
         for (auto& line : h.lines_of(key)) {
             std::string board;
             if (!(line >> std::quoted(board))) continue;
@@ -952,7 +952,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_object_class", "map_object", "map_object_store", "map_unit",
         "inventory_part", "inventory_portable", "inventory_worn", "map_item_release", "inventory_game_item",
         "inventory_chassis", "inventory_chassis_poses", "inventory_service", "inventory_fixed_service",
-        "map_wired_head", "map_wired_hand_lead", "map_hidden_pose", "map_blank_service_rack", "map_blank_power", "map_developer_item", "map_developer_catalogue", "map_developer_slot", "map_stock_pile", "map_blank_rack_line", "panel_screen", "map_bench", "map_phosphor", "map_bench_scalar", "map_face_photo", "map_render_job", "map_rack_photo", "map_photo_base", "map_photo_key", "map_photo_state", "map_bnc_stock", "map_bnc_jack", "map_bnc_mesh", "map_bench_factory_power",
+        "map_wired_head", "map_wired_hand_lead", "map_hidden_pose", "map_blank_service_rack", "map_blank_power", "map_developer_item", "map_developer_catalogue", "map_developer_slot", "map_stock_pile", "map_blank_rack_line", "panel_screen", "map_terminal", "terminal_widget", "map_bench", "map_phosphor", "map_bench_scalar", "map_face_photo", "map_render_job", "map_rack_photo", "map_photo_base", "map_photo_key", "map_photo_state", "map_bnc_stock", "map_bnc_jack", "map_bnc_mesh", "map_bench_factory_power",
     };
     for (const auto& [key, value] : build.ordered)
         if (!keys.contains(key)) throw std::runtime_error("Unexpected blank map declaration " + key);
@@ -1195,7 +1195,7 @@ int main(int argc, char** argv) {
                 for (const auto& f : fs::recursive_directory_iterator(chips)) if (f.is_regular_file()) fitted.insert(f.path());
                 for (const auto& f : fitted) { mix(fs::relative(f, chips).generic_string()); mix(read_all(f)); }
             }
-            for (const char* shared : {"house_build.h", "house_build.cpp", "item_pictures.h", "policy_port.h"}) mix_code(read_all(sources / shared));
+            for (const char* shared : {"house_build.h", "house_build.cpp", "item_pictures.h", "policy_port.h", "terminal_layout.h"}) mix_code(read_all(sources / shared));
             for (std::size_t k = 0; k < count; ++k) {
                 mix_code(read_all(sources / stages[k].source));
                 char hex[24];

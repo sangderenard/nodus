@@ -453,14 +453,15 @@ public:
     void shutdown() override {}
     void tick(double, HostAPI&) override {}
     void render(RenderContext&) override {}
-    // in: 0 automation in (LightServoLanes), 1..8 knob positions in (double).
+    // in: 0 automation, 1..8 absolute knob positions, 9 signed turns of a fitted knob.
     // out: 0 out to Light (LightPanelOut), 1 positions out (LightKnobs), 2..7 source commands in (int64 steps).
     int32_t row_port_count() const override {
-        return stage_ == PanelStage::in ? 1 + light_adjustment_count : 2 + light_source_commands;
+        return stage_ == PanelStage::in ? 2 + light_adjustment_count : 2 + light_source_commands;
     }
     ToolRowPort row_port(int32_t i) const override {
         if (stage_ == PanelStage::in) {
             if (i == 0) return {ToolPortKind::Argument,0.f,.5f,"automation",sizeof(LightServoLanes)};
+            if (i == 1+light_adjustment_count) return {ToolPortKind::Argument,0.f,.5f,"detents",sizeof(LightPanelTurn)};
             return {ToolPortKind::Argument,0.f,.5f,"knob",sizeof(double)};
         }
         if (i == 0) return {ToolPortKind::Return,1.f,.5f,"controls",sizeof(LightPanelOut)};
@@ -529,6 +530,13 @@ public:
                     position[i] = std::clamp(input,0.,1.);
                     moved = 1.;
                 }
+            }
+            for (LightPanelTurn turn{}; port.consume(port.host,1+light_adjustment_count,&turn,sizeof(turn),&size);) {
+                if (size!=sizeof(turn) || turn.channel<0 || turn.channel>=light_adjustment_count) continue;
+                const auto& knob = c_.knobs[turn.channel];
+                auto& at = position[turn.channel];
+                at = std::clamp(at + (turn.steps ? turn.steps : 1) * knob.step / (knob.high-knob.low), 0., 1.);
+                moved = 1.;
             }
             step(table,table_dt(table));
         } catch (const std::exception&) {

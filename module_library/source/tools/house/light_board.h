@@ -95,6 +95,7 @@ struct LightConfig {
 ITool* make_light_in();
 ITool* make_light_out();
 
+struct LightPanelTurn { std::int32_t channel{}, steps{}; };
 struct LightPanelKnob { double low{}, high{1.}, initial{}, step{1.}; };
 struct LightPanelConfig {
     std::array<LightPanelKnob,light_adjustment_count> knobs{};

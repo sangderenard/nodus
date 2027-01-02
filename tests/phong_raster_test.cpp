@@ -855,8 +855,18 @@ int main(int argc, char** argv) {
         const auto panel_token=nodus_tensor_create(NODUS_DTYPE_U8,3,panel_shape);
         nodus_tensor_write(panel_token,0,panel.data(),panel.size());
         pins.send(raster_panel_pin,panel_token);
+        pins.access.connected=[](void*,int pin) -> int32_t { return pin==raster_terminal_frame; };
+        pins.available[raster_terminal_frame]=true;
         order.ticket=6;order.width=320;order.height=180;
         send(encode_photo_order(order));tick();
+        const auto mirror=pins.take<TerminalGlass>(raster_terminal_frame);
+        std::vector<std::uint8_t> copy(panel.size());
+        const bool mirrored=mirror.feed==raster_panel_pin && mirror.image==panel_token &&
+            nodus_tensor_read(mirror.image,0,copy.data(),copy.size())==std::int64_t(copy.size()) && copy==panel;
+        nodus_tensor_destroy(mirror.image);
+        if(!check(mirrored,"terminal did not receive the glass pixels"))return 1;
+        tick();
+        if(!check(pins.outputs[raster_terminal_frame].empty(),"unchanged terminal picture sent twice"))return 1;
         std::vector<std::uint8_t> lit;
         if(!check(answered(6,&lit),"no picture of a panel"))return 1;
         if (argc > 2) {

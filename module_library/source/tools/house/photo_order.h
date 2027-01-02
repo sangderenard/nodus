@@ -40,6 +40,7 @@ struct PhotoOrder {
     bool player_view{};
     int player_quality{};                                      // 0 uses the commissioned test settings
     std::optional<PhotoWindow> window;
+    bool studio_phong{}; // latched at the desk, before an order can wait in the camera's spool
     RenderJob job{RenderJob::studio_photograph};               // whose it is, for the renderer's mixer (render_mixer.h)
 };
 
@@ -50,7 +51,7 @@ struct PlayerPhotoPose {
 };
 
 struct PlayerCameraMenu {
-    std::uint8_t open{}, quality{1}, busy{}, reserved{};
+    std::uint8_t open{}, quality{1}, busy{}, studio_phong{};
     bool operator==(const PlayerCameraMenu&) const = default;
 };
 static_assert(sizeof(PlayerCameraMenu) == 4);
@@ -72,6 +73,8 @@ inline constexpr int raster_panel_pin = 51, raster_panel_count = 8;
 inline constexpr int raster_cable_meter_pin = raster_panel_pin + raster_panel_count;
 // The machines' claims on their own spaces (confine_claim.h).
 inline constexpr int raster_claim_pin = raster_cable_meter_pin + 1;
+inline constexpr int raster_studio_order_pin = raster_claim_pin + 1;
+inline constexpr int raster_studio_image_pin = raster_studio_order_pin + 1;
 inline constexpr std::size_t photo_head = 39;
 
 inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
@@ -93,6 +96,7 @@ inline std::vector<double> encode_photo_order(const PhotoOrder& o) {
         out.insert(out.end(), {5., double(w.x), double(w.y), double(w.width), double(w.height)});
     }
     if (o.job != RenderJob::studio_photograph) out.push_back(10. + double(o.job));
+    if (o.studio_phong) out.push_back(-1.); // negative, outside all previous suffixes
     return out;
 }
 
@@ -115,6 +119,10 @@ inline std::optional<PhotoOrder> decode_photo_order(std::span<const double> in) 
     const auto end = at + 2 * parts + 17 * stands;
     if (end > in.size()) return {};
     auto extra = in.subspan(end);
+    if (!extra.empty() && extra.back() == -1.) {
+        o.studio_phong = true;
+        extra = extra.first(extra.size() - 1);
+    }
     if (!extra.empty() && whole(extra.front(), 4.) && extra.front() >= 1.) {
         o.underlight_off = extra.front() == 1.;
         o.player_view = extra.front() >= 2.;

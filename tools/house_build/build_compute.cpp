@@ -490,7 +490,7 @@ std::string panel_class() {
     return cls("LightPanel", fields);
 }
 const std::string hdr_class = cls("ExposureNormalizer",
-    "field camera_ev float64 1\nfield trim_ev float64 1\nfield peak float64 1\n"
+    "field camera_ev float64 1\nfield trim_ev float64 1\nfield trim_position float64 1\nfield peak float64 1\n"
     "field scale float64 1\nfield manual int64 1\nfield capture int64 1\n");
 const std::string phong_class = cls("PhongStack",
     "field camera_revision int64 1\nfield frames int64 1\nfield view float64 9\n"
@@ -667,7 +667,7 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
     // Each board is a table on the rack's canvas.
     std::map<std::string, int> output_contact;   // placement -> the contact a link leaves from
     std::map<std::string, int> input_count;
-    int first_light = -1, cable_row = -1, cable_reply = -1;
+    int panel_out = -1, cable_row = -1, cable_reply = -1;
     struct MonitorBoard { int table, row, layer; };
     std::vector<MonitorBoard> monitors;
     struct StillRaster { int table, row, hdr, order; };
@@ -819,6 +819,14 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                 throw std::runtime_error("Cannot schedule the cable worker's return and load meter");
         } else if (tool == "nodus.studio.hdr") {
             spec.work.push_back({"hdr_normalizer", {}});
+            auto photos = board_photos(h, name, [](const std::string& field) {
+                return field=="trim_ev" || field=="manual";
+            });
+            for (auto& state : photos.states) if (state.kind==BoardPhotoState::position) {
+                state.field.fill(0);
+                std::ranges::copy(std::string_view("trim_position"),state.field.begin());
+            }
+            if (!photos.states.empty()) spec.work.push_back(row_of("board_controls", photos));
             t = board(h, R, name, hdr_class, spec, &first);
             // The camera's scene-linear image and the shell's ports.
             port_in(R, "hdr_linear", t, pin(first, 0), tensor_fifo(2));
@@ -918,13 +926,24 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
                                         fields, sampled, {"thermal_next"}));
             spec.work.push_back(flow(h, "flow_end"));
             spec.work.push_back(row_of("light_out", config));
-            t = board(h, R, name, light_class(config.sources.size()), spec, &first);
+            const auto fields_of_light = light_class(config.sources.size());
+            auto photos = board_photos(h, name, [&](const std::string& field) {
+                return (field == "rate" && c.has_panel && c.knobs.size() > light_slot_rate &&
+                        c.knobs[light_slot_rate].name == field) ||
+                       fields_of_light.find("field " + field + " int64 1\n") != std::string::npos;
+            });
+            for (std::size_t i = 0; i < photos.states.size(); ++i) {
+                if (std::string_view(photos.states[i].field.data()) != "rate") continue;
+                const auto& rate = c.knobs[light_slot_rate];
+                photos.measurement(i, "adjustments", light_slot_rate, rate.low, rate.high);
+            }
+            if (!photos.states.empty()) spec.work.push_back(row_of("board_controls", photos));
+            t = board(h, R, name, fields_of_light, spec, &first);
             rack.light = t;
             rack.light_in = first;
             rack.light_out = first + 4;
             output_contact[name] = 0;
             input_count[name] = 0;
-            first_light = first;
             // The shell's and the panel's wires.
             port_in(R, "light_ray_in", t, pin(first, 0), tensor_fifo(4));
             port_in(R, "light_rate", t, pin(first, 5), bytes_fifo(sizeof(double), 2));
@@ -950,8 +969,24 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             spec.work.push_back(law_row("nodus.law.light.servo", h.packaged(c.panel_library).string(), c.panel_entry, 8,
                                         fields, sampled, {"servo_next"}));
             spec.work.push_back(flow(h, "flow_end"));
+            // The DB-25 leaves the output driver. Photographic readback can follow it.
+            const int driver = static_cast<int>(spec.work.size());
             spec.work.push_back(row_of("light_panel_out", config));
+            auto photos = board_photos(h, name, [&](const std::string& field) {
+                return std::ranges::find(c.knobs, field, &LightAdjustable::name) != c.knobs.end();
+            });
+            for (auto& state : photos.states) {
+                const auto at = std::ranges::find(c.knobs, std::string(state.field.data()), &LightAdjustable::name);
+                if (state.kind!=BoardPhotoState::position || at==c.knobs.end())
+                    throw std::runtime_error("Unknown light panel position");
+                state.visual.key = int(at-c.knobs.begin());
+                state.field.fill(0);
+                std::ranges::copy(std::string_view("position"),state.field.begin());
+            }
+            if (!photos.states.empty()) spec.work.push_back(row_of("board_controls", photos));
             t = board(h, R, name, panel_class(), spec, &first);
+            const int output = first + driver;
+            if (name == c.panel_identity) panel_out = output;
             output_contact[name] = 0;
             input_count[name] = 0;
             port_in(R, "light_automation", t, pin(first, 0), bytes_fifo(sizeof(LightServoLanes), 4));
@@ -960,17 +995,26 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
             static constexpr const char* commands[]{"source_select", "source_adjust", "source_falloff", "source_priority",
                                                     "source_group", "source_all"};
             for (int i = 0; i < 6; ++i)
-                port_in(R, commands[i], t, pin(first + 4, 2 + i), bytes_fifo(sizeof(std::int64_t), 2));
-            port_out(R, t, pin(first + 4, 1), "light_panel_positions", bytes_fifo(sizeof(LightKnobs), 1, true));
+                port_in(R, commands[i], t, pin(output, 2 + i), bytes_fifo(sizeof(std::int64_t), 2));
+            port_out(R, t, pin(output, 1), "light_panel_positions", bytes_fifo(sizeof(LightKnobs), 1, true));
         } else if (is_phong(tool)) {
             PhongSettings settings = phong_settings(c);
             settings.scene_inputs=h.has("map_material_library") ? 3u : 6u;
             if(rack.archive)settings.refinement_archive=rack.archive->workspace.archive;
             for (const auto* row_name : phong_row_names) spec.work.push_back(row_of(row_name, settings));
             if (!h.lines_of("map_slime_core").empty()) spec.work.push_back({"slime_dvi", {}});
-            const auto photos = board_photos(h, name, [](const std::string& field) {
-                return phong_class.find("field " + field + " int64 1\n") != std::string::npos;
+            auto photos = board_photos(h, name, [](const std::string& field) {
+                return phong_class.find("field " + field + " int64 1\n") != std::string::npos ||
+                       phong_class.find("field " + field + " float64 1\n") != std::string::npos;
             });
+            for (auto& state : photos.states) if (state.kind==BoardPhotoState::position) {
+                const auto at = std::ranges::find(phong_actions, std::string(state.field.data()));
+                if (at==phong_actions.end() || at-phong_actions.begin()>=phong_manual_quality)
+                    throw std::runtime_error("Unknown Phong servo position");
+                state.visual.key = int(at-phong_actions.begin());
+                state.field.fill(0);
+                std::ranges::copy(std::string_view("knobs"),state.field.begin());
+            }
             if (!photos.states.empty()) spec.work.push_back(row_of("board_controls", photos));
             t = board(h, R, name, phong_class, spec, &first);
             rack.phong = t;
@@ -1003,18 +1047,12 @@ Rack lay_compute_rack(HouseBuild& h, const Compute& c, Rack* out_unused = nullpt
         }
         rack.table[name] = t;
     }
-    (void)first_light;
 
     // Light's DB-25 to its chamber, and its lighting to the Phong board.
     if (c.has_panel) {
         const auto panel = rack.table.find(c.panel_identity), chamber = rack.table.find(c.panel_chamber);
-        if (panel == rack.table.end() || chamber == rack.table.end() || chamber->second != rack.light)
+        if (panel == rack.table.end() || panel_out < 0 || chamber == rack.table.end() || chamber->second != rack.light)
             throw std::runtime_error("Light Controls' DB-25 cable is missing its chamber");
-        // light_panel_out is the panel table's last row of the five; light_in pin 4 takes it.
-        const int panel_out = [&] {
-            int count = nodus_headless_get_module_row_count(R, panel->second);
-            return count - 1;
-        }();
         edge(R, panel->second, pin(panel_out, 0), rack.light, pin(rack.light_in, 4), bytes_fifo(sizeof(LightPanelOut), std::max(1, c.panel_slots)));
     }
     if (rack.library >= 0 && rack.phong >= 0) {
@@ -1413,7 +1451,13 @@ Matrix lay_matrix(HouseBuild& h, NodusHeadlessGraph* parent, const std::string& 
     spec.work.push_back(row_of("video_switch", config));
     int first = 0;
     // The switch board is its own matrix's: "<matrix>/Video matrix board" (the house has more than one matrix).
-    m.table = board(h, m.canvas, name + "/Video matrix board", cls("VideoMatrix"), spec, &first);
+    const auto matrix_board = name + "/Video matrix board";
+    const auto poses = board_photos(h, matrix_board, [sinks](const std::string& field) {
+        return field=="shell_source" || (sinks>1 && field=="projector_source") || (sinks>2 && field=="tv_source");
+    });
+    if (!poses.states.empty()) spec.work.push_back(row_of("board_controls", poses));
+    m.table = board(h, m.canvas, matrix_board, cls("VideoMatrix",
+        "field shell_source int64 1\nfield projector_source int64 1\nfield tv_source int64 1\n"), spec, &first);
     m.chip = first;
     const auto frame = tensor_fifo(std::max(2, slots));
     for (int f = 0; f < m.sources; ++f) {
@@ -1576,7 +1620,9 @@ void lay_video(HouseBuild& h, const Rack* rack) {
             capture_layout.work.push_back(row_of("vcr_capture",studio::machines::VcrSettings{
                 (h.home/"vcr").generic_string(),ffmpeg.generic_string(),std::uint8_t(archive_geometry?2:1),bool(rack->archive)}));
             int capture_pin=-1;
-            const auto capture=board(h,recorder,name+"/Capture",cls("VcrCapture"),capture_layout,&capture_pin);
+            const auto photos=board_photos(h,name+"/Capture",[](const std::string& field){return field=="codec";});
+            if (!photos.states.empty()) capture_layout.work.push_back(row_of("board_controls",photos));
+            const auto capture=board(h,recorder,name+"/Capture",cls("VcrCapture","field codec int64 1\n"),capture_layout,&capture_pin);
             if(rack->archive) {
                 Layout candidates;
                 ArchiveRefinementCandidateSettings settings{rack->archive->workspace.archive,1,0,2048,1024,true};
@@ -2254,8 +2300,13 @@ void lay_view(HouseBuild& h, const Rack& rack) {
         Layout spec;
         if (const auto circuit = rocker_circuit(h, camera_board)) spec.rocker = circuit->closed;
         spec.work.push_back(row_of("rack_camera", setup.camera));
+        const auto poses = board_photos(h, camera_board, [](const std::string& field) {
+            return field=="lens" || field=="focus" || field=="iris" || field=="back" || field=="finder" || field=="mesh_detail";
+        });
+        if (!poses.states.empty()) spec.work.push_back(row_of("board_controls", poses));
         int first = 0;
         camera_table = board(h, camera, camera_board, cls("PlayerCamera",
+            "field lens int64 1\nfield focus int64 1\nfield iris int64 1\nfield back int64 1\nfield finder int64 1\nfield mesh_detail int64 1\n"
             "field fov float64 1\nfield aspect float64 1\nfield exposure float64 1\n"
             "field tile_x float64 1\nfield tile_y float64 1\nfield light float64 1\n"), spec, &first);
         camera_row = first;

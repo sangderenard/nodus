@@ -175,6 +175,9 @@ std::optional<RockerCircuit> rocker_circuit(const HouseBuild&, const std::string
 void wire_rocker_circuits(HouseBuild&);
 // The place of the table that holds `board`'s supply outlet: a canvas port of its power machine, "" when it has none.
 std::string mains_source(HouseBuild&, const std::string& board);
+// Feed a board through its fitted series rocker, latch and boot rows.
+void mains_board(HouseBuild&, NodusHeadlessGraph*, int table, const std::string& board,
+                 const std::vector<std::pair<std::string, Bytes>>& bios, const std::string& name = {});
 // A flow row's settings (flow_row.h 'NFLW' v1) on a table-object field, as HouseBuild::flow lays them.
 Bytes flow_state(const std::string& condition, std::uint32_t expect,
                  const std::vector<std::pair<std::string, std::string>>& initial_commits = {});

@@ -58,11 +58,12 @@ private:
         const PixelColor dark{14, 22, 27, 255}, gold{230, 186, 115, 255}, pale{214, 226, 224, 255};
         PixelCanvas menu(304, camera_.open ? 102 : 32);
         menu.clear(dark);
-        menu.text(12, 9, camera_.busy ? "Camera exposure in progress" : "Spectral camera", 2.f, gold);
+        menu.text(12, 9, camera_.busy ? "Camera exposure in progress" : camera_.studio_phong ? "Studio Phong" : "Spectral camera", 2.f, gold);
         if (camera_.open) {
-            menu.text(12, 32, "-  Standard  768 / 45 s", 2.f, camera_.quality == 1 ? gold : pale);
-            menu.text(12, 50, "=  Detail   1024 / 90 s", 2.f, camera_.quality == 2 ? gold : pale);
-            menu.text(12, 77, "F7 close   Click to expose", 2.f, pale);
+            menu.text(12, 32, camera_.studio_phong ? "-  Standard  768" : "-  Standard  768 / 45 s", 2.f, camera_.quality == 1 ? gold : pale);
+            menu.text(12, 50, camera_.studio_phong ? "=  Detail   1024" : "=  Detail   1024 / 90 s", 2.f, camera_.quality == 2 ? gold : pale);
+            menu.text(12, 67, "/  Switch renderer", 2.f, pale);
+            menu.text(12, 84, "F7 close   Click to expose", 2.f, pale);
         }
         for (int y = 0; y < menu.height; ++y) {
             const auto offset = (std::uint64_t(y + 12) * w + w - menu.width - 12) * 4;
