@@ -5,7 +5,7 @@
 //                      the ground runs away under it, as far as it likes either way. Beside it, dark, the example it copied.
 //                      in 0 film, 1 told (creature_trainer_out); out 2 boxes, a picture, 3 panes, what is in each box
 //   creature_overlay   lays what there is to read over that picture: whose try it is, how it went, which layers are open, and every goal's loss
-//                      in 0 boxes, 1 panes, 2 told; out 3 picture
+//                      in 0 boxes, 1 panes, 2 told, 4 turned, 5 knobs, 6 pointer (house/creature_controls.h); out 3 picture
 //
 // A picture is a U8 tensor [height, width, 4], top row first. The bodies and every name come from creature_bodies.bin (trainer/herd/bodies.cpp),
 // read once, when the row is given its settings. Nothing here learns, orders or waits.
@@ -65,33 +65,36 @@ struct CreatureBodies {
 
 struct CreatureScreenSettings {
     std::string bodies;                                          // creature_bodies.bin, UTF-8
-    std::uint32_t width{1360}, height{900}, bar{62}, side{290};  // the whole screen; the strip along its top and the one down its right, which the overlay fills
+    std::uint32_t width{1360}, height{900}, bar{62}, side{290}, foot{};  // the whole screen; the strip along its top, the one down its right and the one along its foot, which the overlay fills
     std::uint32_t columns{3}, rows{2};                           // the boxes
     std::uint64_t frames{}, wide{}, told{36};                    // the film's shape, and how many numbers are told of a try
     double rate{30.};                                            // pictures a second
     std::uint32_t order_of_goals{0x32104}, goals{5};             // the goals from the top down, as CreatureTrainerSettings has them
     std::vector<std::string> cards;                              // what stands in each seat of the carousel (house/card_carousel.h), from seat 1; empty: no carousel
+    std::vector<std::uint32_t> breeds;                           // the seats whose card learns by descent and not by a gradient
 
     std::uint32_t boxes_width() const { return width - side; }
-    std::uint32_t boxes_height() const { return height - bar; }
+    std::uint32_t boxes_height() const { return height - bar - foot; }
     std::uint64_t panes() const { return std::uint64_t(columns) * rows; }
     std::uint64_t gates() const { return wide - creature_film::gates; }
     std::uint64_t pane() const { return creature_pane::said + gates(); }
     bool valid() const {
-        return !bodies.empty() && width <= 8192 && height <= 8192 && side < width && bar < height && boxes_width() >= 64 && boxes_height() >= 64 && columns && rows && panes() <= 24 && frames >= 2 && frames <= 4096 &&
+        return !bodies.empty() && width <= 8192 && height <= 8192 && side < width && bar < height && foot < height - bar && breeds.size() <= 48 && boxes_width() >= 64 && boxes_height() >= 64 && columns && rows && panes() <= 24 && frames >= 2 && frames <= 4096 &&
             wide >= creature_film::gates && gates() <= 64 && told >= creature_told::first + 16 && told <= 1024 && rate > 0. && rate <= 240. && goals && goals <= 8 && (cards.empty() || cards.size() == 48);
     }
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HCRS"), 1)) return false;
-        return w(bodies)(width)(height)(bar)(side)(columns)(rows)(frames)(wide)(told)(rate)(order_of_goals)(goals)(cards).ok;
+        if (!house::open_settings(w, house::magic("HCRS"), 2)) return false;
+        return w(bodies)(width)(height)(bar)(side)(columns)(rows)(frames)(wide)(told)(rate)(order_of_goals)(goals)(cards)(foot)(breeds).ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t magic{}, version{};
         r(magic)(version);
-        if (!r.ok || magic != house::magic("HCRS") || version != 1) return false;
+        if (!r.ok || magic != house::magic("HCRS") || version < 1 || version > 2) return false;
         r(bodies)(width)(height)(bar)(side)(columns)(rows)(frames)(wide)(told)(rate)(order_of_goals)(goals)(cards);
+        foot = 0; breeds.clear();
+        if (version > 1) r(foot)(breeds);
         return r.ok && valid();
     }
 };

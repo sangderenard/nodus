@@ -930,6 +930,17 @@ target_include_directories(creature_screen_test PRIVATE ${CMAKE_CURRENT_SOURCE_D
 target_compile_definitions(creature_screen_test PRIVATE NOMINMAX)
 target_link_libraries(creature_screen_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
 target_compile_features(creature_screen_test PRIVATE cxx_std_20)
+add_executable(creature_panel_test tests/creature_panel_test.cpp)
+target_include_directories(creature_panel_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_definitions(creature_panel_test PRIVATE NOMINMAX)
+target_link_libraries(creature_panel_test PRIVATE nodus_tensor_core ${NODUS_LINK_LIBS})
+target_compile_features(creature_panel_test PRIVATE cxx_std_20)
+# The Creature Day Care: lays its two canvases, or says what is in them. It steps and starts nothing.
+add_executable(creature_daycare_lay tools/creature_daycare_lay.cpp src/frame_tensor_packet_tool.cpp)
+target_include_directories(creature_daycare_lay PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools)
+target_compile_definitions(creature_daycare_lay PRIVATE NOMINMAX)
+target_link_libraries(creature_daycare_lay PRIVATE nodus_headless nodus_tensor_core canvas_tables_static ${NODUS_LINK_LIBS})
+target_compile_features(creature_daycare_lay PRIVATE cxx_std_20)
 # Cables introduced over a hub: an instance opens one with no address and no key of its own.
 add_executable(link_udp_test tests/link_udp_test.cpp)
 target_include_directories(link_udp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
