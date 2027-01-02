@@ -22,6 +22,7 @@
 #include "studio_set.h"
 
 #include <array>
+#include <map>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -144,6 +145,56 @@ struct PhotoDeskSettings {
         return true;
     }
 };
+// The desk and rack camera use the same placed stands and floor cords.
+// The desk also publishes the moves. A rack exposure only carries them in its order.
+struct PhotoSet {
+    using Pose = studio_set::Pose;
+    static constexpr Pose kAsBuilt{1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.};
+    const PhotoDeskSettings& s_;
+    std::map<int, Pose>& stands_;
+    void move(const std::string& unit, const Pose& pose) {
+        for (const auto& u : s_.units) if (u.name == unit && u.pose > 0) stands_[u.pose] = pose;
+    }
+    const PhotoUnit* unit(const std::string& name) const {
+        for (const auto& u : s_.units) if (u.name == name) return &u;
+        return nullptr;
+    }
+    // Each floor cord is laid to where its stand's cord comes down; that one hangs from the lamp, so it turns with the head.
+    void trail_cords() {
+        for (const auto& c : s_.cords) {
+            const auto* head = unit(c.unit + "_head");
+            const auto* u = head ? head : unit(c.unit);
+            const auto at = u ? stands_.find(u->pose) : stands_.end();
+            if (at == stands_.end() || at->second == kAsBuilt) continue;
+            const auto poses = studio_set::cord_poses({c.anchor, c.foot, c.elbow}, studio_set::moved(at->second, c.foot),
+                                                      {s_.room[2], s_.room[4]}, {s_.room[3], s_.room[5]});
+            for (std::size_t i = 0; i < 2; ++i) stands_[c.poses[i]] = poses[i];
+        }
+    }
+    // A stand's head takes `pose`; its legs go with it and stay on the floor.
+    void move_stand(const std::string& name, Pose pose) {
+        move(name + "_head", pose);
+        pose[13] = 0.;
+        move(name, pose);
+    }
+
+    void arrange(const studio_set::Room& room, const studio_set::Set& set,
+                 const studio_set::Place* fill_place = nullptr, bool floor_shot = false) {
+        for (auto& [pose, matrix] : stands_) matrix = kAsBuilt;
+        move("stage", studio_set::pose_between({{room.stage_x, room.floor, room.stage_z}, 0.}, set.table));
+        const double built_yaw = std::atan2(s_.direction[0], s_.direction[2]) / studio_set::degrees;
+        move_stand("camera", studio_set::pose_between({s_.eye, built_yaw}, set.camera));
+        // At floor height the front leg crosses the level camera's rays.
+        // Leave the tall tripod parked and bring only the head and plate down.
+        if (floor_shot) move("camera", kAsBuilt);
+        for (const auto& [name, to] : {std::pair{"key_left", set.lamp_left}, std::pair{"key_right", set.lamp_right}})
+            if (const auto* head = unit(std::string(name) + "_head")) move_stand(name, studio_set::pose_between({head->at, head->yaw}, to));
+        if (const auto* fill = fill_place ? unit("fill_head") : nullptr)
+            move_stand("fill", studio_set::pose_between({fill->at, fill->yaw}, *fill_place));
+        trail_cords();
+    }
+};
+
 ITool* make_photo_desk();   // the row "photo_desk": settings = PhotoDeskSettings
 
 // The album ("photo_album"): each print becomes a PNG file in the settings' folder,

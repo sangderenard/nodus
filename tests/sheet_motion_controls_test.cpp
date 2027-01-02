@@ -82,6 +82,78 @@ void timing() {
     p.run(*clock,&table.object);
     assert(present==0.);
 }
+void integer_photo_selector() {
+    auto observer = std::unique_ptr<ITool>(make_board_controls());
+    BoardPhotoState state;
+    std::strcpy(state.field.data(), "layers");
+    std::strcpy(state.visual.layer.data(), "lab/compute/phong.knob_layers");
+    state.kind = BoardPhotoState::selector;
+    state.keys = 4;
+    load(*observer, BoardPhotoSettings{{state}});
+    std::int64_t setting = 1;
+    Table table{{{"layers", {&setting, 1, "int64"}}}};
+    Ports ports;
+    ports.available[1] = true;
+    ports.run(*observer, &table.object);
+    assert(ports.take<PhotoVisualState>(1).key == 1);
+    setting = 3; // The board's own result after its panel handles a switch command.
+    ports.run(*observer, &table.object);
+    const auto changed = ports.take<PhotoVisualState>(1);
+    assert(changed.key == 3 && std::string_view(changed.layer.data()) == state.visual.layer.data());
+}
+void measured_turns() {
+    auto row = std::unique_ptr<ITool>(make_board_controls());
+    BoardPhotoSettings photos;
+    auto& layer = photos.states.emplace_back();
+    layer.kind = BoardPhotoState::position;
+    layer.keys = 31;
+    photos.measurement(0, "readings", 1, 0., 3000.);
+    load(*row, photos);
+    double turns{}, readings[]{3000., 100.};
+    Table table{{{"readings", {readings,2,"float64"}}, {"load", {&turns,1,"float64"}}}};
+    Ports ports;
+    ports.available[1] = true;
+    BoardControl movement{};
+    std::ranges::copy(std::string_view("load"), movement.field.begin());
+    movement.op = BoardControl::turn;
+    auto desk = std::unique_ptr<ITool>(make_control_desk());
+    ControlFace dial{0,"load",{1.,0.,0.},{0.,1.,0.},{0.,0.,1.},{-1.,0.,0.},{.03,.02}};
+    dial.identity = "console/load";
+    dial.steps = ControlSteps::real;
+    dial.steps_offset = offsetof(BoardControl,value);
+    movement.value = 1.;
+    const auto* bytes = reinterpret_cast<const std::uint8_t*>(&movement);
+    dial.native_packet.assign(bytes, bytes + sizeof(movement));
+    load(*desk, ControlDeskSettings{1,{dial},{},0,false,true});
+    Ports io;
+    io.available[1] = true;
+    io.send(4,InventoryPickupRay{{0.,0.,0.},{1.,0.,0.},1.65,-1});
+    for (int steps : {-4, 2, 0}) {
+        PhotoControlUse use{};
+        std::ranges::copy(dial.identity, use.identity.begin());
+        use.steps = steps;
+        io.send(9, use);
+        io.run(*desk);
+        const auto command = io.take<BoardControl>(1);
+        assert(command.op == BoardControl::turn && command.value == (steps ? steps : 1));
+        if (steps) ports.send(0, command);
+    }
+    ports.run(*row, &table.object);
+    assert(turns == -2. && ports.take<PhotoVisualState>(1).key == 1);
+    ports.run(*row, &table.object);
+    assert(turns == 0. && ports.take<PhotoVisualState>(1).key == 1);
+    readings[1] = 2900.;
+    ports.run(*row, &table.object);
+    assert(ports.take<PhotoVisualState>(1).key == 29);
+    layer.keys = 9;
+    photos.measurement(0, "readings", 0, .05, 4.);
+    load(*row, photos);
+    for (auto [value, key] : {std::pair{.05,0}, {2.025,4}, {4.,8}}) {
+        readings[0] = value;
+        ports.run(*row, &table.object);
+        assert(ports.take<PhotoVisualState>(1).key == key);
+    }
+}
 void controls() {
     auto desk=std::unique_ptr<ITool>(make_control_desk());
     auto buttons=std::unique_ptr<ITool>(make_board_controls());
@@ -89,6 +161,29 @@ void controls() {
     load(*desk,ControlDeskSettings{1,{face}});
     const InventoryPickupRay ray{{0.,0.,0.},{1.,0.,0.},1.65,-1};
     Ports input,board;
+    {   // The A/V head has the signed V contact but retains its own device path.
+        auto av = std::unique_ptr<ITool>(make_control_desk());
+        ControlFace dial=face;
+        dial.identity="rack/dial";
+        dial.native_output=0;
+        dial.native_packet.resize(sizeof(std::int64_t));
+        dial.steps=ControlSteps::integer64;
+        load(*av,ControlDeskSettings{1,{dial},{sizeof(std::int64_t)},0,false,true});
+        const int aim=5, photo=aim+5;
+        assert(av->row_port_count()==photo+1);
+        Ports io;
+        io.available[4]=true;
+        PhotoControlUse use{};
+        std::ranges::copy(dial.identity,use.identity.begin());
+        use.steps=-3;
+        io.send(photo,use);
+        io.run(*av);
+        assert(io.outputs[4].empty());
+        io.send(aim,ray);
+        io.send(photo,use);
+        io.run(*av);
+        assert(io.take<std::int64_t>(4)==-3);
+    }
     input.available[3]=true;
     input.send(2,ray);
     input.run(*desk);   // the board's control wire is full
@@ -238,7 +333,18 @@ void memory() {
 }
 }
 
-int main() {
+#include <set>
+#include "rack_photo_controls_test.h"
+
+int main(int argc, char** argv) {
+    if (argc==5 && std::string_view(argv[1])=="--album")
+        return check_album(argv[2],argv[3],argv[4]);
+    if (argc==4 && std::string_view(argv[1])=="--rack") {
+        return rack_photo(argv[2],argv[3]);
+    }
+    if (argc!=1) return 2;
+    integer_photo_selector();
+    measured_turns();
     timing();
     controls();
     memory();

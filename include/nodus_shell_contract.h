@@ -31,6 +31,8 @@ inline constexpr char nodus_shell_display[] = "shell.display";
 // OUT: an optional centered display pointer. The graph supplies its color and opacity; the shell presents it
 // over the display while the system pointer is captured. The shell does not determine what the pointer is over.
 inline constexpr char nodus_shell_pointer[] = "shell.pointer";
+// OUT: an application owns keyboard focus, including Escape. On release return the OS pointer.
+inline constexpr char nodus_shell_keyboard_focus[] = "shell.keyboard_focus"; // int32_t
 // OUT: sound for the sound card, each block the 8-byte handle of an F32 tensor [frames, 2] (interleaved left, right),
 // 48000 Hz, samples -1..1. The shell takes the handles off the port, plays them in order, and destroys every one it
 // took. It keeps the card's queue short by dropping what it cannot play soon, never by waiting on the graph.

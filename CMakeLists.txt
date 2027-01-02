@@ -1242,6 +1242,15 @@ target_link_libraries(work_view_test PRIVATE nodus_tensor_core)
 target_compile_features(work_view_test PUBLIC cxx_std_20)
 target_compile_definitions(work_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
 
+# Focus, input routing and the installed monitor pixels on a native peer.
+add_executable(terminal_view_test tests/terminal_view_test.cpp)
+target_include_directories(terminal_view_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools ${CMAKE_CURRENT_SOURCE_DIR}/module_library/source/tools/house)
+target_link_libraries(terminal_view_test PRIVATE nodus_tensor_core)
+target_compile_features(terminal_view_test PUBLIC cxx_std_20)
+target_compile_definitions(terminal_view_test PRIVATE NOMINMAX STUDIO_MACHINE_ROW)
+add_test(NAME terminal_view_test COMMAND terminal_view_test)
+
 # The number keys, the inventory's slots and the hotbar drawn over a picture.
 add_executable(hotbar_test tests/hotbar_test.cpp module_library/source/tools/house/inventory.cpp
   module_library/source/tools/house/game_io_rows.cpp)
@@ -1806,6 +1815,12 @@ target_link_libraries(canvas_tables_static PUBLIC ${NODUS_LINK_LIBS})  # contrac
 target_link_libraries(canvas_tables_static PUBLIC Eigen3::Eigen PNG::PNG Freetype::Freetype HarfBuzz::HarfBuzz)
 if(NODUS_ENABLE_TORCH AND TARGET Torch::Torch)
   target_link_libraries(canvas_tables_static PUBLIC Torch::Torch)
+  if(MSVC AND TARGET c10 AND TARGET torch_cpu)
+    # Runtime row builds link the canvas archive by filename, without its CMake interface.
+    set_property(SOURCE src/plugin_manager.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+      "NODUS_ROW_LIBTORCH_C10=\"$<TARGET_LINKER_FILE:c10>\""
+      "NODUS_ROW_LIBTORCH_CPU=\"$<TARGET_LINKER_FILE:torch_cpu>\"")
+  endif()
 endif()
 if(NODUS_ENABLE_TORCH AND TARGET nodus_persisted_torch_includes)
   target_link_libraries(canvas_tables_static PUBLIC nodus_persisted_torch_includes)

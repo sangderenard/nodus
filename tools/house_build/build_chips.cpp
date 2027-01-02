@@ -81,7 +81,7 @@ studio::machines::BoardPhotoSettings board_photos(const HouseBuild& h, const std
             throw std::runtime_error("The photo layer has no scalar control state: " + layer);
         std::ranges::copy(layer, state.visual.layer.begin());
         std::ranges::copy(field, state.field.begin());
-        state.kind = kind == "digit" ? BoardPhotoState::digit : kind == "kilo" ? BoardPhotoState::kilo :
+        state.kind = kind == "position" ? BoardPhotoState::position : kind == "digit" ? BoardPhotoState::digit : kind == "kilo" ? BoardPhotoState::kilo :
                      kind == "switch" ? BoardPhotoState::selector : kind == "sign" ? BoardPhotoState::sign :
                      kind == "scale" ? BoardPhotoState::scale : BoardPhotoState::add;
         photos.states.push_back(state);

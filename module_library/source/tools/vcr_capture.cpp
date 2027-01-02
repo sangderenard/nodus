@@ -35,6 +35,9 @@ class VcrCapture final : public ITool {
     std::optional<RecordedGeometryReference> last_recorded_geometry_;
     std::vector<std::string> pending_bytes_;
     bool compressed_active_{}, finishing_{}, playback_encoding_{};
+    // Only an explicit turn requests a panel-format copy. The lossless archive
+    // and ordinary browser delivery keep their formats.
+    std::optional<bool> mjpeg_;
     std::optional<PanoramaFrame> panorama_;
     RecordedSky panorama_environment_{};
     RecordedGeometryReference panorama_geometry_{};
@@ -57,8 +60,10 @@ public:
         settings_=std::move(settings);
         return true;
     }
-    int32_t row_port_count() const override { return settings_.record_environment==2?7:settings_.record_variants?6:4; }
+    int32_t codec_pin() const { return settings_.record_environment==2?7:settings_.record_variants?6:4; }
+    int32_t row_port_count() const override { return codec_pin()+1; }
     ToolRowPort row_port(int32_t pin) const override {
+        if (pin==codec_pin()) return {ToolPortKind::Argument,0.f,.9f,"codec",sizeof(std::int32_t)};
         if (!pin) return {ToolPortKind::Argument,0.f,.5f,"record stream",
             std::uint32_t(settings_.record_environment==2?sizeof(VcrGeometryOrder):settings_.record_environment?sizeof(VcrExposureOrder):sizeof(VcrOrder))};
         if (pin==1) return {ToolPortKind::Return,1.f,.5f,"record receipt",sizeof(VcrReceipt)};
@@ -74,6 +79,21 @@ public:
         context.succeeded=true;
         if (!context.row_ports) return;
         const auto& p=*context.row_ports;
+        if (context.object && context.object->field) {
+            std::uint64_t count{};
+            const char* kind{};
+            auto* value=context.object->field(context.object->host,"codec",&count,&kind);
+            if (value && count==1 && kind && !std::strcmp(kind,"int64")) {
+                auto& codec=*static_cast<std::int64_t*>(value);
+                std::size_t used{};
+                for (std::int32_t steps{};p.consume(p.host,codec_pin(),&steps,sizeof(steps),&used);) {
+                    if (used!=sizeof(steps) || compressed_active_ || finishing_ || settings_.ffmpeg.empty()) continue;
+                    // The Lab recorder's FORMAT switch has two stops and locks during a take.
+                    if (!steps || steps%2) codec=!codec;
+                    mjpeg_=(codec!=0);
+                }
+            }
+        }
         if (receipt_) {
             if (!p.can_publish(p.host,1,1) || !p.publish(p.host,1,&*receipt_,sizeof(VcrReceipt))) return;
             receipt_.reset();
@@ -471,6 +491,12 @@ private:
                 give_name(take_/"playback.mp4.part",take_/"playback.mp4",error);
             if (error || !size || encoder_.exit_code()!=0)
                 std::fprintf(stderr,"[VCR] Browser delivery encode failed for %llu\n",static_cast<unsigned long long>(state_.ticket));
+            if (mjpeg_ && encoder_.exit_code()==0) {
+                const char* file=*mjpeg_ ? "recording.avi" : "recording.png";
+                std::error_code delivery;
+                give_name(take_/(std::string(file)+".part"),take_/file,delivery);
+                if (delivery) std::fprintf(stderr,"[VCR] Cannot publish the requested panel format\n");
+            }
             encoder_.stop();
             playback_encoding_=finishing_=compressed_active_=false;
             state_.operation=VcrOperation::finish;
@@ -495,6 +521,13 @@ private:
                 {"-hide_banner","-loglevel","error","-nostdin","-n","-i","frames.mkv","-an","-c:v","libx264",
                  "-preset","medium","-crf","16","-pix_fmt","yuv420p","-movflags","+faststart","-f","mp4","playback.mp4.part"},
                 take_.generic_string(),nodus::exec::declared_core_roots(),{settings_.directory}};
+            if (mjpeg_) {
+                // Same APNG/MJPEG output settings as the desktop VideoRecorder.
+                program.arguments.insert(program.arguments.end(),{"-map","0:v:0","-an","-threads","1",
+                    "-c:v",*mjpeg_ ? "mjpeg" : "apng","-pix_fmt",*mjpeg_ ? "yuvj444p" : "rgb24",
+                    *mjpeg_ ? "-q:v" : "-plays",*mjpeg_ ? "3" : "0","-f",*mjpeg_ ? "avi" : "apng",
+                    *mjpeg_ ? "recording.avi.part" : "recording.png.part"});
+            }
             std::string why;
             if (encoder_.start(program,why,true)) {
                 encoder_.finish_input();

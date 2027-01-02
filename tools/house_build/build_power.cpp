@@ -25,6 +25,8 @@
 #include "machine_table.h"
 
 #include "house/board_timing_card.h"
+#include "house/board_controls.h"
+#include "house/dyno_readout.h"
 #include "house/energy_link.h"
 #include "house/estate_backbone.h"
 #include "house/field_init.h"
@@ -639,6 +641,11 @@ void lay_house_power(HouseBuild& h, const Backbone& bb, const GeneratorSeat& gen
             const auto board=quoted_word(line);
             deliver(board,board.substr(0,board.rfind('/')));
         }
+    for (auto& line : h.lines_of("map_dyno_cell")) {
+        const auto board = quoted_word(line);
+        const auto owner = board.substr(0, board.rfind('/'));
+        if (rear_rocker(h, owner).has_value()) deliver(board, owner);
+    }
     for (const auto& c : rocker_circuits(h)) deliver(c.board,c.owner);
     for (auto& line : h.lines_of("map_sodium_luminaire")) {
         HousePowerDelivery delivery;
@@ -835,9 +842,43 @@ void lay_dyno_cell(HouseBuild& h) {
     auto cls = ClassText::parse(timed_class(h, timing, read_text(h.packaged(card.schema))), class_name(card.board));
     cls.power_board();
     auto s = seat(h, identity_of(card.board + " machine"), identity_of(card.board), cls);
-    h.power_board(s.canvas, s.table, latch_settings(3, 1., 0., 0), {});
+    // Use the same accepted settings as the desk monitor. The requested gear
+    // can differ from the engaged gear, and a pull owns the controls.
+    const std::map<std::string, DynoReading> readings{
+        {"target", DynoReading::hold_rpm}, {"load", DynoReading::rear_brake_nm},
+        {"front_load", DynoReading::front_brake_nm}, {"throttle", DynoReading::throttle},
+        {"throttle_target", DynoReading::throttle_rpm}, {"gear", DynoReading::gear}};
+    const auto signed_input = [&](const std::string& field) {
+        return readings.contains(field) && std::ranges::find(cls.lines, "field " + field + " float64 1") != cls.lines.end();
+    };
+    if (rear_rocker(h, card.board.substr(0, card.board.rfind('/'))).has_value()) {
+        // The BIOS clears the outstanding period and momentary pins on power-up.
+        // Saved engine and hold spans still belong to the cell.
+        FieldInitSettings init;
+        init.set_one<double>("period_s", 0.);
+        for (const auto& line : cls.lines) {
+            std::istringstream field(line);
+            std::string tag, name, storage;
+            int count{};
+            if (!(field >> tag >> name >> storage >> count) || tag != "field" || count != 1) continue;
+            if (storage == "uint8") init.set_one<std::uint8_t>(name, 0);
+            if (signed_input(name)) init.set_one<double>(name, 0.);
+        }
+        mains_board(h, s.canvas, s.table, card.board, {{"field_init", saved(init)}});
+    } else {
+        // Only the old all-button cards predate the wired supply.
+        for (const auto& [name, lane] : readings)
+            if (signed_input(name)) throw std::runtime_error(card.board + ": missing the fitted rear rocker");
+        h.power_board(s.canvas, s.table, latch_settings(3, 1., 0., 0), {});
+    }
     lay_timing_card(h, s.canvas, s.table, timing, "period_s", crystal);
-    h.row(s.canvas, s.table, "board_controls");
+    auto photos = board_photos(h, card.board, signed_input);
+    for (std::size_t i = 0; i < photos.states.size(); ++i) {
+        const auto& state = photos.states[i];
+        const int lane = int(readings.at(state.field.data()));
+        photos.measurement(i, "readings", lane, 0., (state.keys-1) * state.step);
+    }
+    h.row(s.canvas, s.table, "board_controls", saved(photos));
     python_chip(h, s.canvas, s.table, card.descriptor, card.board);
     const int readout = h.row(s.canvas, s.table, "dyno_readout");
     // Its monitor is drawn by the renderer when the package names one (panel_screen); a shell draws it otherwise.
@@ -925,8 +966,8 @@ void build_power(HouseBuild& h) {
     restore_raster_job_rows(h);
     const auto backbone = lay_backbone(h);
     const auto generator = lay_generator_card(h);
-    lay_dyno_cell(h);
     lay_house_power(h, backbone, generator);
+    lay_dyno_cell(h);
     const auto plant = lay_plant(h, backbone);
     lay_energy_controller(h, backbone, plant);
 }

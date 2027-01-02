@@ -1,5 +1,6 @@
 // The Bright Studio's photo desk (photo_desk.h). Machine code: compiled with STUDIO_MACHINE_ROW.
 #include "photo_desk.h"
+#include "terminal.h"
 
 #include "house_map.h"
 #include "inventory.h"
@@ -23,11 +24,12 @@ using studio_set::Place;
 using studio_set::Pose;
 
 constexpr int kScreenWidth = 960, kScreenHeight = 600;
+constexpr int kListLeft = 24, kListTop = 186, kListWidth = 360, kListPitch = 28, kListRows = 12;
 constexpr double kMargin = .06;          // of the face, around it in the picture
 constexpr double kFaceDensity = 8000.;  // pixels a metre for a control-face photograph
 constexpr double kFaceLongest = 8192.; // assembled from sensor tiles
 constexpr double kLongest = 4096.;     // ordinary handheld exposure
-constexpr Pose kAsBuilt{1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.};
+constexpr auto kAsBuilt = PhotoSet::kAsBuilt;
 
 std::string lower(std::string text) {
     for (char& c : text) c = c == '_' || c == '-' ? ' ' : char(std::tolower(static_cast<unsigned char>(c)));
@@ -60,6 +62,7 @@ public:
         player_pose_.reset();
         hands_ = {};
         menu_ = {};
+        last_terminal_ = {};
         sent_menu_.reset();
         picture_ = {};
         lanes_.assign(s_.cameras.size(), {});
@@ -68,7 +71,7 @@ public:
         say(s_.subjects.empty() ? "The house lists no machine to photograph" : "Ready");
         return true;
     }
-    int32_t row_port_count() const override { return 11 + 2 * int(s_.cameras.size()); }
+    int32_t row_port_count() const override { return 12 + 2 * int(s_.cameras.size()); }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .1f, "commands", sizeof(PhotoCommand)};
@@ -83,6 +86,8 @@ public:
         case 10: return {ToolPortKind::Return, 1.f, .99f, "camera menu", sizeof(PlayerCameraMenu)};
         case 6: return {ToolPortKind::Return, 1.f, .95f, "print", sizeof(PhotoPrint)};
         }
+        if (pin == row_port_count()-1) return {ToolPortKind::Argument, 0.f, .98f, "terminal", sizeof(TerminalDelivery)};
+        if (pin < 0 || pin >= row_port_count()) return {};
         static const char* orders[]{"camera order 0", "camera order 1", "camera order 2", "camera order 3",
                                     "camera order 4", "camera order 5", "camera order 6", "camera order 7"};
         static const char* photos[]{"camera photo 0", "camera photo 1", "camera photo 2", "camera photo 3",
@@ -110,6 +115,11 @@ public:
         for (ActorHand hand{}; ports.consume(ports.host, 8, &hand, sizeof(hand), &used);)
             if (used == sizeof(hand)) hands_.hear(hand);
         if (!holding_camera()) menu_.open = false;
+        for (TerminalDelivery d{}; ports.consume(ports.host,row_port_count()-1,&d,sizeof(d),&used);) {
+            if (used!=sizeof(d)) continue;
+            d.action.back()=0;
+            terminal_input(d);
+        }
         for (PhotoCommand c{}; ports.consume(ports.host, 0, &c, sizeof(c), &used);)
             if (used == sizeof(c)) { c.text.back() = 0; command(c.text.data()); }
         for (AdmittedFire use{}; ports.consume(ports.host, 9, &use, sizeof(use), &used);) {
@@ -209,6 +219,31 @@ private:
         return best.has_value();
     }
 
+    // The same list is visible through the glass and the terminal. Its rows
+    // select individual faces, including the rear of a machine.
+    void terminal_input(const TerminalDelivery& d) {
+        const auto& e=d.event;
+        const auto pressed=[&](int code) {
+            const auto bit=std::uint64_t{1}<<(code%64);
+            return (e.input.devices.keys[code/64]&bit) &&
+                (e.session!=last_terminal_.session || !(last_terminal_.input.devices.keys[code/64]&bit));
+        };
+        const bool prev=pressed(82), next=pressed(81); // USB up and down
+        last_terminal_=e;
+        if(!e.session) return;
+        if(d.action[0]) { command(d.action.data()); return; }
+        if(prev || e.wheel>0.) command("prev");
+        else if(next || e.wheel<0.) command("next");
+        else if(e.input.mouse_presses[0] && e.x*kScreenWidth>=kListLeft && e.x*kScreenWidth<kListLeft+kListWidth &&
+                e.y*kScreenHeight>=kListTop && e.y*kScreenHeight<kListTop+kListRows*kListPitch) {
+            const auto by=1+std::size_t((e.y*kScreenHeight-kListTop)/kListPitch);
+            if(by<s_.subjects.size()) {
+                series_=false;
+                chosen_=(chosen_+by)%s_.subjects.size();
+                say("Chosen");
+            }
+        }
+    }
     void command(const std::string& line) {
         std::istringstream in(line);
         std::string word, words;
@@ -223,6 +258,12 @@ private:
         if (word == "every") { shoot_every(); return; }
         if (word == "camera-menu") {
             if (holding_camera()) menu_.open = !menu_.open;
+            return;
+        }
+        if (word == "camera-renderer" || word == "camera-phong" || word == "camera-spectral") {
+            if (word == "camera-renderer" && !(menu_.open && holding_camera())) return;
+            menu_.studio_phong = word == "camera-renderer" ? !menu_.studio_phong : word == "camera-phong";
+            say(menu_.studio_phong ? "Studio Phong" : "Spectral camera");
             return;
         }
         if (word == "camera-standard" || word == "camera-detail") {
@@ -261,12 +302,18 @@ private:
     // A picture of the whole house from `pose`, with the studio's units where they now stand.
     PhotoOrder view_order(const PlayerPhotoPose& pose, int quality) {
         PhotoOrder order;
+        order.studio_phong = menu_.studio_phong != 0;
         order.ticket = ++ticket_;
         order.eye = pose.eye;
         order.direction = pose.direction;
+        // At the poles world Y is along the optical axis. Keep +X to the right
+        // of the sensor, as when the camera pitches down from looking along -Z.
+        if (order.studio_phong && pose.direction[0] == 0. && pose.direction[2] == 0.)
+            order.up = {0., 0., std::copysign(1., pose.direction[1])};
         order.vertical_fov = pose.vertical_fov;
-        order.width = int(std::lround(kLongest * std::min(1., pose.aspect)));
-        order.height = int(std::lround(kLongest * std::min(1., 1. / pose.aspect)));
+        const double longest = order.studio_phong ? (menu_.quality == 2 ? 1024. : 768.) : kLongest;
+        order.width = int(std::lround(longest * std::min(1., pose.aspect)));
+        order.height = int(std::lround(longest * std::min(1., 1. / pose.aspect)));
         order.player_view = true;
         order.job = RenderJob::player_camera;
         order.player_quality = quality;
@@ -339,38 +386,12 @@ private:
         say("Player camera exposure in progress");
     }
 
-    void move(const std::string& unit, const Pose& pose) {
-        for (const auto& u : s_.units) if (u.name == unit && u.pose > 0) stands_[u.pose] = pose;
-    }
-    const PhotoUnit* unit(const std::string& name) const {
-        for (const auto& u : s_.units) if (u.name == name) return &u;
-        return nullptr;
-    }
-    // Each floor cord is laid to where its stand's cord comes down; that one hangs from the lamp, so it turns with the head.
-    void trail_cords() {
-        for (const auto& c : s_.cords) {
-            const auto* head = unit(c.unit + "_head");
-            const auto* u = head ? head : unit(c.unit);
-            const auto at = u ? stands_.find(u->pose) : stands_.end();
-            if (at == stands_.end() || at->second == kAsBuilt) continue;
-            const auto poses = studio_set::cord_poses({c.anchor, c.foot, c.elbow}, studio_set::moved(at->second, c.foot),
-                                                      {s_.room[2], s_.room[4]}, {s_.room[3], s_.room[5]});
-            for (std::size_t i = 0; i < 2; ++i) stands_[c.poses[i]] = poses[i];
-        }
-    }
     // Sends every unit its place; one that is there already is sent nothing.
     void send_stands(const std::map<int, Pose>& before) {
         for (const auto& [pose, matrix] : stands_)
             if (const auto was = before.find(pose); was == before.end() || was->second != matrix)
                 moves_.push_back(WalkEdit{WalkEdit::pose, pose, 0, matrix});
     }
-    // A stand's head takes `pose`; its legs go with it and stay on the floor.
-    void move_stand(const std::string& name, Pose pose) {
-        move(name + "_head", pose);
-        pose[13] = 0.;
-        move(name, pose);
-    }
-
     bool set_up(bool shoot, bool forward_fill = false, bool floor_shot = false) {
         const auto& who = subject();
         const auto& r = s_.room;
@@ -383,7 +404,7 @@ private:
             say("No picture: " + set.why);
             return next_of_series();
         }
-        const auto* fill = forward_fill ? unit("fill_head") : nullptr;
+        const auto* fill = forward_fill ? PhotoSet{s_, stands_}.unit("fill_head") : nullptr;
         const auto lower_fill = studio_set::forward_fill_place(room.floor, set.camera);
         auto fill_place = lower_fill;
         // A low floor shot has no room under its lens. Keep the softbox in
@@ -401,23 +422,14 @@ private:
             return false;
         }
         const auto before = stands_;
-        for (auto& [pose, matrix] : stands_) matrix = kAsBuilt;
-        move("stage", studio_set::pose_between({{room.stage_x, room.floor, room.stage_z}, 0.}, set.table));
-        const double built_yaw = std::atan2(s_.direction[0], s_.direction[2]) / studio_set::degrees;
-        move_stand("camera", studio_set::pose_between({s_.eye, built_yaw}, set.camera));
-        // At floor height the front leg crosses the level camera's rays.
-        // Leave the tall tripod parked and bring only the head and plate down.
-        if (floor_shot) move("camera", kAsBuilt);
-        for (const auto& [name, to] : {std::pair{"key_left", set.lamp_left}, std::pair{"key_right", set.lamp_right}})
-            if (const auto* head = unit(std::string(name) + "_head")) move_stand(name, studio_set::pose_between({head->at, head->yaw}, to));
-        if (fill) move_stand("fill", studio_set::pose_between({fill->at, fill->yaw}, fill_place));
-        trail_cords();
+        PhotoSet{s_, stands_}.arrange(room, set, fill ? &fill_place : nullptr, floor_shot);
         send_stands(before);
         camera_ = {set.camera.at[0], set.camera.at[1], set.camera.at[2], 0., 0., -1., double(s_.head)};
         eye_ = set.camera.at;
         direction_ = {0., 0., -1.};
 
         PhotoOrder order;
+        order.studio_phong = menu_.studio_phong != 0;
         order.ticket = set_ticket_ = ++ticket_;
         const double wide = face.width * (1. + 2. * kMargin), tall = face.height * (1. + 2. * kMargin);
         const double density = std::min(kFaceDensity, kFaceLongest / std::max(wide, tall));
@@ -456,6 +468,7 @@ private:
         eye_ = s_.eye;
         direction_ = s_.direction;
         PhotoOrder order;
+        order.studio_phong = menu_.studio_phong != 0;
         order.ticket = set_ticket_ = ++ticket_;
         order_ = encode_photo_order(order);
         waiting_ = series_ = shooting_ = false;
@@ -526,9 +539,9 @@ private:
             c.text(24, 142, number(200. * who.half[0], 0) + " x " + number(200. * who.half[1], 0) + " cm" + (set_.empty() ? "" : "     " + set_), 2.f, lit);
             c.text(700, 142, std::to_string(chosen_ + 1) + " of " + std::to_string(s_.subjects.size()), 2.f, dim);
             // The machines that follow in the list.
-            for (int i = 1; i <= 12; ++i) {
+            for (int i = 1; i <= kListRows && std::size_t(i) < s_.subjects.size(); ++i) {
                 const auto& other = s_.subjects[(chosen_ + std::size_t(i)) % s_.subjects.size()];
-                c.text(24, 186.f + 28.f * float(i - 1), fit(other.title + ", " + other.side, 360, 2.f), 2.f, dim);
+                c.text(kListLeft, kListTop + kListPitch * float(i - 1), fit(other.title + ", " + other.side, kListWidth, 2.f), 2.f, dim);
             }
         }
         // The last picture, whole, each of its pixels on the screen the mean of those it covers.
@@ -559,6 +572,7 @@ private:
     std::optional<PlayerPhotoPose> player_pose_;
     ActorHands hands_;
     PlayerCameraMenu menu_;
+    TerminalInput last_terminal_{};
     std::optional<PlayerCameraMenu> sent_menu_;
     std::deque<WalkEdit> moves_;
     std::vector<double> camera_, order_;        // to be sent, when not empty; a newer one takes its place

@@ -6,6 +6,8 @@
 #include "pixel_canvas.h"
 #include "pixel_frame.h"
 #include "work_view.h"
+#include <cstdio>
+#include <cstdlib>
 #include <iomanip>
 #include <sstream>
 
@@ -60,7 +62,12 @@ public:
             if (held(input, key_v) && !held(before_, key_v)) { if (open_) shut(); else open(); }
             else if (open_) hand(input);
             before_ = input;
-            if (!open_) put(out_input, input);
+            if (!open_) {
+                // The work view owns V through release. Sending the close
+                // press (or a held repeat) also toggles the camera finder.
+                input.devices.keys[key_v/64] &= ~(std::uint64_t{1} << (key_v%64));
+                put(out_input, input);
+            }
         }
         double turned = 0;
         while ((open_ || can(out_wheel)) && take(in_wheel, turned)) { if (open_) zoom(turned); else put(out_wheel, turned); }
@@ -73,6 +80,8 @@ public:
             if (!pose.layer[0]) continue;
             const auto at=keys_.find(pose.layer.data());
             if (at==keys_.end() || at->second!=pose.key) {
+                if (std::getenv("NODUS_HOUSE_PHOTO_TRACE"))
+                    std::fprintf(stderr,"[V return] %s key %d\n",pose.layer.data(),pose.key);
                 keys_.insert_or_assign(pose.layer.data(),pose.key);
                 dirty_=true;
             }
@@ -245,7 +254,7 @@ private:
     // The control under the pointer: the smallest whose box holds it, a small one having a little room around it.
     void point() {
         const Mark* now = nullptr;
-        double least = 1e30;
+        double least = 1e30, nearest = 1e30;
         if (y_ >= bar)
             for (const auto& s : sheets_) {
                 const auto [left, top, w, h] = placement(s);
@@ -253,7 +262,12 @@ private:
                 if (px < 0. || py < 0. || px >= w || py >= h) continue;
                 for (const auto& m : s.marks) {
                     const double hw = std::max(9., m.at.w * w), hh = std::max(9., m.at.h * h);
-                    if (std::abs(px - m.at.x * w) <= hw && std::abs(py - m.at.y * h) <= hh && hw * hh < least) { least = hw * hh; now = &m; }
+                    const double dx = px - m.at.x * w, dy = py - m.at.y * h;
+                    if (std::abs(dx) > hw || std::abs(dy) > hh) continue;
+                    const double area = hw * hh, distance = dx*dx + dy*dy;
+                    if (area < least || (area == least && distance < nearest)) {
+                        least = area; nearest = distance; now = &m;
+                    }
                 }
             }
         if (now != hover_) { hover_ = now; dirty_ = true; }

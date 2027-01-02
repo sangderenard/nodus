@@ -150,6 +150,9 @@ struct PhongWorkState {
     std::uint64_t revision{};
 };
 
+// In PhongAction order (phong_board.h).
+    inline const std::array<std::string,11> phong_actions{"coverage","aa","bounce","redraw","ev","softness","lane","shader","layers",
+                                                   "marks","manual_quality"};
 enum PhongAction : std::int32_t { phong_coverage, phong_aa, phong_bounce, phong_redraw, phong_ev, phong_softness,
                                   phong_lane, phong_shader, phong_layers, phong_marks, phong_manual_quality };
 // The SHADER switch: which scene shader draws a feed, and so which buffers its frame needs. Studio is Marble Studio

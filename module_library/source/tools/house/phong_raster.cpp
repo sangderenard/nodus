@@ -5,6 +5,7 @@
 #include "nodus_video_frame_key.h"
 #include "phong_raster.h"
 #include "photo_order.h"
+#include "terminal.h"
 #include "pather_signals.h"
 #if defined(STUDIO_ARCHIVE_PHONG_BOUND)
 #include "archive_phong_renderer.h"
@@ -4906,6 +4907,7 @@ std::vector<std::uint8_t> capture_panorama(Raster& raster,const V3& eye,int widt
 // lens and its whole sensor at once; every other picture is made a window at a time.
 struct Photographing {
     PhotoOrder order;
+    int reply_pin{raster_photo_pin};
     std::vector<PhotoWindow> windows;
     std::size_t window{};
     Studio::Exposing exposing;
@@ -5274,6 +5276,10 @@ public:
     }
     void initialize(const ToolInitContext&) override {}
     void shutdown() override {
+        for(auto& id:glass_frames_) {
+            if(id) nodus_tensor_destroy(id);
+            id=0;
+        }
         for (auto& pixels:pending_pixels_) {
             if (pixels) nodus_tensor_destroy(pixels);
             pixels=0;
@@ -5295,7 +5301,7 @@ public:
     // materials (the material library's).
     static_assert(raster_profile_pin == raster_bake_video_pin+1 && raster_photo_order_pin == raster_profile_pin+1 &&
                   raster_photo_pin == raster_photo_order_pin+1 && raster_panel_pin == raster_photo_pin+1);
-    int32_t row_port_count() const override { return raster_claim_pin+1; }
+    int32_t row_port_count() const override { return raster_terminal_frame+1; }
     ToolRowPort row_port(int32_t i) const override {
         static constexpr const char* names[]{"player video","studio video","map video","slime video"};
         static constexpr const char* tables[]{"pbr","phong","enamel","texstack","inventory materials"};
@@ -5327,6 +5333,9 @@ public:
             std::uint32_t(s_.record_environment==2?sizeof(RecordedGeometryExposure):s_.record_environment?sizeof(RecordedExposure):sizeof(RecordedCameraPose))};
         if (i == raster_sent_pin) return {ToolPortKind::Return,1.f,.99f,"camera sent",sizeof(CameraFrames)};
         if (i == raster_profile_pin) return {ToolPortKind::Return,1.f,.93f,"profile",sizeof(PhongProfile)};
+        if (i == raster_studio_order_pin) return {ToolPortKind::Argument,0.f,.96f,"studio order",sizeof(std::uint64_t)};
+        if (i == raster_terminal_frame) return {ToolPortKind::Return,1.f,.98f,"glass frames",sizeof(TerminalGlass)};
+        if (i == raster_studio_image_pin) return {ToolPortKind::Return,1.f,.96f,"studio image",sizeof(PhotoTaken)};
         if (i == raster_photo_order_pin) return {ToolPortKind::Argument,0.f,.95f,"photo order",sizeof(std::uint64_t)};
         if (i == raster_photo_pin) return {ToolPortKind::Return,1.f,.95f,"photo",sizeof(PhotoTaken)};
         if (i >= raster_panel_pin && i < raster_panel_pin+raster_panel_count) {
@@ -5385,7 +5394,8 @@ private:
                 mark_render_input(navigation::raster_signs);
             }
         // Of each job's photographs only the newest waits; one it replaces is answered with no picture.
-        drain(port,raster_photo_order_pin,[&](std::uint64_t handle) {
+        for (const auto pin : {raster_photo_order_pin, raster_studio_order_pin})
+        drain(port,pin,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);    // an F64 tensor; bytes_of reads byte tensors
             std::vector<double> words(b.size()%sizeof(double) ? 0 : b.size()/sizeof(double));
             if (!words.empty()) std::memcpy(words.data(),b.data(),b.size());
@@ -5396,8 +5406,9 @@ private:
                 return;
             }
             auto& place = photos_[std::size_t(order->job)];
-            if (place) photo_answers_.push_back({place->order.ticket,0});
+            if (place) photo_answers_.push_back({place->reply_pin, {place->order.ticket,0}});
             place.emplace().order = std::move(*order);
+            place->reply_pin = pin == raster_studio_order_pin ? raster_studio_image_pin : raster_photo_pin;
         });
         const auto& a = s_.phong.addresses;
         for (std::uint64_t handle{}; port->consume(port->host,5,&handle,sizeof(handle),&bytes);) {
@@ -5506,8 +5517,9 @@ private:
             }
         });
         // The screens' pictures: U8 [height, width, 4] frames on cables, top row first.
+        const bool mirror=port->connected && port->connected(port->host,raster_terminal_frame);
         static constexpr Screen screens[]{Screen::projector,Screen::lab_tv,Screen::console_overlay,Screen::console_roster};
-        for (int k = 0; k < 4; ++k) drain(port,16+k,[&](std::uint64_t handle) { take_picture(handle,screens[k]); });
+        for (int k = 0; k < 4; ++k) drain(port,16+k,[&](std::uint64_t handle) { take_picture(handle,screens[k],mirror && k ? 16+k : -1); });
         drain(port,20,[&](std::uint64_t handle) {
             const auto b = any_bytes(handle);
             if (b.size() == 6*sizeof(double) && std::memcmp(console_view_.data(),b.data(),b.size())) { std::memcpy(console_view_.data(),b.data(),b.size()); mark_render_input(20); }
@@ -5517,12 +5529,21 @@ private:
             if (b.size() == 2*sizeof(double) && std::memcmp(player_pixel_.data(),b.data(),b.size())) { std::memcpy(player_pixel_.data(),b.data(),b.size()); mark_render_input(21); }
         });
         static constexpr Screen later[]{Screen::blueprint,Screen::light_profile,Screen::hdr_linear,Screen::hdr_display};
-        for (int k = 0; k < 4; ++k) drain(port,22+k,[&](std::uint64_t handle) { take_picture(handle,later[k]); });
+        for (int k = 0; k < 4; ++k) drain(port,22+k,[&](std::uint64_t handle) { take_picture(handle,later[k],mirror ? 22+k : -1); });
         drain(port,raster_claim_pin,[&](std::uint64_t handle) {
             if (const auto claim = ConfineClaim::of(claim_numbers(handle))) { claims_[claim->machine] = *claim; claims_changed_ = true; }
         });
         for (int k = 0; k < raster_panel_count; ++k)
-            drain(port,raster_panel_pin+k,[&](std::uint64_t handle) { take_picture(handle,panel_pictures_[std::size_t(k)]); });
+            drain(port,raster_panel_pin+k,[&](std::uint64_t handle) { take_picture(handle,panel_pictures_[std::size_t(k)],mirror ? raster_panel_pin+k : -1); });
+        // The GPU has already read these tensors. Forward the original only
+        // when the picture changes, keeping at most one per glass on a busy wire.
+        if (mirror && port->can_publish && port->publish)
+            for(int feed=0;feed<int(glass_frames_.size());++feed) if(auto& id=glass_frames_[feed]) {
+                const TerminalGlass frame{id,feed};
+                if(!port->can_publish(port->host,raster_terminal_frame,1) ||
+                   !port->publish(port->host,raster_terminal_frame,&frame,sizeof(frame))) break;
+                id=0;
+            }
         drain(port,26,[&](std::uint64_t handle) {
             const auto b = bytes_of(handle,true);
             std::istringstream lines(std::string(b.begin(),b.end()));
@@ -5660,14 +5681,14 @@ private:
         return bytes;
     }
     // A frame: U8 [height, width, 4] (RGBA) or [height, width, 3] (RGB, as the exposure rack's monitors carry it).
-    void take_picture(std::uint64_t handle, Screen which) {
-        const auto [dimensions_changed,pixels_changed] = take_picture(handle,pictures_[std::size_t(which)]);
+    void take_picture(std::uint64_t handle, Screen which,int feed) {
+        const auto [dimensions_changed,pixels_changed] = take_picture(handle,pictures_[std::size_t(which)],feed);
         if(dimensions_changed)mark_render_input(render_screen_size_channel+std::size_t(which));
         if(pixels_changed)mark_render_input(render_screen_pixels_channel+std::size_t(which));
     }
     // Whether its size and its pixels are new. A panel's picture is not in the archive's recordings.
     struct Picture;
-    std::pair<bool,bool> take_picture(std::uint64_t handle, Picture& picture) {
+    std::pair<bool,bool> take_picture(std::uint64_t handle, Picture& picture,int feed) {
         NodusTensorDesc desc{};
         if (!handle || nodus_tensor_describe(handle,&desc) != NODUS_OK || desc.dtype != NODUS_DTYPE_U8 || desc.rank != 3 ||
             (desc.shape[2] != 4 && desc.shape[2] != 3) || desc.shape[0] < 1 || desc.shape[1] < 1 ||
@@ -5678,8 +5699,7 @@ private:
         const auto channels = std::size_t(desc.shape[2]);
         std::vector<std::uint8_t> raw(std::size_t(desc.total_bytes));
         const bool read = nodus_tensor_read(handle,0,raw.data(),raw.size()) == std::int64_t(raw.size());
-        nodus_tensor_destroy(handle);
-        if (!read) return {};
+        if (!read) { nodus_tensor_destroy(handle); return {}; }
         const int width=int(desc.shape[1]),height=int(desc.shape[0]);
         if(channels==3) {
             std::vector<std::uint8_t> rgba(std::size_t(width)*height*4,255);
@@ -5689,7 +5709,13 @@ private:
         }
         const bool dimensions_changed=picture.width!=width || picture.height!=height;
         const bool pixels_changed=picture.rgba!=raw;
-        if(!dimensions_changed && !pixels_changed)return {};
+        if(!dimensions_changed && !pixels_changed) { nodus_tensor_destroy(handle); return {}; }
+        if(feed<0) nodus_tensor_destroy(handle);
+        else {
+            auto& previous=glass_frames_[feed];
+            if(previous) nodus_tensor_destroy(previous);
+            previous=handle;
+        }
         picture.width=width;
         picture.height=height;
         picture.rgba=std::move(raw);
@@ -6378,7 +6404,7 @@ private:
         const auto job = next_photo();
         if (!job || !port || !port->can_publish || !port->publish) return;
         auto& place = photos_[std::size_t(*job)];
-        if (place->order.width && !port->can_publish(port->host,raster_photo_pin,1)) return;
+        if (place->order.width && !port->can_publish(port->host,place->reply_pin,1)) return;
         if (!raster_.studio() && !scene_complete()) return;
         PhotoTaken taken{place->order.ticket,0};
         try {
@@ -6387,15 +6413,32 @@ private:
             auto* studio = raster_.studio();
             if (!studio) return;
             const auto& order = place->order;
-            studio->set_subject(order);
-            subject_ = order;
+            // A face exposure borrows the set for this part only. Keep the
+            // photo desk's staged machine intact between scheduled parts.
+            const bool rack = order.job == RenderJob::rack_photograph;
+            if (!rack) {
+                studio->set_subject(order);
+                subject_ = order;
+            }
             if (order.width) {
                 struct Stands {
                     StudioGeometryState& state; Studio& studio;
-                    ~Stands() { state.set_pose_changes(StudioGeometryState::photo_stands,{}); studio.sync_geometry(); }
-                } stands{*geometry_owner_,*studio};
+                    const std::optional<PhotoOrder>* restore;
+                    ~Stands() {
+                        state.set_pose_changes(StudioGeometryState::photo_stands,{});
+                        studio.sync_geometry();
+                        if (restore) {
+                            if (*restore) studio.set_subject(**restore);
+                            else studio.set_subject(PhotoOrder{});
+                        }
+                    }
+                } stands{*geometry_owner_, *studio, rack && (!order.parts.empty() || subject_) ? &subject_ : nullptr};
                 geometry_owner_->set_pose_changes(StudioGeometryState::photo_stands,photo_stands(studio->pose_table(),order));
                 studio->sync_geometry();
+                // A copy takes its poses at set_subject, including the
+                // pointers just set by the face camera. Restore after the
+                // stand overrides are gone, even on a split exposure.
+                if (stands.restore) studio->set_subject(order);
                 const auto pixels = capture_photo(raster_,*place,now+std::chrono::microseconds(std::llround(1e3*share(*job).part_ms)));
                 if (pixels.empty()) return;            // the rest of it later
                 const auto crop=order.window.value_or(PhotoWindow{0,0,order.width,order.height});
@@ -6410,17 +6453,17 @@ private:
         } catch (const std::exception& error) {
             std::fprintf(stderr,"[phong_raster] photo %llu: %s\n",static_cast<unsigned long long>(taken.ticket),error.what());
         }
+        photo_answers_.push_back({place->reply_pin, taken});
         place.reset();
-        photo_answers_.push_back(taken);
         send_photo_answers(context);
     }
     // An answer the port does not take loses its picture and goes again, with image 0, on a later run.
     void send_photo_answers(ToolStackContext& context) {
         const auto* port = context.row_ports;
         while (!photo_answers_.empty()) {
-            auto& taken = photo_answers_.front();
-            if (port && port->can_publish && port->publish && port->can_publish(port->host,raster_photo_pin,1) &&
-                port->publish(port->host,raster_photo_pin,&taken,sizeof(taken))) {
+            auto& [pin, taken] = photo_answers_.front();
+            if (port && port->can_publish && port->publish && port->can_publish(port->host,pin,1) &&
+                port->publish(port->host,pin,&taken,sizeof(taken))) {
                 photo_answers_.pop_front();
                 continue;
             }
@@ -6583,7 +6626,7 @@ private:
     V3 last_eye_{}, last_direction_{};
     std::optional<PhotoOrder> subject_;        // the last one taken: what a scene loaded again shows
     const Studio* subject_scene_{};
-    std::deque<PhotoTaken> photo_answers_;
+    std::deque<std::pair<int, PhotoTaken>> photo_answers_;
     std::map<std::uint64_t,std::vector<std::uint8_t>> inputs_;
     struct Picture { std::vector<std::uint8_t> rgba; int width{}, height{}; bool dirty{}; std::array<int,2> archive_size{}; };
     struct MeshUpdate { std::uint32_t first{}, vertices{}; std::uint64_t revision{}; std::vector<float> data; };
@@ -6592,6 +6635,7 @@ private:
     std::optional<SkyState> sky_;
     std::array<Picture,std::size_t(Screen::count)> pictures_{};
     std::array<Picture,raster_panel_count> panel_pictures_{};
+    std::array<std::uint64_t,raster_panel_pin+raster_panel_count> glass_frames_{};
     std::map<int,ConfineClaim> claims_;
     bool claims_changed_{};
     std::array<double,6> console_view_{0.,0.,1.,1.,1.,1.};

@@ -26,10 +26,16 @@ inline std::string photo_layers(std::string name,std::string_view revision) {
     return name;
 }
 
+struct PhotoCut {
+    PhotoPatch patch;
+    int width{}, height{};
+};
 struct FacePhotoShot {
     PhotoPrint print;
     std::vector<double> request;
     PhotoPatch patch;
+    // Several disjoint pointer positions may be printed from the same exposure.
+    std::vector<PhotoCut> cuts;
 };
 struct FacePhotoSettings {
     std::vector<FacePhotoShot> shots;
@@ -37,20 +43,29 @@ struct FacePhotoSettings {
     double every{};              // seconds after which it takes them all again, 0: once
     bool serialize(OutputArchive& out) const {
         house::Writer w{out};
-        if (!house::open_settings(w, house::magic("HFPT"), 5) || !w(std::uint64_t(shots.size())).ok) return false;
-        for (const auto& shot : shots) w(shot.print)(shot.request)(shot.patch);
+        if (!house::open_settings(w, house::magic("HFPT"), 6) || !w(std::uint64_t(shots.size())).ok) return false;
+        for (const auto& shot : shots) w(shot.print)(shot.request)(shot.patch)(shot.cuts);
         return w(album)(revision)(every).ok;
     }
     bool deserialize(InputArchive& in) {
         house::Reader r{in};
         std::uint32_t tag{}, version{};
         std::uint64_t count{1};
-        if (!r(tag)(version).ok || tag != house::magic("HFPT") || version < 1 || version > 5 ||
+        if (!r(tag)(version).ok || tag != house::magic("HFPT") || version < 1 || version > 6 ||
             (version >= 2 && !r(count).ok) || count == 0 || count > house::Reader::kMaxCount) return false;
         shots.resize(std::size_t(count));
-        for (auto& shot : shots)
+        for (auto& shot : shots) {
             if (!r(shot.print)(shot.request).ok || (version >= 3 && !r(shot.patch).ok) ||
-                !decode_photo_order(shot.request)) return false;
+                (version >= 6 && !r(shot.cuts).ok)) return false;
+            const auto order = decode_photo_order(shot.request);
+            if (!order) return false;
+            const auto area = order->window.value_or(PhotoWindow{0,0,order->width,order->height});
+            for (const auto& cut : shot.cuts)
+                if (!cut.patch.sequence || cut.width < 1 || cut.height < 1 ||
+                    cut.patch.x < area.x || cut.patch.y < area.y ||
+                    cut.patch.x > area.x + area.width - cut.width ||
+                    cut.patch.y > area.y + area.height - cut.height) return false;
+        }
         return (version < 4 || r(album)(revision).ok) && (version < 5 || r(every).ok) && every >= 0;
     }
 };

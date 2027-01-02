@@ -105,7 +105,11 @@ int main() {
     s.send(0, p.take<PhotoAsk>(WorkView::out_ask));
     s.run(*shelf);
     std::vector<std::string> names;
-    while (!s.outputs[1].empty()) { const auto print = s.take<PhotoPrint>(1); names.push_back(print.name.data()); p.send(WorkView::in_print, print); }
+    while (!s.outputs[1].empty()) {
+        const auto print = s.take<PhotoWorkPrint>(1);
+        names.push_back(print.photo.name.data());
+        p.send(WorkView::in_print, print);
+    }
     assert((names == std::vector<std::string>{"lab/rack/high", "lab/rack/low", ""}));
     shown(p);
     p.send(WorkView::in_input, keys({}));
@@ -153,12 +157,15 @@ int main() {
     }
 
     // V again: the camera's picture and the shell's input go through as before.
-    p.send(WorkView::in_input, keys({25}));
+    p.send(WorkView::in_input, keys({signals::key_v}));
+    p.send(WorkView::in_input, keys({signals::key_v, signals::key_d}));
     p.send(WorkView::in_input, keys({signals::key_d}));
     const auto next = nodus_tensor_create(NODUS_DTYPE_U8, 3, small);
     p.send(WorkView::in_picture, next);
     p.run(*view);
-    assert(p.take<NodusShellInputV2>(WorkView::out_input).devices.keys[0] == std::uint64_t(1) << 25);
+    // Closing V and holding it must never press the finder key in Game I/O.
+    assert(p.take<NodusShellInputV2>(WorkView::out_input).devices.keys[0] == 0);
+    assert(p.take<NodusShellInputV2>(WorkView::out_input).devices.keys[0] == std::uint64_t(1) << signals::key_d);
     assert(p.take<NodusShellInputV2>(WorkView::out_input).devices.keys[0] == std::uint64_t(1) << signals::key_d);
     assert(p.take<std::uint64_t>(WorkView::out_picture) == next);
     nodus_tensor_destroy(next);

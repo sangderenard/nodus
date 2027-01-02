@@ -380,6 +380,10 @@ static RowPlan plan_row(const std::filesystem::path& src, const char* repo_root)
     for (const auto& lib_path : static_canvas_libs) {
         if (std::filesystem::exists(lib_path)) {
             row.libs.push_back(lib_path);
+#if defined(NODUS_ROW_LIBTORCH_C10) && defined(NODUS_ROW_LIBTORCH_CPU)
+            row.libs.push_back(NODUS_ROW_LIBTORCH_C10);
+            row.libs.push_back(NODUS_ROW_LIBTORCH_CPU);
+#endif
             break;
         }
     }

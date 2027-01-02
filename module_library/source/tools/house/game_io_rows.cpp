@@ -24,7 +24,7 @@ constexpr double stick_dead_zone=.12, stick_look_rate=2.4;   // look rate in rad
 
 // Preserve every transition of the use, camera and hotbar keys.
 constexpr std::uint64_t press_keys=std::uint64_t(1)<<signals::key_e|std::uint64_t(1)<<signals::key_n|std::uint64_t(1)<<signals::key_p|
-                                   std::uint64_t(1)<<signals::key_minus|std::uint64_t(1)<<signals::key_equals|
+                                   std::uint64_t(1)<<signals::key_slash|std::uint64_t(1)<<signals::key_minus|std::uint64_t(1)<<signals::key_equals|
                                    std::uint64_t(1023)<<signals::key_1;
 
 // The SDL Input node: its one input is the SDL dump on the house's boundary; it takes each dump apart onto its four
@@ -307,6 +307,7 @@ public:
                 }
             };
             camera_control(signals::key_f7, "camera-menu");
+            camera_control(signals::key_slash, "camera-renderer");
             camera_control(signals::key_minus, "camera-standard");
             camera_control(signals::key_equals, "camera-detail");
             const signals::LensAdjustment hand{0.,pressed(signals::key_p),
