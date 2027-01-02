@@ -363,6 +363,7 @@ void build_chip_machines(HouseBuild& h) {
         if (board == "inventory" && out) return {inventory, "inventory", port};
         if (board == "trigger" && out) return {trigger, "projectile_trigger", port};
         if (board == "window" && !out) return {"Native head service", "tcp_byte_stream", "send"};
+        if (board == "door") return {"Portal door", "seat_door", port};      // build_portal_door
         if (board == "graph" && out) return {"Running services", "running_services", port};
         if (board == "raster")
             return {raster, "phong_raster", port == "claim" ? std::to_string(raster_claim_pin) : port == "mesh" ? "28" :

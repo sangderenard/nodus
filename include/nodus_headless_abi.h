@@ -301,6 +301,13 @@ NODUS_HEADLESS_API int32_t nodus_headless_compose_link_tables(NodusHeadlessGraph
 // The tokens are tensor handles; slots is the queue on this side. Saved with the canvas; asking again is harmless.
 NODUS_HEADLESS_API int32_t nodus_headless_cross_cable(NodusHeadlessGraph* g, const char* link_id, int32_t module, int32_t contact,
                                                       int32_t outward, int32_t slots);
+// The same for a cable of plain records of `bytes` each, such as a walker's orders: a link carries tensors only, so each record crosses
+// as a tensor of its bytes (bytes_as_tensor), made and taken apart by a table beside the link's. 1, or 0 on refusal.
+NODUS_HEADLESS_API int32_t nodus_headless_cross_records(NodusHeadlessGraph* g, const char* link_id, int32_t module, int32_t contact,
+                                                        int32_t outward, int32_t bytes, int32_t slots);
+// The same at a port named as a cable names it, "@table.row:port", of a table of the top canvas. `why` (may be null) says what was refused.
+NODUS_HEADLESS_API int32_t nodus_headless_cross_records_at(NodusHeadlessGraph* g, const char* link_id, const char* place,
+                                                           int32_t outward, int32_t bytes, int32_t slots, char* why, int32_t why_capacity);
 // A link's own buffer: the most bytes of tensors it holds each way, 64 KiB to 16 GiB, 64 MiB unless set. It keeps a
 // sustained flow moving between ticks. When the receiving side is three quarters full it asks its peer to pause, and to go
 // on once it is down to half. Only what is held takes memory. The second call reads it: the two sizes, what is held out

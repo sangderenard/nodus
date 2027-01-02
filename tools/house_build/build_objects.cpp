@@ -19,6 +19,7 @@
 #include "player_permissions.h"
 #include "policy_port.h"
 #include "port_empty.h"
+#include "port_split.h"
 
 #include "house/board_controls.h"
 #include "house/bench_cable_stock.h"
@@ -1808,8 +1809,9 @@ void lay_level_camera(HouseBuild& h) {
     h.power_board(h.top, album, always_on(), {});
     h.row(h.top, album, "photo_album", saved(PhotoAlbumSettings{{folder.begin(), folder.end()}}));
     if (!nodus_headless_set_module_exec_mode(h.top, album, 3)) throw std::runtime_error("Cannot run " + name + "'s album on its own");
+    // "any", as for the rack's camera (build_offices): a photograph goes on where no live picture is asked for.
     h.cable("@" + name + ".face_photo:shutter > @" + raster + ".phong_raster:" + std::to_string(studio::machines::raster_photo_order_pin),
-            "bytes 8 slots 2 type abstract-tensor dtype 16 empty skip");
+            "bytes 8 slots 1 type abstract-tensor dtype 16 empty any");
     h.cable("@" + raster + ".phong_raster:" + std::to_string(studio::machines::raster_photo_pin) + " > @" + name + ".face_photo:photo",
             "bytes " + std::to_string(sizeof(PhotoTaken)) + " slots 2 empty skip");
     h.cable("@" + name + ".face_photo:print > @" + name + " album.photo_album:prints", "bytes " + std::to_string(sizeof(PhotoPrint)) + " slots 2 empty any");
@@ -2496,6 +2498,33 @@ void build_running_services(HouseBuild& h) {
     lay_cable(h.top,{table,row_contact(0,1),root,port},tensors(8));
     lay_cable(h.top,{root,port,table,row_contact(0,0)},tensors(8));
     h.own_clocks.push_back(name);
+}
+
+// A door between two levels (house/seat_door.h). map_portal_door lays its switch, which a body's pilot and this level's walker are cabled to as
+// "door" (map_chip_cable); map_visitor_seat "OCCUPANT" brings a free seat's three cables to the walker out to the top canvas, for a door in
+// another level. Which link each goes over is said when the levels are started (--cross-records).
+void build_portal_door(HouseBuild& h) {
+    if (h.has("map_portal_door")) {
+        const int table = h.table(h.top, "Portal door");
+        h.row(h.top, table, "seat_door");
+        if (!nodus_headless_set_module_empty_input(h.top, table, 1)) throw std::runtime_error("Cannot clock the portal door");
+    }
+    std::string walker;
+    for (auto& line : h.lines_of("map_walk_board")) line >> std::quoted(walker);
+    for (auto& line : h.lines_of("map_visitor_seat")) {
+        std::string seat;
+        if (!(line >> std::quoted(seat)) || seat.empty() || walker.empty()) throw std::runtime_error("Invalid visitor seat");
+        const std::string name = "Visitor seat " + seat, walk = "@" + walker + ".walk_collide:" + seat;
+        const int table = h.table(h.top, name);
+        const auto relay = [&](std::size_t bytes) {
+            return "@" + name + "." + std::to_string(h.row(h.top, table, "port_split", saved(PortSplitSettings{std::uint32_t(bytes), 1, false, false}))) + ":";
+        };
+        const auto orders = relay(sizeof(studio::WalkOrder)), receipts = relay(sizeof(studio::WalkReceipt)), seen = relay(sizeof(studio::ActorWalkObservation));
+        if (!nodus_headless_set_module_empty_input(h.top, table, 1)) throw std::runtime_error("Cannot clock " + name);
+        h.cable(orders + "1 > " + walk + " order", "bytes " + std::to_string(sizeof(studio::WalkOrder)) + " slots 16 empty skip");
+        h.cable(walk + " receipt > " + receipts + "0", "bytes " + std::to_string(sizeof(studio::WalkReceipt)) + " slots 16 empty skip");
+        h.cable(walk + " observation > " + seen + "0", "bytes " + std::to_string(sizeof(studio::ActorWalkObservation)) + " slots 2 keep 2 empty skip");
+    }
 }
 
 void build_blank_inventory(HouseBuild& h) {

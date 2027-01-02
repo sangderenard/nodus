@@ -1362,6 +1362,13 @@ private:
         set("minimum_y",world.minimum[1]+WalkActor::eye_height-WalkState::radius); set("maximum_y",world.maximum[1]);
         set("minimum_z",world.minimum[2]); set("maximum_z",world.maximum[2]);
     }
+    // The place somebody put down here stands in, wherever he was before; -1 on no ground of the map's.
+    int64_t place_under(const Vec& position,double height) const {
+        for (std::size_t i=0;i<settings_.places.size();++i)
+            for (const auto& s:settings_.places[i].surfaces)
+                if (std::abs(position[1]-height-s.origin[1])<.075 && s.contains(position[0],position[2])) return int64_t(i);
+        return -1;
+    }
     // Which place the walker's feet put it in when it leaves `room`: the map's crossings, a fixed part of its build.
     std::optional<int64_t> crossing(int64_t at,const Vec& position,double height) const {
         if (at<0 || std::size_t(at)>=settings_.places.size()) return std::nullopt;
@@ -1650,6 +1657,9 @@ private:
                     std::ranges::copy(settings_.actors[index].identity,use.identity.begin());
                     use.eye=world.eye(state.actor);use.direction=world.heading(state.actor);
                     if(ports.can_publish(ports.host,actor_live_use_pin(),1)&&ports.publish(ports.host,actor_live_use_pin(),&use,sizeof(use)))result=0;
+                } else if(op==WalkOperation::place&&parameters[3]==1.) {      // a door between levels puts a body down here, or out of the way (seat_door.h)
+                    result=world.apply(state.actor,order.command);
+                    state.room=place_under(state.actor.position,state.actor.height());
                 } else if(op==WalkOperation::look||op==WalkOperation::use||op==WalkOperation::stop||op==WalkOperation::dial||
                          (op==WalkOperation::walk&&parameters[0]>0.&&parameters[0]<=.1&&std::hypot(parameters[1],parameters[2])<=1.000001)) {
                     result=world.apply(state.actor,order.command);

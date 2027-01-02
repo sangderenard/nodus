@@ -124,9 +124,11 @@ private:
     // Whether a packet went out.
     bool geometry(const ToolRowPortAccess& p) {
         using Clock=std::chrono::steady_clock;
-        if(!p.can_publish(p.host,geometry_out,1))return false;
+        // A dish that only records has nobody on its output: the packet is archived and held, and goes no further.
+        const bool heard=!p.connected || p.connected(p.host,geometry_out);
+        if(heard && !p.can_publish(p.host,geometry_out,1))return false;
         if(!geometry_){
-            const auto due=state_.present() && Clock::now()-keyframe_at_>=std::chrono::seconds(5);
+            const auto due=heard && state_.present() && Clock::now()-keyframe_at_>=std::chrono::seconds(5);
             if(due){
                 geometry_=state_.keyframe(sequence_+1);
                 if(!geometry_)return false;
@@ -148,6 +150,10 @@ private:
                 if(!history_.absorb(geometry_)) {
                     nodus_tensor_destroy(geometry_);geometry_=0;
                     throw std::runtime_error("Cannot hold source geometry packet");
+                }
+                if(!heard) {
+                    nodus_tensor_destroy(geometry_);geometry_=0;
+                    return true;
                 }
                 const auto reference=history_.latest();
                 if(reference.source_stream){source_geometry_=reference;if(p.connected&&p.connected(p.host,browser_geometry_out))browser_geometry_=reference;}

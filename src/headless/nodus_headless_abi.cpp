@@ -7704,6 +7704,18 @@ static bool cable_end(NodusHeadlessGraph* tree, const std::string& end, bool pro
     return true;
 }
 
+extern "C" int32_t nodus_headless_cross_records_at(NodusHeadlessGraph* g, const char* link_id, const char* place, int32_t outward,
+                                                   int32_t bytes, int32_t slots, char* why, int32_t why_capacity) {
+    NodusHeadlessGraph* canvas = nullptr;
+    int32_t module = -1, contact = -1;
+    std::string refused;
+    if (!g || !place) refused = "no place";
+    else if (cable_end(g, place, outward != 0, canvas, module, contact, refused) && canvas != g) refused = std::string(place) + " is not in the top canvas";
+    else if (refused.empty() && !nodus_headless_cross_records(g, link_id, module, contact, outward, bytes, slots)) refused = "link " + std::string(link_id ? link_id : "") + " takes no cable at " + place;
+    if (why && why_capacity > 0) std::snprintf(why, size_t(why_capacity), "%s", refused.c_str());
+    return refused.empty() ? 1 : 0;
+}
+
 extern "C" int32_t nodus_headless_lay_cable(NodusHeadlessGraph* tree, const char* pair, const char* contract_text,
                                            int32_t* out_kind, char* error, int32_t error_capacity) {
     const auto fail = [&](const std::string& why) {

@@ -231,6 +231,7 @@ void build_walk(HouseBuild&);            // Walk / Collide, its vertical law, th
 void build_offices(HouseBuild&);        // blueprint, programmer, panel order, sheet motion, printers, REST, HAL, game I/O
 void build_blank_server_ring(HouseBuild&);
 void build_blank_graph_board(HouseBuild&);
+void build_geometry_record(HouseBuild&);
 void build_blank_power(HouseBuild&);
 // One supply's volts to every load (its port, its cable's contract), eight outlets a strip: port_split tables `strip`<from>-<to>.
 void distribute_volts(HouseBuild& h, NodusHeadlessGraph* canvas, const std::string& strip, const std::string& source,
@@ -242,6 +243,7 @@ void build_benches(HouseBuild&);        // map_bench, map_phosphor: a bench of i
 void build_plants(HouseBuild&);         // map_plants: object tables of growing plants, cabled to the walker
 void build_creature_view(HouseBuild&);  // a map's camera on its living things, and its menu
 void build_running_services(HouseBuild&);  // map_running_services: before the machine that reads it
+void build_portal_door(HouseBuild&);       // map_portal_door, map_visitor_seat: before the machines cabled to the door
 void build_chip_machines(HouseBuild&);  // map_chip_machine: machines whose tables their package's chip programs spell out
 // A control that belongs to a chip machine: the table it is on and what a press does there (map_chip_control).
 struct ChipControl { std::string board; std::vector<std::uint8_t> press; };
