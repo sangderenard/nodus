@@ -532,7 +532,10 @@ std::vector<RockerCircuit> rocker_circuits(const HouseBuild& h) {
             }
         }
     }
-    // The live House keeps the recorder's tap and capture boards running for the player's picture.
+    boards("map_video_lab_vcr", [](const auto& b) {
+        return std::vector{b + " mains", b + "/DVI", b + "/Capture", b + "/Refinement",
+                           b + "/Remote decision", b + "/Places", b + "/Decision clock"};
+    });
     for (auto& line : h.lines_of("map_fabricator")) {
         std::string owner;
         if (line >> std::quoted(owner) && rocker_board(h, owner).empty())
