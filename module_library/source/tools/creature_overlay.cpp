@@ -1,5 +1,5 @@
-// creature_overlay: what there is to read, laid over the treadmill boxes' picture (house/creature_boxes.h). No window, no shell.
-#include "house/creature_controls.h"
+// creature_overlay: what there is to read, laid over the treadmill boxes' picture, and the pointer (house/creature_boxes.h).
+#include "house/creature_news.h"
 #include "house/pixel_canvas.h"
 
 #include <algorithm>
@@ -35,16 +35,33 @@ public:
     }
     int32_t row_port_count() const override { return 7; }
     ToolRowPort row_port(int32_t pin) const override {
-        constexpr const char* names[] = {"boxes", "panes", "told", "picture", "turned", "knobs", "pointer"};
+        constexpr const char* names[] = {"boxes", "panes", "news", "picture", "input", "input on", "window"};
         if (pin < 0 || pin > 6) return {};
-        return pin == 3 ? ToolRowPort{ToolPortKind::Return, 1.f, .5f, names[3], sizeof(std::uint64_t)} : ToolRowPort{ToolPortKind::Argument, 0.f, .14f * float(pin > 3 ? pin : pin + 1), names[pin], sizeof(std::uint64_t)};
+        if (pin == 6) return {ToolPortKind::Argument, 0.f, .97f, names[6], sizeof(NodusShellDisplayInfo)};
+        const bool out = pin == 3 || pin == 5;
+        return {out ? ToolPortKind::Return : ToolPortKind::Argument, out ? 1.f : 0.f, .18f * float(pin > 3 ? pin : pin + 1), names[pin], pin > 3 ? std::uint32_t(sizeof(NodusShellInputV2)) : std::uint32_t(sizeof(std::uint64_t))};
     }
     void execute_stack(ToolStackContext& ctx) override {
         if (!ctx.row_ports || !s_.valid()) { ctx.succeeded = false; return; }
         const auto& ports = *ctx.row_ports;
-        while (const auto t = creature_next(ports, 2)) {
-            const auto line = creature_numbers(t, s_.told);
-            if (line.empty()) continue;
+        bool moved{};
+        NodusShellInputV2 in{}; std::size_t got{};
+        while (ports.consume(ports.host, 4, &in, sizeof(in), &got)) {                // the mouse of this window: where the pointer is asks nothing of the day care
+            if (got != sizeof(in)) continue;
+            pointer_.take(in, s_);
+            if (ports.can_publish(ports.host, 5, 1)) ports.publish(ports.host, 5, &in, sizeof(in));
+            moved = true;
+        }
+        NodusShellDisplayInfo window{};
+        while (ports.consume(ports.host, 6, &window, sizeof(window), &got)) if (got == sizeof(window)) seen_ = window.visible != 0;
+        for (CreatureNews n; CreatureNews::next(ports, 2, n);) {
+            const auto& line = n.numbers;
+            still_.clear();
+            if (n.kind == CreatureNews::begin) { by_card_.clear(); seat_ = 0; filled_.clear(); knobs_.clear(); }
+            if (n.kind == CreatureNews::knobs && line.size() == creature_knob::numbers) knobs_ = line;
+            // Another card is turned to: what it has to show comes after this.
+            if (n.kind == CreatureNews::turned && line.size() == 49 && line[0] >= 0. && line[0] <= 48.) { seat_ = int(line[0]); filled_.assign(line.begin() + 1, line.end()); }
+            if (n.kind != CreatureNews::tried || line.size() != s_.told) continue;
             auto& now = card();
             now.steps = line[creature_told::steps];
             const double* told = line.data() + creature_told::first;
@@ -56,26 +73,36 @@ public:
             now.capped += (told[10] - now.capped) * .1;
             now.last = all_.bodies[std::size_t(who)].name + " " + all_.goals[std::size_t(goal)];
         }
-        // Another card is turned to: what it has to show comes after this.
-        while (const auto t = creature_next(ports, 4)) if (const auto v = creature_numbers(t, 49); !v.empty() && v[0] >= 0. && v[0] <= 48.) { seat_ = int(v[0]); filled_.assign(v.begin() + 1, v.end()); }
-        while (const auto t = creature_next(ports, 5)) if (auto v = creature_numbers(t, creature_knob::numbers); !v.empty()) knobs_ = std::move(v);
-        while (const auto t = creature_next(ports, 6)) if (auto v = creature_numbers(t, creature_pointer::numbers); !v.empty()) pointer_ = std::move(v);
-        if (!ports.can_publish(ports.host, 3, 1)) return;
         while (const auto t = creature_next(ports, 1)) if (auto v = creature_numbers(t, s_.panes() * s_.pane()); !v.empty()) panes_ = std::move(v);
-        const auto boxes = creature_next(ports, 0);
-        if (!boxes) return;
-        NodusTensorDesc d{};
         const auto w = std::size_t(s_.boxes_width()), h = std::size_t(s_.boxes_height());
-        under_.resize(w * h * 4);
-        const bool whole = nodus_tensor_describe(boxes, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && std::uint64_t(d.total_bytes) == under_.size() && nodus_tensor_read(boxes, 0, under_.data(), std::int64_t(under_.size())) == std::int64_t(under_.size());
-        nodus_tensor_destroy(boxes);
-        if (!whole) return;
-        canvas_.clear(strip);
+        bool boxes{};
+        while (const auto t = creature_next(ports, 0)) {
+            NodusTensorDesc d{};
+            under_.resize(w * h * 4);
+            boxes = (nodus_tensor_describe(t, &d) == NODUS_OK && d.dtype == NODUS_DTYPE_U8 && std::uint64_t(d.total_bytes) == under_.size() && nodus_tensor_read(t, 0, under_.data(), std::int64_t(under_.size())) == std::int64_t(under_.size())) || boxes;
+            nodus_tensor_destroy(t);
+        }
+        // It is drawn as the mouse is heard of, which is once a tick, and as the boxes change where no window gives a mouse.
+        since_ += std::max(0., ctx.dt);
+        due_ = due_ || moved || (boxes && (since_ > .1 || !hears_));
+        hears_ = hears_ || moved;
+        // Room is asked for before the work: what is drawn goes on the cable and stays there until it is taken.
+        if (!seen_ || under_.size() != w * h * 4 || !due_ || !ports.can_publish(ports.host, 3, 1)) return;
+        due_ = false;
+        since_ = 0.;
+        // What changes with the news, or as the pointer comes over a knob, is drawn then and kept; the rest is drawn every time.
+        const int over = pointer_.held ? CreatureControls::at(s_, pointer_.x, pointer_.y) : int(CreatureControls::none);
+        if (over != over_) { over_ = over; still_.clear(); }
+        if (still_.empty()) {
+            canvas_.clear(strip);
+            side();
+            top();
+            foot();
+            still_ = canvas_.rgba;
+        } else std::copy(still_.begin(), still_.end(), canvas_.rgba.begin());
         for (std::size_t y = 0; y < h; ++y) std::memcpy(&canvas_.rgba[((y + s_.bar) * s_.width) * 4], &under_[y * w * 4], w * 4);
         panes();
-        side();
-        top();
-        foot();
+        hand();
         creature_send(ports, 3, canvas_.frame());
     }
 
@@ -162,10 +189,10 @@ private:
         const float room = float(s_.width) - 36 - carousel();
         const auto& now = card();
         const bool bred = std::ranges::find(s_.breeds, std::uint32_t(seat_)) != s_.breeds.end();
-        text(18, 9, say(bred ? "The herd of graphs has had %.0f births" : "The network has changed %.0f times", now.steps), 1.5f, bright, room);
+        text(18, 9, now.last.empty() ? std::string("The first tries are under way") : say(bred ? "The herd of graphs has had %.0f births" : "The network has changed %.0f times", now.steps), 1.5f, bright, room);
         text(18, 29, say(bred ? "Small graphs for all %zu bodies, bred and not trained. Four run the same try; the best has a child, which takes the worst one's place."
                               : "One network for all %zu bodies. It learns from every try the moment it is done, by real gradients back through the whole of it.", all_.bodies.size()), 1.1f, soft, room);
-        text(18, 44, now.last.empty() ? std::string("Waiting for the first try") : (bred ? "Last try: " + now.last : "Last learned from: " + now.last + say(".   Gradient capped on %.0f%% of ticks", 100 * now.capped)), 1.1f, dim, room);
+        text(18, 44, now.last.empty() ? std::string("What it has learned so far shows with the first try that is finished") : (bred ? "Last try: " + now.last : "Last learned from: " + now.last + say(".   Gradient capped on %.0f%% of ticks", 100 * now.capped)), 1.1f, dim, room);
     }
 
     // The front panel: what each knob stands at, what the pointer is over, and the pointer.
@@ -185,8 +212,7 @@ private:
         if (s_.foot < 32 || knobs_.empty()) return;
         namespace k = creature_knob;
         using C = CreatureControls;
-        const bool on = knobs_[k::power] > .5, learns = knobs_[k::training] > .5, held = !pointer_.empty() && pointer_[creature_pointer::held] > .5;
-        over_ = held ? C::at(s_, pointer_[creature_pointer::x], pointer_[creature_pointer::y]) : int(C::none);
+        const bool on = knobs_[k::power] > .5, learns = knobs_[k::training] > .5;
         const int seat = int(knobs_[k::seat]), only = int(knobs_[k::only]);
         key(C::power, on ? "Power on" : "Power off", on);
         key(C::training, learns ? "New tries on" : "New tries off", learns);
@@ -197,19 +223,25 @@ private:
         key(C::card_back, "<", false); key(C::card_on, ">", false);
         value(C::card_back, C::card_on, say("Network card in seat %d", seat), seat >= 1 && seat <= int(s_.cards.size()) ? s_.cards[std::size_t(seat - 1)] : std::string("none"));
         key(C::all_goals, only ? "Practise all goals" : "Practising all goals", !only);
-        if (!on) { const float w = 430, x = .5f * (float(s_.boxes_width()) - w), y = float(s_.bar) + .5f * float(s_.boxes_height()) - 30; canvas_.box(x, y, w, 60, strip); text(x + 24, y + 22, "The power is off. Press Power, or P.", 1.7f, gold, w - 40); }
-        if (held) {
-            const float x = float(pointer_[creature_pointer::x]), y = float(pointer_[creature_pointer::y]);
+    }
+    void hand() {
+        if (s_.foot < 32) return;
+        if (!knobs_.empty() && knobs_[creature_knob::power] < .5) { const float w = 430, x = .5f * (float(s_.boxes_width()) - w), y = float(s_.bar) + .5f * float(s_.boxes_height()) - 30; canvas_.box(x, y, w, 60, strip); text(x + 24, y + 22, "The power is off. Press Power, or P.", 1.7f, gold, w - 40); }
+        if (pointer_.held) {
+            const float x = float(pointer_.x), y = float(pointer_.y);
             for (int j = 0; j < 15; ++j) canvas_.box(x, y + float(j), 1 + .66f * float(j), 1, j < 14 ? bright : strip);
         } else text(.5f * float(s_.boxes_width()) - 190, float(s_.height - s_.foot) - 16, "Click the picture to use the mouse on it. Esc lets go of it.", 1.15f, gold, 600);
     }
 
     CreatureScreenSettings s_;
     CreatureBodies all_;
-    std::vector<double> knobs_, pointer_;
+    std::vector<double> knobs_;
+    CreaturePointer pointer_;
+    double since_{};
+    bool hears_{}, due_{}, seen_{true};          // a window that is put away is not drawn for
     int over_{CreatureControls::none};
     PixelCanvas canvas_;
-    std::vector<std::uint8_t> under_;
+    std::vector<std::uint8_t> under_, still_;
     std::vector<double> panes_;
     std::map<int, Shown> by_card_;          // by seat; 0 without a carousel
     std::vector<double> filled_;

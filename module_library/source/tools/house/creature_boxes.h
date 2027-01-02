@@ -1,14 +1,16 @@
 #pragma once
-// The creature trainer's screen, in two rows that need no window:
+// The creature trainer's screen, in two rows of the window's own canvas:
 //
 //   creature_boxes     draws the newest tries side by side, each in a treadmill box of its own: the body stays in the middle of its box and
 //                      the ground runs away under it, as far as it likes either way. Beside it, dark, the example it copied.
-//                      in 0 film, 1 told (creature_trainer_out); out 2 boxes, a picture, 3 panes, what is in each box
+//                      in 0 news (house/creature_news.h); out 1 boxes, a picture, 2 panes, what is in each box
 //   creature_overlay   lays what there is to read over that picture: whose try it is, how it went, which layers are open, and every goal's loss
-//                      in 0 boxes, 1 panes, 2 told, 4 turned, 5 knobs, 6 pointer (house/creature_controls.h); out 3 picture
+//                      and the pointer. in 0 boxes, 1 panes, 2 news, 4 input, the window's own mouse and keys, 6 window,
+//                      whether it is to be seen; out 3 picture, 5 that input, sent on
 //
 // A picture is a U8 tensor [height, width, 4], top row first. The bodies and every name come from creature_bodies.bin (trainer/herd/bodies.cpp),
-// read once, when the row is given its settings. Nothing here learns, orders or waits.
+// read once, when the row is given its settings. Nothing here learns or orders. A row asks whether there is room before it draws, and what it has
+// put on a cable stays there until it is taken.
 #include "common/tensors/abstraction/tensor_abi.h"
 #include "row_settings.h"
 #include "tool_api.h"

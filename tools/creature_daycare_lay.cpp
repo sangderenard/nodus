@@ -1,15 +1,17 @@
-// creature_daycare_lay: the Creature Day Care, a level that is one machine. Its face is the picture its rows draw (module_library/source/tools/
-// creature_boxes.cpp, creature_overlay.cpp); behind it, out of view, stand the boards: one for each network card, the carousel they are seated in, the
+// creature_daycare_lay: the Creature Day Care, a level that is one machine. Its face is drawn in the window's own canvas
+// (creature_boxes, creature_overlay), which is told what there is to draw (creature_news); behind it, out of view, stand the boards: one for each network card, the carousel they are seated in, the
 // worker that runs their tries, the front panel and the supply with its power switch. The canvas holds the machine and nothing else.
 //
-//   creature_daycare_lay lay <rows> <trainer> <adams> <trained weights> <level> <picture port> <input port, the lower> <nodus root>
+//   creature_daycare_lay lay <rows> <trainer> <adams> <trained weights> <level> <window's port> <nodus root>
 //       rows      a folder of the built row libraries, <id>.dll, in the level: a canvas names each by its path. What is made of the optimizer products goes beside it, in library
 //       trainer   creature_try.dll, creature_bodies.bin, board.txt, board.bin and net_<card>.txt, where the level is to find them
 //       adams     the compiled optimizer products, <adam...>/nodus-row-tool-product.receipt
 //       trained   the file the trainer's window keeps, for the herd's own network
-//       level     the folder it is laid in: creature-day-care.canvas, creature-day-care.head.canvas, and cards/<card>.fields, what each board keeps
+//       level     the folder it is laid in: creature-day-care.canvas, creature-day-care.head.canvas, and cards/<card>.fields, what each board keeps. Those
+//                 that are there already stay as they are
+//   creature_daycare_lay free <canvas>...       sets every board of a level that is there to run free, and the pictures a second. It is not laid again
 //   creature_daycare_lay check <canvas>...      loads what was laid and says what is in it. Nothing is stepped or started by either.
-#include "frame_tensor_packet_tool.h"
+#include "house_build/policy_port.h"
 #include "house/board_fields.h"
 #include "house/card_carousel.h"
 #include "house/creature_cards.h"
@@ -37,8 +39,10 @@ using namespace studio::machines;
 using Canvas = NodusHeadlessGraph;
 using Numbers = std::vector<double>;
 
-constexpr std::uint64_t picture_bytes = 64ull * 1024 * 1024;
+constexpr std::uint64_t most_news = 64ull * 1024 * 1024;
 constexpr double mains_volts = 120.;
+constexpr double pictures = 60.;                                                     // a second: one for every tick
+constexpr int each_tick = 1, hands = 1000;      // clocks: 1 is the canvas's own, the other is microseconds
 
 [[noreturn]] void refuse(const std::string& why) { throw std::runtime_error(why); }
 void need(bool ok, const std::string& why) { if (!ok) refuse(why); }
@@ -52,6 +56,23 @@ NodusHeadlessFifoConfig records(int bytes, int slots, bool latest = false) { ret
 NodusHeadlessFifoConfig tensors(int slots) { return {8, slots, 0, nodus_headless_abstract_tensor_type_id(), 2, 16, 0}; }
 
 struct End { int table{}, row{}, port{}; };
+
+// Every board runs Free, on a worker of its own, so none waits for another. Most run once for each of the canvas's ticks; what the mouse and the news go
+// through comes every millisecond.
+void set_free(Canvas* g) {
+    static const std::map<std::string, int> clocks{{"Window", hands}, {"Device", hands}, {"Device news", hands}, {"Overlay", hands}, {house_build::graph_view_table_name, hands}};
+    for (int t = 0; t < nodus_headless_get_module_count(g); ++t) {
+        const int rows = nodus_headless_get_module_row_count(g, t);
+        char text[256]{};
+        nodus_headless_module_identity(g, t, text, sizeof(text));
+        bool holds{};                                                               // a canvas of its own inside: what is in there is free, and its clock is this one's
+        for (int r = 0; r < rows; ++r) if (auto* inside = nodus_headless_row_canvas(g, t, r)) { set_free(inside); holds = true; }
+        if (!rows || holds) continue;
+        const auto own = clocks.find(text);
+        const int clock = own == clocks.end() ? each_tick : own->second;
+        need(nodus_headless_set_module_exec_mode(g, t, 3) && nodus_headless_set_module_free_clock(g, t, clock), std::string("Cannot let run free: ") + text);
+    }
+}
 
 struct Lay {
     Canvas* canvas{};
@@ -120,7 +141,6 @@ struct Lay {
         need(!back || nodus_headless_set_edge_delay(canvas, e, 1), "Cannot delay the cable " + what);
         need(nodus_headless_set_port_empty(canvas, b.table, ends.b_contact_idx, nodus::kPortEmptySkip), "Cannot let a row go on without " + what);
     }
-    void own_clock(int t) const { need(nodus_headless_set_module_exec_mode(canvas, t, 3) && nodus_headless_set_module_free_clock(canvas, t, 1), "Cannot give a table its clock"); }
     void shell(const char* name, End at, bool out, const NodusHeadlessFifoConfig& fifo) const {
         const int socket = nodus_headless_declare_canvas_port(canvas, name, out ? GP_CANVAS_PORT_OUT : GP_CANVAS_PORT_IN, 1), root = nodus_headless_canvas_root_module(canvas);
         const GP_CanvasEdgeDesc ends = out ? GP_CanvasEdgeDesc{at.table, pin(at.row, at.port), root, socket} : GP_CanvasEdgeDesc{root, socket, at.table, pin(at.row, at.port)};
@@ -131,19 +151,12 @@ struct Lay {
         nodus::net::TcpByteStreamConfig s;
         s.id = "tcp_byte_stream"; s.port = std::uint16_t(port); s.dial = dial; s.reconnectable = true; s.zero_on_disconnect = !dial && receive > 0;
         s.send_bytes = send; s.receive_bytes = receive; s.pending_frames = waiting;
-        s.maximum_frame_bytes = send < 0 || receive < 0 ? picture_bytes : std::uint64_t(std::max(send, receive));
+        s.maximum_frame_bytes = send < 0 || receive < 0 ? most_news : std::uint64_t(std::max(send, receive));
         if (dial) s.service_port = std::uint16_t(service);
         const int t = table(name);
         has(t, "DevicePeerStream", {});
         power(t, false);
         return {t, row(t, "tcp_byte_stream", bytes_of(s, name)), 0};
-    }
-    End codec(const std::string& name, bool decode) {
-        using Codec = nodus::gpu::FrameTensorPacketTool;
-        const int t = table(name);
-        has(t, "DevicePeerPacket", {});
-        power(t, false);
-        return {t, row(t, "frame_tensor_packet", bytes_of(Codec(2, 0, picture_bytes, decode ? Codec::Mode::decode : Codec::Mode::encode), name)), 0};
     }
 };
 End port(End e, int p) { e.port = p; return e; }
@@ -181,7 +194,12 @@ struct Board {
         s.file = file.generic_string(); s.when = when; s.every = every;
         std::vector<std::pair<std::string, std::span<const double>>> all;
         for (const auto& f : fields) if (f.kept == which) { s.fields.push_back(f.name); all.emplace_back(f.name, f.start); }
-        BoardFieldsFile::write(file, all);
+        if (fs::exists(file)) {                                                     // a level laid again goes on from what its boards have learned
+            const auto has = BoardFieldsFile::read(file);
+            need(std::ranges::equal(has.fields, all, [](const auto& a, const auto& b) { return a.first == b.first && a.second.size() == b.second.size(); }),
+                 file.string() + " is another board's: move it away to begin afresh");
+            std::printf("kept %s\n", file.filename().string().c_str());
+        } else BoardFieldsFile::write(file, all);
         return s;
     }
 };
@@ -190,9 +208,8 @@ FieldsInSettings knobs(std::initializer_list<FieldsInSettings::Put> puts) { Fiel
 
 void lay_level(char** arg) {
     const fs::path rows = arg[0], trainer = fs::absolute(arg[1]), adams = fs::absolute(arg[2]), trained = arg[3], level = fs::absolute(arg[4]);
-    const int picture_port = std::stoi(arg[5]), input_port = std::stoi(arg[6]);
-    need(input_port < picture_port, "The input has the lower port: the service is known by it");
-    const std::string root = arg[7];
+    const int window_port = std::stoi(arg[5]);
+    const std::string root = arg[6];
     const auto canvas_file = level / "creature-day-care.canvas", head_file = level / "creature-day-care.head.canvas";
     for (const auto& f : {canvas_file, head_file}) need(!fs::exists(f) && !fs::exists(f.string() + ".modules"), f.string() + " is there already");
     fs::create_directories(level / "cards");
@@ -216,7 +233,7 @@ void lay_level(char** arg) {
 
     CreatureScreenSettings screen;
     screen.bodies = (trainer / "creature_bodies.bin").generic_string();
-    screen.height = 948; screen.foot = 48; screen.frames = 240; screen.cards.resize(CardCarouselSettings::kSeats);
+    screen.rate = pictures; screen.height = 948; screen.foot = 48; screen.frames = 240; screen.cards.resize(CardCarouselSettings::kSeats);
 
     nodus::work::LawWorkerSettings worker;
     worker.threads = 12; worker.pending = 16;
@@ -260,7 +277,7 @@ void lay_level(char** arg) {
                     if (f.name == "w") f.start = s.w; else if (f.name == "m") f.start = s.m; else if (f.name == "v") f.start = s.v;
                     else if (f.name == "trainer_steps") f.start = {s.steps}; else if (f.name == "trainer_dealt" || f.name == "trainer_answers") f.start = {s.tries};
                 }
-                std::printf("the herd network goes on from %.0f changes and %.0f tries\n", s.steps, s.tries);
+                if (!fs::exists(level / "cards" / "herd.fields")) std::printf("the herd network goes on from %.0f changes and %.0f tries\n", s.steps, s.tries);
             }
         } else {
             breeder.tries = tries; breeder.genes = card.genes;
@@ -326,17 +343,14 @@ void lay_level(char** arg) {
     lay.has(patch, "PatchBoard", {});
     lay.power(patch, false);
     const auto split = [&](std::uint32_t outputs, bool tensor, bool newest) { PortSplitSettings s; s.outputs = outputs; s.tensors = tensor; s.newest = newest; return End{patch, lay.row(patch, "port_split", bytes_of(s, "a split")), 0}; };
-    const End volts = split(std::uint32_t(many + 3), false, true), knob_line = split(std::uint32_t(many + 2), true, true), told = split(2, true, false), turned = split(2, true, false);
+    const End volts = split(std::uint32_t(many + 3), false, true), knob_line = split(std::uint32_t(many + 2), true, true);
 
-    const int boxes_table = lay.table("Treadmill boxes");
-    lay.has(boxes_table, "TreadmillBoxes", {});
-    lay.power(boxes_table, false);
-    const End boxes{boxes_table, lay.row(boxes_table, "creature_boxes", bytes_of(screen, "the boxes")), 0};
-    const int overlay_table = lay.table("Overlay");
-    lay.has(overlay_table, "DayCareOverlay", {});
-    lay.power(overlay_table, false);
-    const End overlay{overlay_table, lay.row(overlay_table, "creature_overlay", bytes_of(screen, "the overlay")), 0};
-    const End packet = lay.codec("Picture packet", false), picture = lay.stream("Picture", picture_port, -1, 0, false, 2, 0), input = lay.stream("Input", input_port, 0, sizeof(NodusShellInputV2), false, 16, 0);
+    // What the window is told: tries, cards and knobs, never a picture. It draws them itself.
+    const int news_table = lay.table("News");
+    lay.has(news_table, "DayCareNews", {});
+    lay.power(news_table, false);
+    const End news{news_table, lay.row(news_table, "creature_news", bytes_of(screen, "the news")), 0};
+    const End window = lay.stream("Window", window_port, -1, sizeof(NodusShellInputV2), false, 16, 0);
 
     // Power.
     lay.cable(port(power_switch, 2), volts, records(8, 4));
@@ -347,10 +361,9 @@ void lay_level(char** arg) {
     lay.cable(port(panel, 2), port(power_switch, 1), records(4, 4), true);
     // Knobs.
     lay.cable(port(panel, 3), knob_line, tensors(4));
-    lay.cable(port(knob_line, 1), port(overlay, 5), tensors(4));
+    lay.cable(port(knob_line, 1), port(news, 3), tensors(4));
     lay.cable(port(knob_line, 2), carousel_knobs, tensors(4));
     for (int c = 0; c < many; ++c) lay.cable(port(knob_line, 3 + c), seated[std::size_t(c)].knobs, tensors(4));
-    lay.cable(port(panel, 4), port(overlay, 6), tensors(4));
     // Tries: from the card that is turned to, through the worker, and home.
     for (int c = 0; c < many; ++c) {
         const auto& s = seated[std::size_t(c)];
@@ -360,30 +373,58 @@ void lay_level(char** arg) {
     }
     lay.cable(port(deck, ring.orders_out()), runs, tensors(8));
     lay.cable(port(runs, 1), port(deck, ring.answers_in()), tensors(8), true);
-    // The picture.
-    lay.cable(port(deck, ring.lane_out(0)), boxes, tensors(4));
-    lay.cable(port(deck, ring.lane_out(1)), told, tensors(4));
-    lay.cable(port(told, 1), port(boxes, 1), tensors(4));
-    lay.cable(port(told, 2), port(overlay, 2), tensors(4));
-    lay.cable(port(deck, ring.turned_out()), turned, tensors(2));
-    lay.cable(port(turned, 1), port(boxes, 4), tensors(2));
-    lay.cable(port(turned, 2), port(overlay, 4), tensors(2));
-    lay.cable(port(boxes, 2), overlay, tensors(2));
-    lay.cable(port(boxes, 3), port(overlay, 1), tensors(2));
-    lay.cable(port(overlay, 3), packet, tensors(2));
-    lay.cable(port(packet, 1), picture, tensors(2));
-    lay.cable(port(input, 1), panel, records(sizeof(NodusShellInputV2), 16));
-    for (const int t : {boxes_table, overlay_table, packet.table}) lay.own_clock(t);
+    // The window.
+    lay.cable(port(deck, ring.lane_out(0)), news, tensors(4));
+    lay.cable(port(deck, ring.lane_out(1)), port(news, 1), tensors(4));
+    lay.cable(port(deck, ring.turned_out()), port(news, 2), tensors(2));
+    lay.cable(port(news, 5), window, tensors(4));
+    lay.cable(port(window, 2), port(news, 4), records(4, 4), true);
+    lay.cable(port(window, 1), panel, records(sizeof(NodusShellInputV2), 16), true);
+    // The window's F9 looks at this level's own graph, through the same port as in every level (house_build/policy_port.h).
+    auto graph_link = house_build::head_policy;
+    graph_link.port = std::uint16_t(window_port + 1);
+    const auto stream_row = lay.id("tcp_byte_stream");
+    const auto [asked, asked_row] = house_build::lay_policy_stream(top(), graph_link, stream_row.c_str(), false);
+    house_build::connect_policy_port(top(), asked, asked_row, graph_link);
+    set_free(top());
     need(nodus_headless_save_file(top(), canvas_file.string().c_str()), "Cannot save " + canvas_file.string());
 
-    // The head, which the window runs: the picture in, the keyboard and the mouse out.
+    // The head, which the window runs. It draws: the window's own mouse goes straight into the overlay, and the picture straight out to the window.
     Graph head;
     Lay seat{head(), rows, lay.ids};
-    const End device = seat.stream("Device input", input_port, sizeof(NodusShellInputV2), 0, true, 2, input_port);
-    seat.shell(nodus_shell_input_v2, device, false, records(sizeof(NodusShellInputV2), 2));
-    const End display = seat.stream("Device display", picture_port, 0, -1, true, 2, input_port), unpack = seat.codec("Device display packet", true);
-    seat.cable(port(display, 1), unpack, tensors(2));
-    seat.shell(nodus_shell_display, port(unpack, 1), true, tensors(2));
+    const End device = seat.stream("Device", window_port, sizeof(NodusShellInputV2), -1, true, 16, window_port);
+    const auto board = [&](const std::string& name, const std::string& of, const std::string& row, const std::vector<std::uint8_t>& settings) {
+        const int t = seat.table(name);
+        seat.has(t, of, {});
+        seat.power(t, false);
+        return End{t, seat.row(t, row, settings), 0};
+    };
+    PortSplitSettings both; both.outputs = 2; both.tensors = true;
+    const End heard = board("Device news", "DeviceNews", "port_split", bytes_of(both, "a split"));
+    const End boxes = board("Treadmill boxes", "TreadmillBoxes", "creature_boxes", bytes_of(screen, "the boxes"));
+    const End overlay = board("Overlay", "DayCareOverlay", "creature_overlay", bytes_of(screen, "the overlay"));
+    seat.cable(port(device, 1), heard, tensors(8));
+    seat.cable(port(heard, 1), boxes, tensors(8));
+    seat.cable(port(heard, 2), port(overlay, 2), tensors(8));
+    seat.cable(port(boxes, 1), overlay, tensors(2));
+    seat.cable(port(boxes, 2), port(overlay, 1), tensors(2));
+    seat.cable(port(overlay, 5), device, records(sizeof(NodusShellInputV2), 16), true);
+    seat.shell(nodus_shell_input_v2, port(overlay, 4), false, records(sizeof(NodusShellInputV2), 4));
+    seat.shell(nodus_shell_display, port(overlay, 3), true, tensors(2));
+    // F9: the graph view stands between the shell and the overlay, as lay_graph_view has it. This window has no pointer of the shell's, and only the graph takes the wheel.
+    const auto [view, view_row] = house_build::lay_row(head(), house_build::graph_view_table_name, seat.id("graph_view").c_str(), {});
+    const auto [asks, asks_row] = house_build::lay_policy_stream(head(), graph_link, stream_row.c_str(), true);
+    const End graph{view, view_row, 0}, house{asks, asks_row, 0};
+    house_build::lay_between(head(), view, view_row, {{nodus_shell_input_v2, 0, 6, true}, {nodus_shell_display, 3, 9, false}});
+    seat.shell(nodus_shell_display_info, port(graph, 1), false, records(sizeof(NodusShellDisplayInfo), 2));
+    seat.cable(port(graph, 7), port(overlay, 6), records(sizeof(NodusShellDisplayInfo), 2));
+    seat.shell(nodus_shell_wheel, port(graph, 2), false, records(sizeof(double), 1, true));
+    seat.cable(port(graph, 11), house, tensors(4));
+    seat.cable(port(house, 1), port(graph, 5), tensors(4), true);
+    for (const int p : {0, 3}) need(nodus_headless_set_port_empty(head(), view, pin(view_row, p), nodus::kPortEmptySkip), "Cannot let the graph view go on");
+    need(nodus_headless_set_module_empty_input(head(), view, 1) && nodus_headless_set_module_empty_input(head(), asks, 1) &&
+         nodus_headless_set_port_empty(head(), overlay.table, pin(overlay.row, 4), nodus::kPortEmptySkip), "Cannot let the graph view go on");
+    set_free(head());
     need(nodus_headless_save_file(head(), head_file.string().c_str()), "Cannot save " + head_file.string());
     std::printf("laid %s\nlaid %s\n", canvas_file.string().c_str(), head_file.string().c_str());
 }
@@ -437,9 +478,39 @@ void tell(Canvas* g, const std::string& in, int& tables, int& rows, int& cables)
             line += (r ? " | " : "") + std::string(id);
             if (const auto f = fits(g, t, r, id); !f.empty()) line += " (" + f + ")";
         }
-        std::printf("%s%s%s%s\n%s    %s\n", in.c_str(), name, mode == 3 ? ", its own clock" : "", skip ? "" : ", WAITS FOR EVERY INPUT", in.c_str(), line.c_str());
+        std::printf("%s%s%s%s\n%s    %s\n", in.c_str(), name, mode == 3 ? ", free" : "", skip ? "" : ", WAITS FOR EVERY INPUT", in.c_str(), line.c_str());
         for (int r = 0; r < nodus_headless_get_module_row_count(g, t); ++r) if (auto* inside = nodus_headless_row_canvas(g, t, r)) tell(inside, in + "  ", tables, rows, cables);
     }
+}
+// A level that is there: its boards' clocks and the pictures a second are set as above, and nothing else in it is touched.
+int set_pictures(Canvas* g) {
+    int found{};
+    for (int t = 0; t < nodus_headless_get_module_count(g); ++t) for (int r = 0; r < nodus_headless_get_module_row_count(g, t); ++r) {
+        if (auto* inside = nodus_headless_row_canvas(g, t, r)) found += set_pictures(inside);
+        GP_CanvasModuleRowInfo info{}; char id[256]{};
+        nodus_headless_get_module_row(g, t, r, &info, id, sizeof(id));
+        if (!std::string(id).starts_with("creature_boxes")) continue;
+        std::vector<std::uint8_t> state(1 << 16);
+        std::size_t size{};
+        need(nodus_headless_get_row_state(g, t, r, state.data(), state.size(), &size), "the boxes' settings cannot be read");
+        state.resize(size);
+        MemoryInputArchive in(state);
+        CreatureScreenSettings s;
+        need(s.deserialize(in), "the boxes' settings are not sound");
+        s.rate = pictures;
+        const auto b = bytes_of(s, "the boxes");
+        need(nodus_headless_set_row_state(g, t, r, b.data(), b.size()), "the boxes refused their settings");
+        ++found;
+    }
+    return found;
+}
+void set_level(const char* file) {
+    Graph g;
+    need(nodus_headless_load_file(g(), file) > 0, std::string("Cannot load ") + file);
+    set_free(g());
+    const int boxes = set_pictures(g());
+    need(nodus_headless_save_file(g(), file), std::string("Cannot save ") + file);
+    std::printf("set free: %s%s\n", file, boxes ? ", a picture every tick" : "");
 }
 void check(const char* file) {
     Graph g;
@@ -454,9 +525,10 @@ void check(const char* file) {
 int main(int n, char** arg) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     try {
-        if (n == 10 && !std::strcmp(arg[1], "lay")) lay_level(arg + 2);
+        if (n == 9 && !std::strcmp(arg[1], "lay")) lay_level(arg + 2);
+        else if (n >= 3 && !std::strcmp(arg[1], "free")) for (int i = 2; i < n; ++i) set_level(arg[i]);
         else if (n >= 3 && !std::strcmp(arg[1], "check")) for (int i = 2; i < n; ++i) check(arg[i]);
-        else { std::printf("creature_daycare_lay lay <rows> <trainer> <adams> <trained weights> <level> <picture port> <input port, the lower> <nodus root>\ncreature_daycare_lay check <canvas>...\n"); return 2; }
+        else { std::printf("creature_daycare_lay lay <rows> <trainer> <adams> <trained weights> <level> <window's port> <nodus root>\ncreature_daycare_lay free <canvas>...\ncreature_daycare_lay check <canvas>...\n"); return 2; }
     } catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

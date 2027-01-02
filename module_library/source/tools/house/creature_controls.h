@@ -1,8 +1,9 @@
 #pragma once
 // The day care's front panel: the strip along the foot of its picture, and the goals down its side. creature_panel reads the keyboard and the mouse and
-// says what is asked for; creature_overlay draws it. Both take where a knob is from here.
+// says what is asked for; creature_overlay draws it, in the window's canvas. Both take where a knob is from here, and where the pointer is: each has the
+// same records of the same mouse and goes from the middle of the picture when the window takes hold of it, so they agree without a word between them.
 //
-//   creature_panel    in 0 input (NodusShellInputV2), 1 line (volts past the power switch); out 2 paddle (int32, a press of the switch), 3 knobs, 4 pointer
+//   creature_panel    in 0 input (NodusShellInputV2), 1 line (volts past the power switch); out 2 paddle (int32, a press of the switch), 3 knobs
 //
 // What the knobs stand at is in the table's fields, so they can be kept (house/board_fields.h). The switch itself is the supply's own row, power_switch:
 // this panel only presses it, and shows the volts that come back.
@@ -18,8 +19,19 @@ namespace studio::machines {
 
 // A line of knobs, as the boards (fields_in) and the overlay have it.
 namespace creature_knob { enum : std::uint32_t { training, hands, rate, only, seat, power, most_hands, numbers }; }
-// A line of the pointer: where it is on the picture, and whether the window has hold of the mouse.
-namespace creature_pointer { enum : std::uint32_t { x, y, held, numbers }; }
+// Where the pointer is on the picture, and whether the window has hold of the mouse.
+struct CreaturePointer {
+    double x{}, y{};
+    bool held{};
+    void take(const NodusShellInputV2& in, const CreatureScreenSettings& s) {
+        const bool now = in.devices.mouse_captured > .5;
+        if (now && !held) { x = .5 * s.width; y = .5 * s.height; }
+        held = now;
+        if (held) { move(x, in.devices.mouse_dx, s.width); move(y, in.devices.mouse_dy, s.height); }
+    }
+private:
+    static void move(double& at, double by, std::uint32_t most) { if (std::isfinite(by)) at = std::clamp(at + by, 0., double(most) - 1.); }
+};
 
 struct CreatureControls {
     struct Box { float x{}, y{}, w{}, h{}; bool has(double px, double py) const { return px >= x && px < x + w && py >= y && py < y + h; } };
@@ -63,17 +75,15 @@ public:
         CreatureScreenSettings next;
         if (!next.deserialize(in) || next.foot < 32 || next.width < 1340) return false;
         s_ = std::move(next);
-        x_ = .5 * s_.width; y_ = .5 * s_.height;
         return true;
     }
-    int32_t row_port_count() const override { return 5; }
+    int32_t row_port_count() const override { return 4; }
     ToolRowPort row_port(int32_t pin) const override {
         switch (pin) {
         case 0: return {ToolPortKind::Argument, 0.f, .3f, "input", sizeof(NodusShellInputV2)};
         case 1: return {ToolPortKind::Argument, 0.f, .7f, "line", sizeof(double)};
         case 2: return {ToolPortKind::Return, 1.f, .25f, "paddle", sizeof(std::int32_t)};
         case 3: return {ToolPortKind::Return, 1.f, .5f, "knobs", sizeof(std::uint64_t)};
-        case 4: return {ToolPortKind::Return, 1.f, .75f, "pointer", sizeof(std::uint64_t)};
         default: return {};
         }
     }
@@ -90,12 +100,9 @@ public:
         NodusShellInputV2 in{};
         while (ports.consume(ports.host, 0, &in, sizeof(in), &got)) {
             if (got != sizeof(in)) continue;
-            const bool held = in.devices.mouse_captured > .5;
-            if (held) { move(x_, in.devices.mouse_dx, s_.width); move(y_, in.devices.mouse_dy, s_.height); }
-            if (held != held_ || in.devices.mouse_dx != 0. || in.devices.mouse_dy != 0.) pointed_ = false;
-            held_ = held;
+            pointer_.take(in, s_);
             const auto before = std::array{*knob[0], *knob[1], *knob[2], *knob[3], *knob[4]};
-            if (held && in.mouse_presses[0]) { const int place = CreatureControls::at(s_, x_, y_); for (std::uint64_t k = 0; k < std::min<std::uint64_t>(in.mouse_presses[0], 4); ++k) press(place, knob); }
+            if (pointer_.held && in.mouse_presses[0]) { const int place = CreatureControls::at(s_, pointer_.x, pointer_.y); for (std::uint64_t k = 0; k < std::min<std::uint64_t>(in.mouse_presses[0], 4); ++k) press(place, knob); }
             constexpr std::pair<int, int> keys[] = {{19, CreatureControls::power}, {15, CreatureControls::training}, {81, CreatureControls::fewer}, {82, CreatureControls::more}, {47, CreatureControls::slower},
                 {48, CreatureControls::faster}, {80, CreatureControls::card_back}, {79, CreatureControls::card_on}, {39, CreatureControls::all_goals}};     // P L down up [ ] left right 0
             for (const auto& [key, place] : keys) if (down(in, key)) press(place, knob);
@@ -105,7 +112,6 @@ public:
         }
         for (const std::int32_t one_press = 1; presses_ && ports.publish(ports.host, 2, &one_press, sizeof(one_press));) --presses_;
         if (!told_) told_ = say(ports, 3, {*knob[0], *knob[1], *knob[2], *knob[3], *knob[4], double(powered_), most_hands});
-        if (!pointed_) pointed_ = say(ports, 4, {x_, y_, double(held_)});
     }
 
 private:
@@ -115,7 +121,6 @@ private:
         auto* data = ctx.object ? ctx.object->field(ctx.object->host, name, &count, &storage) : nullptr;
         return data && count == 1 && storage && !std::strcmp(storage, "float64") ? static_cast<double*>(data) : nullptr;
     }
-    static void move(double& at, double by, std::uint32_t most) { if (std::isfinite(by)) at = std::clamp(at + by, 0., double(most) - 1.); }
     bool down(const NodusShellInputV2& in, int key) const { const auto bit = std::uint64_t(1) << (key & 63); return in.devices.keys[key >> 6] & bit && !(keys_[key >> 6] & bit); }
     void press(int place, double* const* knob) {
         using C = CreatureControls;
@@ -152,9 +157,9 @@ private:
 
     CreatureScreenSettings s_;
     std::uint64_t keys_[8]{};
-    double x_{}, y_{};
+    CreaturePointer pointer_;
     int presses_{};
-    bool held_{}, powered_{}, told_{}, pointed_{};
+    bool powered_{}, told_{};
 };
 
 }  // namespace studio::machines

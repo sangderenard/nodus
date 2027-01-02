@@ -1,5 +1,5 @@
 // creature_boxes: the newest tries, each in a treadmill box of its own (house/creature_boxes.h). Drawn with OpenGL, off any screen.
-#include "house/creature_boxes.h"
+#include "house/creature_news.h"
 #include "opengl_context_owner.h"
 
 #include <algorithm>
@@ -91,19 +91,19 @@ public:
         ready_ = failed_ = false;
         return true;
     }
-    int32_t row_port_count() const override { return 5; }
+    int32_t row_port_count() const override { return 3; }
     ToolRowPort row_port(int32_t pin) const override {
-        constexpr const char* names[] = {"film", "told", "boxes", "panes", "turned"};
-        if (pin < 0 || pin > 4) return {};
-        if (pin == 4) return {ToolPortKind::Argument, 0.f, .9f, names[4], sizeof(std::uint64_t)};
-        return {pin < 2 ? ToolPortKind::Argument : ToolPortKind::Return, pin < 2 ? 0.f : 1.f, pin % 2 ? .66f : .33f, names[pin], sizeof(std::uint64_t)};
+        constexpr const char* names[] = {"news", "boxes", "panes"};
+        if (pin < 0 || pin > 2) return {};
+        return {pin ? ToolPortKind::Return : ToolPortKind::Argument, pin ? 1.f : 0.f, pin ? .33f * float(pin) : .5f, names[pin], sizeof(std::uint64_t)};
     }
     void execute_stack(ToolStackContext& ctx) override {
         if (!ctx.row_ports || !s_.valid()) { ctx.succeeded = false; return; }
         const auto& ports = *ctx.row_ports;
         take(ports);
         owed_ += std::clamp(ctx.dt, 0., .1);
-        if (failed_ || owed_ < 1. / s_.rate || !ports.can_publish(ports.host, 2, 1) || !ports.can_publish(ports.host, 3, 1)) return;
+        // Room is asked for before the work: what is drawn goes on the cable and stays there until it is taken.
+        if (failed_ || owed_ < .5 / s_.rate || !ports.can_publish(ports.host, 1, 1) || !ports.can_publish(ports.host, 2, 1)) return;
         play(owed_);
         owed_ = 0.;
         const nodus::gpu::gl_context::Current before;
@@ -119,26 +119,24 @@ public:
 
 private:
     double seat_{-1.};
-    // A film and what is told of it come in pairs, each on its own cable.
     void take(const ToolRowPortAccess& ports) {
-        // Another network card is turned to: what the last one's animals did is taken out of the boxes.
-        while (const auto t = creature_next(ports, 4)) if (const auto v = creature_numbers(t, 49); !v.empty() && v[0] != seat_) {
-            if (seat_ >= 0.) { latest_.clear(); films_.clear(); lines_.clear(); for (auto& box : boxes_) box = {}; }
-            seat_ = v[0];
-        }
-        while (films_.size() < 4) { const auto t = creature_next(ports, 0); if (!t) break; films_.push_back(creature_numbers(t, s_.frames * s_.wide)); }
-        while (lines_.size() < 4) { const auto t = creature_next(ports, 1); if (!t) break; lines_.push_back(creature_numbers(t, s_.told)); }
-        for (; !films_.empty() && !lines_.empty(); films_.pop_front(), lines_.pop_front()) {
-            const auto& film = films_.front(); const auto& line = lines_.front();
-            if (film.empty() || line.empty()) continue;
+        for (CreatureNews n; CreatureNews::next(ports, 0, n);) {
+            const auto& line = n.numbers;
+            if (n.kind == CreatureNews::begin || (n.kind == CreatureNews::turned && line.size() == 49 && line[0] != seat_)) {
+                // Another network card is turned to: what the last one's animals did is taken out of the boxes.
+                if (n.kind == CreatureNews::begin || seat_ >= 0.) { latest_.clear(); for (auto& box : boxes_) box = {}; }
+                seat_ = n.kind == CreatureNews::begin ? -1. : line[0];
+                continue;
+            }
+            if (n.kind != CreatureNews::tried || line.size() != s_.told || n.film.size() % s_.wide) continue;
             const double* told = line.data() + creature_told::first;             // the order creature_trainer.h's creature_try names
             auto c = std::make_shared<Clip>();
             if (!(line[creature_told::who] >= 0. && line[creature_told::who] < double(all_.bodies.size()))) continue;
             c->who = std::size_t(line[creature_told::who]); c->goal = line[creature_told::goal]; c->turn = line[creature_told::turn];
             c->ran = told[1] > .5; c->loss = told[2]; c->mark = told[3]; c->seconds = told[12]; c->identity = told[13];
-            c->frames = std::size_t(std::clamp(told[14], 0., double(s_.frames)));
+            c->frames = n.film.size() / s_.wide;
             if (c->frames < 2 || !(c->seconds > 0.)) continue;                   // it flew apart, and left no film
-            c->film.assign(film.begin(), film.begin() + std::ptrdiff_t(c->frames * s_.wide));
+            c->film = std::move(n.film);
             latest_.push_back(std::move(c));
             if (latest_.size() > 2 * boxes_.size() + 12) latest_.pop_front();
         }
@@ -295,13 +293,13 @@ private:
         const std::uint64_t lines[2] = {s_.panes(), s_.pane()};
         const auto said = nodus_tensor_create(NODUS_DTYPE_F64, 2, lines);
         if (!said || nodus_tensor_write(said, 0, panes.data(), std::int64_t(panes.size() * 8)) != std::int64_t(panes.size() * 8)) { nodus_tensor_destroy(picture); if (said) nodus_tensor_destroy(said); return; }
-        if (creature_send(ports, 2, picture)) creature_send(ports, 3, said); else nodus_tensor_destroy(said);
+        creature_send(ports, 2, said);
+        creature_send(ports, 1, picture);
     }
 
     struct Mesh { Name array{}; Size corners{}; };
     CreatureScreenSettings s_;
     CreatureBodies all_;
-    std::deque<std::vector<double>> films_, lines_;
     std::deque<std::shared_ptr<Clip>> latest_;
     std::vector<Box> boxes_;
     std::mt19937 dice_{20270101};
