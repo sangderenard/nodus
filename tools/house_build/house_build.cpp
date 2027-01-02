@@ -947,7 +947,7 @@ void save_blank_map(house_build::HouseBuild& build, const char* destination, con
         "map_cable", "map_joystick_reader", "map_av_dish", "map_video_matrix", "sun", "map_creature_view", "map_living", "map_plants", "map_plant_law", "map_plant_segment",
         "face_control", "door", "hinge", "cabinet_leaf",
         "map_graph_light", "map_running_services", "map_portal_door", "map_visitor_seat", "map_projectile_trigger_board", "map_level_camera", "map_level_shot",
-        "map_chip_machine", "map_rack_strip", "map_chip_cable", "map_chip_control", "map_chip_timing", "timing_crystal",
+        "map_machine_capsule", "map_chip_machine", "map_rack_strip", "map_chip_cable", "map_chip_control", "map_chip_timing", "timing_crystal",
         "map_occupancy", "map_occupant", "map_place", "map_surface", "map_edge", "map_chip",
         "map_spawn", "map_seed", "map_read", "map_placement_bounds",
         "map_player_journeys", "map_retain_player_inventory", "map_inventory_board", "map_player_seat_board",
